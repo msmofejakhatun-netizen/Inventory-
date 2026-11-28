@@ -12,6 +12,7 @@ import {
   Store,
   Plus,
   Edit2,
+  Clock,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { NotificationDrawer } from './NotificationDrawer';
@@ -22,11 +23,13 @@ import { EditProfileModal } from '../profile/EditProfileModal';
 interface HeaderProps {
   onToggleMobileMenu: () => void;
   onOpenNewRestaurantModal: () => void;
+  onOpenSubscription?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
   onToggleMobileMenu,
   onOpenNewRestaurantModal,
+  onOpenSubscription,
 }) => {
   const {
     user,
@@ -37,6 +40,7 @@ export const Header: React.FC<HeaderProps> = ({
     activeRole,
     logout,
     isFirebaseOffline,
+    entitlement,
   } = useAuth();
 
   const [isStoreMenuOpen, setIsStoreMenuOpen] = useState(false);
@@ -127,8 +131,30 @@ export const Header: React.FC<HeaderProps> = ({
           )}
         </div>
 
-        {/* Right: Notifications, User Profile & Role */}
+        {/* Right: Trial Countdown, Notifications, User Profile & Role */}
         <div className="flex items-center gap-2 sm:gap-3">
+          {/* Dynamic 14-Day Free Trial Countdown */}
+          {entitlement.isTrialActive && (
+            <button
+              id="header-trial-countdown-btn"
+              type="button"
+              onClick={() => {
+                if (activeRole === 'OWNER' && onOpenSubscription) {
+                  onOpenSubscription();
+                }
+              }}
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                entitlement.remainingDays <= 3
+                  ? 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                  : 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
+              } ${activeRole === 'OWNER' ? 'cursor-pointer' : 'cursor-default'}`}
+              title={`14-day free trial expires ${entitlement.formattedExpiryDateTimeIst}`}
+            >
+              <Clock className="w-3.5 h-3.5 shrink-0" />
+              <span>Trial: {entitlement.countdownLabel}</span>
+            </button>
+          )}
+
           {/* Notifications button */}
           <button
             id="notifications-btn"
@@ -194,8 +220,18 @@ export const Header: React.FC<HeaderProps> = ({
                     </span>
                   </div>
                   <div className="px-3 py-1.5 text-[11px] text-stone-500 flex items-center justify-between">
-                    <span>Status</span>
-                    <span className="text-emerald-600 font-medium">Active Account</span>
+                    <span>Subscription</span>
+                    <span
+                      className={`font-semibold ${
+                        entitlement.isPaidActive
+                          ? 'text-emerald-600'
+                          : entitlement.remainingDays <= 3
+                          ? 'text-rose-600'
+                          : 'text-amber-700'
+                      }`}
+                    >
+                      {entitlement.isPaidActive ? 'Pro Active' : entitlement.countdownLabel}
+                    </span>
                   </div>
                   <PWAInstallMenuItem onActionComplete={() => setIsUserMenuOpen(false)} />
                   <button

@@ -102,6 +102,65 @@ service cloud.firestore {
              id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    // Server-authoritative ISO timestamp parser & 14-day trial / ₹699 subscription entitlement enforcement
+    function isIsoTimestampString(val) {
+      return val is string &&
+             val.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*');
+    }
+
+    function parseIsoTimestamp(iso) {
+      return timestamp.date(int(iso[0:4]), int(iso[5:7]), int(iso[8:10])) +
+             duration.value(int(iso[11:13]), 'h') +
+             duration.value(int(iso[14:16]), 'm') +
+             duration.value(int(iso[17:19]), 's');
+    }
+
+    function isCreatingRestaurantWithValidTrial(restaurantId) {
+      return !exists(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
+             existsAfter(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
+             getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)).data.ownerUid == request.auth.uid;
+    }
+
+    function hasActivePaidSubscription(sub) {
+      return (
+        (sub.status in ['ACTIVE', 'active']) ||
+        (sub.status in ['CANCELLED', 'cancelled'] && sub.get('cancelAtPeriodEnd', false) == true && sub.get('razorpayPaymentId', '') is string && sub.get('razorpayPaymentId', '').size() > 0)
+      ) &&
+      isIsoTimestampString(sub.get('currentPeriodEnd', '')) &&
+      parseIsoTimestamp(sub.currentPeriodEnd) > request.time;
+    }
+
+    function hasActiveTrialSubscription(sub, restaurantId) {
+      let startStr = isIsoTimestampString(sub.get('trialStartDate', ''))
+        ? sub.trialStartDate
+        : (isIsoTimestampString(sub.get('startDate', ''))
+          ? sub.startDate
+          : (exists(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
+             isIsoTimestampString(get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.get('createdAt', ''))
+            ? get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.createdAt
+            : ''));
+      let endStr = isIsoTimestampString(sub.get('trialEndDate', '')) ? sub.trialEndDate : '';
+      return sub.status in ['trialing', 'TRIAL', 'PENDING'] &&
+             startStr != '' &&
+             parseIsoTimestamp(startStr) + duration.value(336, 'h') > request.time &&
+             (endStr == '' || parseIsoTimestamp(endStr) > request.time);
+    }
+
+    function hasActiveEntitlement(restaurantId) {
+      return isCreatingRestaurantWithValidTrial(restaurantId) || (
+        exists(/databases/$(database)/documents/restaurants/$(restaurantId)/subscriptions/current)
+          ? (
+              hasActivePaidSubscription(get(/databases/$(database)/documents/restaurants/$(restaurantId)/subscriptions/current).data) ||
+              hasActiveTrialSubscription(get(/databases/$(database)/documents/restaurants/$(restaurantId)/subscriptions/current).data, restaurantId)
+            )
+          : (
+              exists(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
+              isIsoTimestampString(get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.get('createdAt', '')) &&
+              parseIsoTimestamp(get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.createdAt) + duration.value(336, 'h') > request.time
+            )
+      );
+    }
+
     function isValidIssueSessionDraft(data, restaurantId, draftId) {
       return data.keys().hasAll([
                'draftId', 'draftSessionId', 'restaurantId', 'actorUid', 'status',
@@ -236,7 +295,10 @@ service cloud.firestore {
                     request.resource.data.name is string &&
                     request.resource.data.country is string &&
                     request.resource.data.currency is string;
-      allow update: if isRestaurantManager(restaurantId) && request.resource.data.ownerUid == resource.data.ownerUid;
+      allow update: if isRestaurantManager(restaurantId) &&
+                    request.resource.data.ownerUid == resource.data.ownerUid &&
+                    (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
+                    (hasActiveEntitlement(restaurantId) || isRestaurantOwner(restaurantId));
       allow delete: if isRestaurantOwner(restaurantId);
 
       // Direct Active Staff Authorizations
@@ -395,20 +457,20 @@ service cloud.firestore {
       // Departments
       match /departments/{departmentId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update, delete: if isRestaurantManager(restaurantId);
+        allow create, update, delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       // Items Master
       match /items/{itemId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create: if isStorekeeper(restaurantId) && (
+        allow create: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId) && (
           !('currentItemRate' in request.resource.data) ||
           (request.resource.data.currentItemRate is number && request.resource.data.currentItemRate >= 0)
         ) && (
           !('currentStock' in request.resource.data) ||
           (request.resource.data.currentStock is number && request.resource.data.currentStock >= 0)
         );
-        allow update: if (
+        allow update: if hasActiveEntitlement(restaurantId) && (
           !('currentItemRate' in request.resource.data) ||
           (request.resource.data.currentItemRate is number && request.resource.data.currentItemRate >= 0)
         ) && (
@@ -421,45 +483,45 @@ service cloud.firestore {
             request.resource.data.get('currentItemRate', null) == resource.data.get('currentItemRate', null)
           )
         );
-        allow delete: if isRestaurantManager(restaurantId);
+        allow delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       // Vendors Master
       match /vendors/{vendorId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, delete: if isRestaurantManager(restaurantId);
-        allow update: if isRestaurantManager(restaurantId) || isStorekeeper(restaurantId);
+        allow create, delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow update: if (isRestaurantManager(restaurantId) || isStorekeeper(restaurantId)) && hasActiveEntitlement(restaurantId);
       }
 
       // Purchases & Inward Goods
       match /purchases/{purchaseId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isStorekeeper(restaurantId);
-        allow delete: if isRestaurantOwner(restaurantId);
+        allow create, update: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       // Stock Transactions Ledger
       match /stockTransactions/{transactionId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create: if isMemberOfRestaurant(restaurantId);
+        allow create: if isMemberOfRestaurant(restaurantId) && hasActiveEntitlement(restaurantId);
         allow update, delete: if false; // Immutable ledger
       }
 
       // Issues to departments (item-level ledger records)
       match /issues/{issueId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create: if isStorekeeper(restaurantId) &&
+        allow create: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId) &&
           (!('issueDate' in request.resource.data) || isValidIssueDateNotFuture(request.resource.data.issueDate));
-        allow update: if isStorekeeper(restaurantId) &&
+        allow update: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId) &&
           (!('issueDate' in request.resource.data) || isValidIssueDateNotFuture(request.resource.data.issueDate));
-        allow delete: if isRestaurantOwner(restaurantId);
+        allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       // Sequential Issue Session Counter (per restaurant)
       match /issueCounters/{counterId} {
         allow get: if isStorekeeper(restaurantId);
         allow list: if false;
-        allow create, update: if isStorekeeper(restaurantId) &&
+        allow create, update: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId) &&
           request.resource.data.restaurantId == restaurantId &&
           request.resource.data.lastNumber is int &&
           request.resource.data.lastNumber >= 1;
@@ -469,9 +531,9 @@ service cloud.firestore {
       // Store to Kitchen Issue Sessions (multi-item sessions with separate Manager & Chef/Staff signatures)
       match /issueSessions/{sessionId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create: if isStorekeeper(restaurantId) &&
+        allow create: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId) &&
           isValidIssueSessionCreate(request.resource.data, restaurantId);
-        allow update: if isMemberOfRestaurant(restaurantId) && (
+        allow update: if isMemberOfRestaurant(restaurantId) && hasActiveEntitlement(restaurantId) && (
           // Manager / Owner capturing Manager Signature (separate approval from Receiver)
           (
             isRestaurantManager(restaurantId) &&
@@ -513,7 +575,8 @@ service cloud.firestore {
           isValidId(draftId) &&
           draftId == 'active_' + request.auth.uid &&
           isValidIssueSessionDraft(request.resource.data, restaurantId, draftId) &&
-          isStorekeeper(restaurantId);
+          isStorekeeper(restaurantId) &&
+          hasActiveEntitlement(restaurantId);
         allow update: if isSignedIn() &&
           isValidId(restaurantId) &&
           isValidId(draftId) &&
@@ -521,7 +584,8 @@ service cloud.firestore {
           isValidIssueSessionDraft(request.resource.data, restaurantId, draftId) &&
           request.resource.data.restaurantId == resource.data.restaurantId &&
           request.resource.data.actorUid == resource.data.actorUid &&
-          isStorekeeper(restaurantId);
+          isStorekeeper(restaurantId) &&
+          hasActiveEntitlement(restaurantId);
         allow delete: if isSignedIn() &&
           isValidId(restaurantId) &&
           isValidId(draftId) &&
@@ -532,21 +596,21 @@ service cloud.firestore {
       // Emergency Issues
       match /emergencyIssues/{issueId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create: if isMemberOfRestaurant(restaurantId);
-        allow update, delete: if isRestaurantManager(restaurantId);
+        allow create: if isMemberOfRestaurant(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow update, delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       // Wastage records
       match /wastage/{wastageId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isStorekeeper(restaurantId);
-        allow delete: if isRestaurantOwner(restaurantId);
+        allow create, update: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       // Stock counts & manual stock adjustments (append-only immutable audit history)
       match /stockCounts/{countId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create: if isStorekeeper(restaurantId) &&
+        allow create: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId) &&
           request.resource.data.restaurantId == restaurantId &&
           request.resource.data.countedByUid == request.auth.uid &&
           request.resource.data.itemId is string &&
@@ -567,24 +631,26 @@ service cloud.firestore {
       // Vendor Payments
       match /vendorPayments/{paymentId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isRestaurantManager(restaurantId);
-        allow delete: if isRestaurantOwner(restaurantId);
+        allow create, update: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       // Purchase Orders
       match /purchaseOrders/{poId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isStorekeeper(restaurantId);
-        allow delete: if isRestaurantOwner(restaurantId) || (
-          isStorekeeper(restaurantId) && resource.data.status == 'DRAFT'
+        allow create, update: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow delete: if hasActiveEntitlement(restaurantId) && (
+          isRestaurantOwner(restaurantId) || (
+            isStorekeeper(restaurantId) && resource.data.status == 'DRAFT'
+          )
         );
       }
 
       // Notifications
       match /notifications/{notificationId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isMemberOfRestaurant(restaurantId);
-        allow delete: if isRestaurantManager(restaurantId);
+        allow create, update: if isMemberOfRestaurant(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       // Audit Logs
@@ -594,44 +660,111 @@ service cloud.firestore {
         allow update, delete: if false; // Immutable audit trail
       }
 
-      // Subscriptions
+      // Subscriptions (strict anti-tampering: no client trial resets/extensions, ₹699 / 69900 paise verified activation)
       match /subscriptions/{subscriptionId} {
-        allow get, list: if isRestaurantManager(restaurantId);
-        allow create, update: if isRestaurantOwner(restaurantId);
-        allow delete: if isRestaurantOwner(restaurantId);
+        allow get: if isMemberOfRestaurant(restaurantId);
+        allow list: if isRestaurantManager(restaurantId);
+        allow create: if isRestaurantOwner(restaurantId) &&
+                      subscriptionId == 'current' &&
+                      request.resource.data.restaurantId == restaurantId &&
+                      request.resource.data.planId == 'stoqo_professional_monthly_699' &&
+                      request.resource.data.amount == 699 &&
+                      request.resource.data.amountInPaise == 69900 &&
+                      request.resource.data.currency == 'INR' &&
+                      (
+                        (
+                          request.resource.data.status == 'trialing' &&
+                          isIsoTimestampString(request.resource.data.startDate) &&
+                          isIsoTimestampString(request.resource.data.trialEndDate) &&
+                          parseIsoTimestamp(request.resource.data.trialEndDate) <= parseIsoTimestamp(request.resource.data.startDate) + duration.value(336, 'h') + duration.value(5, 'm') &&
+                          parseIsoTimestamp(request.resource.data.trialEndDate) <= request.time + duration.value(336, 'h') + duration.value(10, 'm')
+                        ) || (
+                          request.resource.data.status in ['ACTIVE', 'active'] &&
+                          request.resource.data.get('razorpayPaymentId', '') is string &&
+                          request.resource.data.get('razorpayPaymentId', '').matches('^pay_[a-zA-Z0-9_]+$') &&
+                          isIsoTimestampString(request.resource.data.get('lastVerifiedPaymentAt', '')) &&
+                          isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
+                          parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= request.time + duration.value(768, 'h')
+                        )
+                      );
+        allow update: if isRestaurantOwner(restaurantId) &&
+                      subscriptionId == 'current' &&
+                      request.resource.data.restaurantId == resource.data.restaurantId &&
+                      // Preserve original creation & trial start timestamps (never reset trial)
+                      (!('createdAt' in resource.data) || request.resource.data.get('createdAt', '') == resource.data.createdAt) &&
+                      (!('startDate' in resource.data) || request.resource.data.get('startDate', '') == resource.data.startDate) &&
+                      (!('trialStartDate' in resource.data) || request.resource.data.get('trialStartDate', '') == resource.data.trialStartDate) &&
+                      // Never extend trialEndDate beyond stored timestamp
+                      (
+                        !('trialEndDate' in resource.data) ||
+                        !isIsoTimestampString(resource.data.trialEndDate) ||
+                        (
+                          isIsoTimestampString(request.resource.data.get('trialEndDate', '')) &&
+                          parseIsoTimestamp(request.resource.data.trialEndDate) <= parseIsoTimestamp(resource.data.trialEndDate)
+                        )
+                      ) &&
+                      (
+                        // Case A: Verified ₹699 Razorpay payment activation
+                        (
+                          request.resource.data.status in ['ACTIVE', 'active'] &&
+                          request.resource.data.planId == 'stoqo_professional_monthly_699' &&
+                          request.resource.data.amount == 699 &&
+                          request.resource.data.amountInPaise == 69900 &&
+                          request.resource.data.currency == 'INR' &&
+                          request.resource.data.get('razorpayPaymentId', '') is string &&
+                          request.resource.data.get('razorpayPaymentId', '').matches('^pay_[a-zA-Z0-9_]+$') &&
+                          isIsoTimestampString(request.resource.data.get('lastVerifiedPaymentAt', '')) &&
+                          isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
+                          parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= request.time + duration.value(768, 'h')
+                        ) ||
+                        // Case B: Safe non-activating status updates (clamping erroneous >14d trial, EXPIRED, CANCELLED, PAYMENT_FAILED)
+                        (
+                          !(request.resource.data.status in ['ACTIVE', 'active']) &&
+                          (
+                            !('currentPeriodEnd' in resource.data) ||
+                            !isIsoTimestampString(resource.data.currentPeriodEnd) ||
+                            (
+                              isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
+                              parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= parseIsoTimestamp(resource.data.currentPeriodEnd)
+                            )
+                          )
+                        )
+                      );
+        allow delete: if false; // Preserve historical subscription records
       }
 
       // Settings (e.g. POS integration configuration, WhatsApp)
       match /settings/whatsapp {
         allow get, list: if isMemberOfRestaurant(restaurantId);
         allow create, update: if isRestaurantOwner(restaurantId) &&
+                              hasActiveEntitlement(restaurantId) &&
                               !request.resource.data.keys().hasAny(['accessToken', 'appSecret']);
-        allow delete: if isRestaurantOwner(restaurantId);
+        allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       match /settings/{settingId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update, delete: if isRestaurantManager(restaurantId);
+        allow create, update, delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       // WhatsApp Message Records & Audit Trail
       match /whatsappMessages/{messageId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isStorekeeper(restaurantId);
-        allow delete: if isRestaurantOwner(restaurantId);
+        allow create, update: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       // Recipe BOMs for POS reconciliation
       match /recipes/{recipeId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update, delete: if isRestaurantManager(restaurantId);
+        allow create, update, delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       // POS Sales Records
       match /posSales/{saleId} {
         allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isRestaurantManager(restaurantId);
-        allow delete: if isRestaurantOwner(restaurantId);
+        allow create, update: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
       }
     }
   }

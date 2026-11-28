@@ -1,0 +1,576 @@
+import type { Restaurant, Subscription, SubscriptionStatus } from '../types';
+
+/**
+ * STOQO Authoritative Subscription & 14-Day Free Trial Constants
+ * Shared between frontend and backend to prevent drift or inconsistent pricing.
+ */
+export const STOQO_MONTHLY_PRICE_INR = 699;
+export const STOQO_MONTHLY_AMOUNT_PAISE = 69900;
+export const STOQO_MONTHLY_CURRENCY = 'INR';
+export const STOQO_MONTHLY_PLAN_ID = 'stoqo_professional_monthly_699';
+export const STOQO_MONTHLY_PLAN_NAME = 'STOQO PROFESSIONAL';
+export const STOQO_FREE_TRIAL_DAYS = 14;
+export const MS_PER_DAY = 24 * 60 * 60 * 1000;
+export const STOQO_FREE_TRIAL_MS = STOQO_FREE_TRIAL_DAYS * MS_PER_DAY;
+export const STOQO_DISPLAY_TIMEZONE = 'Asia/Kolkata';
+
+export type LifecycleStatus =
+  | 'TRIAL'
+  | 'ACTIVE'
+  | 'PENDING'
+  | 'PAYMENT_FAILED'
+  | 'CANCELLED'
+  | 'EXPIRED';
+
+export interface CanonicalTrialWindow {
+  trialStartIso: string | null;
+  trialStartMs: number | null;
+  canonicalTrialEndIso: string | null;
+  canonicalTrialEndMs: number | null;
+  effectiveTrialEndIso: string | null;
+  effectiveTrialEndMs: number | null;
+  storedTrialEndIso: string | null;
+  needsAuditCorrection: boolean;
+  needsManualReview: boolean;
+  auditFlagReason: string | null;
+}
+
+export interface SubscriptionEntitlement {
+  status: LifecycleStatus;
+  rawStatus: SubscriptionStatus | string;
+  isEntitled: boolean;
+  isPaidActive: boolean;
+  isTrialActive: boolean;
+  isTrialExpired: boolean;
+  trialStartDate: string | null;
+  trialEndDate: string | null;
+  activePeriodEndDate: string | null;
+  effectiveExpiryDate: string | null;
+  remainingDays: number;
+  remainingMs: number;
+  countdownLabel: string;
+  shortBadgeLabel: string;
+  formattedExpiryIst: string;
+  formattedExpiryDateTimeIst: string;
+  formattedTrialStartIst: string;
+  needsAuditCorrection: boolean;
+  needsManualReview: boolean;
+  auditFlagReason: string | null;
+  authoritativeNowIso: string;
+}
+
+export interface TenantAuditRecordInput {
+  restaurantId: string;
+  restaurantName?: string;
+  restaurantCreatedAt?: string | null;
+  subscription?: Partial<Subscription> | null;
+  legacySubscription?: Record<string, any> | null;
+}
+
+export interface TenantAuditResult {
+  restaurantId: string;
+  restaurantName: string;
+  category:
+    | 'ACTIVE_PAID_PRESERVED'
+    | 'TRIAL_VALID_UNCHANGED'
+    | 'TRIAL_CORRECTED_TO_14_DAYS'
+    | 'TRIAL_EXPIRED_LOCKED'
+    | 'NEEDS_MANUAL_REVIEW';
+  originalTrialStart: string | null;
+  previousTrialEnd: string | null;
+  correctedTrialEnd: string | null;
+  isEntitled: boolean;
+  remainingDays: number;
+  reason: string;
+}
+
+export function parseValidTimestampMs(value?: string | number | Date | null): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : null;
+  }
+  if (value instanceof Date) {
+    const t = value.getTime();
+    return Number.isFinite(t) && t > 0 ? t : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+/**
+ * Formats a timestamp/ISO string in India Standard Time (Asia/Kolkata) for consistent user display.
+ */
+export function formatDateInIST(value?: string | number | Date | null): string {
+  const ms = parseValidTimestampMs(value);
+  if (ms === null) return 'N/A';
+  try {
+    return new Intl.DateTimeFormat('en-IN', {
+      timeZone: STOQO_DISPLAY_TIMEZONE,
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    }).format(new Date(ms));
+  } catch {
+    return new Date(ms).toISOString().slice(0, 10);
+  }
+}
+
+export function formatDateTimeInIST(value?: string | number | Date | null): string {
+  const ms = parseValidTimestampMs(value);
+  if (ms === null) return 'N/A';
+  try {
+    const formatted = new Intl.DateTimeFormat('en-IN', {
+      timeZone: STOQO_DISPLAY_TIMEZONE,
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    }).format(new Date(ms));
+    return `${formatted} IST`;
+  } catch {
+    return `${new Date(ms).toISOString()} UTC`;
+  }
+}
+
+/**
+ * Computes the exact 14-day trial window for a new restaurant signup.
+ */
+export function buildInitialTrialWindow(startMs: number = Date.now()): {
+  startIso: string;
+  trialEndIso: string;
+} {
+  const startIso = new Date(startMs).toISOString();
+  const trialEndIso = new Date(startMs + STOQO_FREE_TRIAL_MS).toISOString();
+  return { startIso, trialEndIso };
+}
+
+/**
+ * Resolves the authoritative 14-day trial window for an account without EVER:
+ * - Resetting trial start dates on login/refresh
+ * - Extending an already-expired trial
+ * - Granting a fresh 14-day trial to existing or ambiguous accounts
+ */
+export function computeCanonicalTrialWindow(
+  restaurant?: Pick<Restaurant, 'createdAt'> & { subscription?: Record<string, any> } | null,
+  sub?: Partial<Subscription> | null
+): CanonicalTrialWindow {
+  const legacySub = (restaurant as any)?.subscription;
+
+  // Collect all legitimate candidate start timestamps and pick the EARLIEST valid one
+  // so no mutation can push the trial start forward.
+  const startCandidatesMs = [
+    parseValidTimestampMs(sub?.trialStartDate),
+    parseValidTimestampMs(sub?.startDate),
+    parseValidTimestampMs(sub?.createdAt),
+    parseValidTimestampMs(restaurant?.createdAt),
+    parseValidTimestampMs(legacySub?.trialStartDate),
+    parseValidTimestampMs(legacySub?.startDate),
+  ].filter((t): t is number => t !== null);
+
+  const trialStartMs = startCandidatesMs.length > 0 ? Math.min(...startCandidatesMs) : null;
+  const trialStartIso = trialStartMs !== null ? new Date(trialStartMs).toISOString() : null;
+
+  const storedTrialEndMs =
+    parseValidTimestampMs(sub?.trialEndDate) ??
+    parseValidTimestampMs(legacySub?.trialEndsAt) ??
+    parseValidTimestampMs(legacySub?.trialEndDate);
+  const storedTrialEndIso = storedTrialEndMs !== null ? new Date(storedTrialEndMs).toISOString() : null;
+
+  if (trialStartMs === null) {
+    // Ambiguous record: missing trial start date AND restaurant createdAt.
+    // Never invent a fresh 14-day window!
+    if (storedTrialEndMs !== null) {
+      return {
+        trialStartIso: null,
+        trialStartMs: null,
+        canonicalTrialEndIso: storedTrialEndIso,
+        canonicalTrialEndMs: storedTrialEndMs,
+        effectiveTrialEndIso: storedTrialEndIso,
+        effectiveTrialEndMs: storedTrialEndMs,
+        storedTrialEndIso,
+        needsAuditCorrection: false,
+        needsManualReview: true,
+        auditFlagReason: 'MISSING_TRIAL_START_DATE',
+      };
+    }
+
+    return {
+      trialStartIso: null,
+      trialStartMs: null,
+      canonicalTrialEndIso: null,
+      canonicalTrialEndMs: null,
+      effectiveTrialEndIso: null,
+      effectiveTrialEndMs: null,
+      storedTrialEndIso: null,
+      needsAuditCorrection: false,
+      needsManualReview: true,
+      auditFlagReason: 'MISSING_TRIAL_TIMESTAMPS',
+    };
+  }
+
+  const canonicalTrialEndMs = trialStartMs + STOQO_FREE_TRIAL_MS;
+  const canonicalTrialEndIso = new Date(canonicalTrialEndMs).toISOString();
+
+  // Tolerance of 5 minutes for minor timestamp rounding during onboarding batch creation
+  const DRIFT_TOLERANCE_MS = 5 * 60 * 1000;
+
+  if (storedTrialEndMs === null) {
+    // Missing trialEndDate on an existing account -> derive strictly from original start + 14 days
+    return {
+      trialStartIso,
+      trialStartMs,
+      canonicalTrialEndIso,
+      canonicalTrialEndMs,
+      effectiveTrialEndIso: canonicalTrialEndIso,
+      effectiveTrialEndMs: canonicalTrialEndMs,
+      storedTrialEndIso: null,
+      needsAuditCorrection: true,
+      needsManualReview: false,
+      auditFlagReason: 'MISSING_TRIAL_END_DERIVED_FROM_START',
+    };
+  }
+
+  if (storedTrialEndMs > canonicalTrialEndMs + DRIFT_TOLERANCE_MS) {
+    // Erroneous trial expiry beyond 14 days (e.g. accidentally set to 30 days) -> clamp back to exact 14 days
+    return {
+      trialStartIso,
+      trialStartMs,
+      canonicalTrialEndIso,
+      canonicalTrialEndMs,
+      effectiveTrialEndIso: canonicalTrialEndIso,
+      effectiveTrialEndMs: canonicalTrialEndMs,
+      storedTrialEndIso,
+      needsAuditCorrection: true,
+      needsManualReview: false,
+      auditFlagReason: 'TRIAL_EXCEEDED_14_DAYS_CLAMPED',
+    };
+  }
+
+  // Never extend an existing trial that ended earlier than canonicalTrialEndMs
+  const effectiveTrialEndMs = Math.min(storedTrialEndMs, canonicalTrialEndMs);
+  const effectiveTrialEndIso = new Date(effectiveTrialEndMs).toISOString();
+
+  return {
+    trialStartIso,
+    trialStartMs,
+    canonicalTrialEndIso,
+    canonicalTrialEndMs,
+    effectiveTrialEndIso,
+    effectiveTrialEndMs,
+    storedTrialEndIso,
+    needsAuditCorrection: false,
+    needsManualReview: false,
+    auditFlagReason: null,
+  };
+}
+
+/**
+ * Evaluates full subscription & 14-day trial entitlement against an authoritative clock.
+ * - Preserves active paid subscriptions untouched.
+ * - Calculates dynamic countdown strictly from stored trial start + 14 days.
+ * - Immediately locks access once remainingMs <= 0 (after 14 days without paid activation).
+ */
+export function evaluateSubscriptionEntitlement(
+  restaurant?: (Pick<Restaurant, 'createdAt'> & { subscription?: Record<string, any> }) | null,
+  sub?: Partial<Subscription> | null,
+  authoritativeNowMs: number = Date.now()
+): SubscriptionEntitlement {
+  const legacySub = (restaurant as any)?.subscription;
+  const rawStatus = (sub?.status || legacySub?.status || 'trialing') as string;
+  const normalizedRaw = rawStatus.toUpperCase();
+  const nowIso = new Date(authoritativeNowMs).toISOString();
+
+  const trialWindow = computeCanonicalTrialWindow(restaurant, sub);
+
+  // 1. Check active paid subscription first (ALWAYS preserve active paid subscriptions)
+  const paidPeriodEndMs =
+    parseValidTimestampMs(sub?.currentPeriodEnd) ??
+    parseValidTimestampMs(legacySub?.currentPeriodEnd);
+
+  const hasPaidActivationEvidence = Boolean(
+    sub?.razorpayPaymentId ||
+      sub?.lastVerifiedPaymentAt ||
+      sub?.razorpaySubscriptionId ||
+      normalizedRaw === 'ACTIVE'
+  );
+
+  const isPaidStatus =
+    normalizedRaw === 'ACTIVE' ||
+    ((normalizedRaw === 'CANCELLED' || normalizedRaw === 'CANCELED') &&
+      Boolean(sub?.cancelAtPeriodEnd) &&
+      hasPaidActivationEvidence);
+
+  if (isPaidStatus && paidPeriodEndMs !== null && paidPeriodEndMs > authoritativeNowMs) {
+    const remainingMs = Math.max(0, paidPeriodEndMs - authoritativeNowMs);
+    const remainingDays = Math.max(1, Math.ceil(remainingMs / MS_PER_DAY));
+    const activePeriodEndIso = new Date(paidPeriodEndMs).toISOString();
+
+    return {
+      status: normalizedRaw === 'CANCELLED' ? 'CANCELLED' : 'ACTIVE',
+      rawStatus,
+      isEntitled: true,
+      isPaidActive: true,
+      isTrialActive: false,
+      isTrialExpired: false,
+      trialStartDate: trialWindow.trialStartIso,
+      trialEndDate: trialWindow.effectiveTrialEndIso,
+      activePeriodEndDate: activePeriodEndIso,
+      effectiveExpiryDate: activePeriodEndIso,
+      remainingDays,
+      remainingMs,
+      countdownLabel:
+        normalizedRaw === 'CANCELLED'
+          ? `Active until ${formatDateInIST(activePeriodEndIso)}`
+          : `Pro Active • Renews ${formatDateInIST(activePeriodEndIso)}`,
+      shortBadgeLabel: 'Pro Active',
+      formattedExpiryIst: formatDateInIST(activePeriodEndIso),
+      formattedExpiryDateTimeIst: formatDateTimeInIST(activePeriodEndIso),
+      formattedTrialStartIst: formatDateInIST(trialWindow.trialStartIso),
+      needsAuditCorrection: false,
+      needsManualReview: false,
+      auditFlagReason: null,
+      authoritativeNowIso: nowIso,
+    };
+  }
+
+  // If paid subscription exists and has already expired
+  if (normalizedRaw === 'ACTIVE' && paidPeriodEndMs !== null && paidPeriodEndMs <= authoritativeNowMs) {
+    const expiredIso = new Date(paidPeriodEndMs).toISOString();
+    return {
+      status: 'EXPIRED',
+      rawStatus,
+      isEntitled: false,
+      isPaidActive: false,
+      isTrialActive: false,
+      isTrialExpired: true,
+      trialStartDate: trialWindow.trialStartIso,
+      trialEndDate: trialWindow.effectiveTrialEndIso,
+      activePeriodEndDate: expiredIso,
+      effectiveExpiryDate: expiredIso,
+      remainingDays: 0,
+      remainingMs: 0,
+      countdownLabel: 'Subscription expired',
+      shortBadgeLabel: 'Expired',
+      formattedExpiryIst: formatDateInIST(expiredIso),
+      formattedExpiryDateTimeIst: formatDateTimeInIST(expiredIso),
+      formattedTrialStartIst: formatDateInIST(trialWindow.trialStartIso),
+      needsAuditCorrection: false,
+      needsManualReview: false,
+      auditFlagReason: null,
+      authoritativeNowIso: nowIso,
+    };
+  }
+
+  // 2. Evaluate 14-day Free Trial strictly from canonical trial window
+  const effectiveTrialEndMs = trialWindow.effectiveTrialEndMs;
+  const effectiveTrialEndIso = trialWindow.effectiveTrialEndIso;
+
+  // If record is ambiguous with no valid end timestamp at all -> fail closed (do NOT grant free time)
+  if (effectiveTrialEndMs === null || effectiveTrialEndIso === null) {
+    return {
+      status: 'EXPIRED',
+      rawStatus,
+      isEntitled: false,
+      isPaidActive: false,
+      isTrialActive: false,
+      isTrialExpired: true,
+      trialStartDate: trialWindow.trialStartIso,
+      trialEndDate: null,
+      activePeriodEndDate: null,
+      effectiveExpiryDate: null,
+      remainingDays: 0,
+      remainingMs: 0,
+      countdownLabel: 'Trial expired',
+      shortBadgeLabel: 'Expired',
+      formattedExpiryIst: 'N/A',
+      formattedExpiryDateTimeIst: 'N/A',
+      formattedTrialStartIst: 'N/A',
+      needsAuditCorrection: false,
+      needsManualReview: true,
+      auditFlagReason: trialWindow.auditFlagReason || 'MISSING_TRIAL_TIMESTAMPS',
+      authoritativeNowIso: nowIso,
+    };
+  }
+
+  // Explicitly expired/cancelled accounts stay expired (never re-opened)
+  const explicitlyEnded =
+    normalizedRaw === 'EXPIRED' ||
+    normalizedRaw === 'CANCELLED' ||
+    normalizedRaw === 'CANCELED';
+
+  const remainingMs = effectiveTrialEndMs - authoritativeNowMs;
+
+  if (explicitlyEnded || remainingMs <= 0) {
+    const expiredStatus: LifecycleStatus =
+      normalizedRaw === 'PAYMENT_FAILED' || normalizedRaw === 'PAST_DUE'
+        ? 'PAYMENT_FAILED'
+        : normalizedRaw === 'CANCELLED' || normalizedRaw === 'CANCELED'
+        ? 'CANCELLED'
+        : 'EXPIRED';
+
+    return {
+      status: expiredStatus,
+      rawStatus,
+      isEntitled: false,
+      isPaidActive: false,
+      isTrialActive: false,
+      isTrialExpired: true,
+      trialStartDate: trialWindow.trialStartIso,
+      trialEndDate: effectiveTrialEndIso,
+      activePeriodEndDate: null,
+      effectiveExpiryDate: effectiveTrialEndIso,
+      remainingDays: 0,
+      remainingMs: 0,
+      countdownLabel: 'Trial expired',
+      shortBadgeLabel: 'Trial expired',
+      formattedExpiryIst: formatDateInIST(effectiveTrialEndIso),
+      formattedExpiryDateTimeIst: formatDateTimeInIST(effectiveTrialEndIso),
+      formattedTrialStartIst: formatDateInIST(trialWindow.trialStartIso),
+      needsAuditCorrection: trialWindow.needsAuditCorrection,
+      needsManualReview: trialWindow.needsManualReview,
+      auditFlagReason: trialWindow.auditFlagReason,
+      authoritativeNowIso: nowIso,
+    };
+  }
+
+  // Active within the 14-day free trial window
+  // Cap at 14 days max; Day 0 -> 14 days remaining, Day 1 -> 13 days remaining, ..., Day 13 -> 1 day remaining
+  const remainingDays = Math.min(
+    STOQO_FREE_TRIAL_DAYS,
+    Math.max(1, Math.ceil(remainingMs / MS_PER_DAY))
+  );
+  const countdownLabel =
+    remainingDays === 1 ? '1 day remaining' : `${remainingDays} days remaining`;
+  const shortBadgeLabel = remainingDays === 1 ? '1 day left' : `${remainingDays} days left`;
+
+  return {
+    status: 'TRIAL',
+    rawStatus,
+    isEntitled: true,
+    isPaidActive: false,
+    isTrialActive: true,
+    isTrialExpired: false,
+    trialStartDate: trialWindow.trialStartIso,
+    trialEndDate: effectiveTrialEndIso,
+    activePeriodEndDate: null,
+    effectiveExpiryDate: effectiveTrialEndIso,
+    remainingDays,
+    remainingMs,
+    countdownLabel,
+    shortBadgeLabel,
+    formattedExpiryIst: formatDateInIST(effectiveTrialEndIso),
+    formattedExpiryDateTimeIst: formatDateTimeInIST(effectiveTrialEndIso),
+    formattedTrialStartIst: formatDateInIST(trialWindow.trialStartIso),
+    needsAuditCorrection: trialWindow.needsAuditCorrection,
+    needsManualReview: trialWindow.needsManualReview,
+    auditFlagReason: trialWindow.auditFlagReason,
+    authoritativeNowIso: nowIso,
+  };
+}
+
+/**
+ * Audits a batch of restaurant accounts and classifies safe corrective actions.
+ * Guarantees:
+ * - Never grants a fresh 14-day trial to existing accounts
+ * - Never resets original trial start dates
+ * - Never extends an already-expired trial
+ * - Preserves active paid subscriptions completely
+ * - Flags ambiguous records for review rather than granting extra free time
+ */
+export function auditRestaurantSubscriptionRecords(
+  records: TenantAuditRecordInput[],
+  authoritativeNowMs: number = Date.now()
+): TenantAuditResult[] {
+  return records.map((rec) => {
+    const restMock = {
+      createdAt: rec.restaurantCreatedAt || '',
+      subscription: rec.legacySubscription || undefined,
+    };
+    const entitlement = evaluateSubscriptionEntitlement(
+      restMock,
+      rec.subscription || null,
+      authoritativeNowMs
+    );
+
+    const previousTrialEnd =
+      rec.subscription?.trialEndDate ||
+      rec.legacySubscription?.trialEndsAt ||
+      rec.legacySubscription?.trialEndDate ||
+      null;
+
+    if (entitlement.isPaidActive) {
+      return {
+        restaurantId: rec.restaurantId,
+        restaurantName: rec.restaurantName || rec.restaurantId,
+        category: 'ACTIVE_PAID_PRESERVED',
+        originalTrialStart: entitlement.trialStartDate,
+        previousTrialEnd,
+        correctedTrialEnd: entitlement.trialEndDate,
+        isEntitled: true,
+        remainingDays: entitlement.remainingDays,
+        reason: 'Active paid subscription preserved without modification.',
+      };
+    }
+
+    if (entitlement.needsManualReview) {
+      return {
+        restaurantId: rec.restaurantId,
+        restaurantName: rec.restaurantName || rec.restaurantId,
+        category: 'NEEDS_MANUAL_REVIEW',
+        originalTrialStart: entitlement.trialStartDate,
+        previousTrialEnd,
+        correctedTrialEnd: entitlement.trialEndDate,
+        isEntitled: entitlement.isEntitled,
+        remainingDays: entitlement.remainingDays,
+        reason: `Flagged for manual review (${entitlement.auditFlagReason}); no extra free trial time granted.`,
+      };
+    }
+
+    if (entitlement.needsAuditCorrection) {
+      return {
+        restaurantId: rec.restaurantId,
+        restaurantName: rec.restaurantName || rec.restaurantId,
+        category: 'TRIAL_CORRECTED_TO_14_DAYS',
+        originalTrialStart: entitlement.trialStartDate,
+        previousTrialEnd,
+        correctedTrialEnd: entitlement.trialEndDate,
+        isEntitled: entitlement.isEntitled,
+        remainingDays: entitlement.remainingDays,
+        reason: `Trial expiry corrected to exact original start + 14 days (${entitlement.auditFlagReason}).`,
+      };
+    }
+
+    if (!entitlement.isEntitled) {
+      return {
+        restaurantId: rec.restaurantId,
+        restaurantName: rec.restaurantName || rec.restaurantId,
+        category: 'TRIAL_EXPIRED_LOCKED',
+        originalTrialStart: entitlement.trialStartDate,
+        previousTrialEnd,
+        correctedTrialEnd: entitlement.trialEndDate,
+        isEntitled: false,
+        remainingDays: 0,
+        reason: '14-day free trial expired; account locked until verified ₹699/month payment.',
+      };
+    }
+
+    return {
+      restaurantId: rec.restaurantId,
+      restaurantName: rec.restaurantName || rec.restaurantId,
+      category: 'TRIAL_VALID_UNCHANGED',
+      originalTrialStart: entitlement.trialStartDate,
+      previousTrialEnd,
+      correctedTrialEnd: entitlement.trialEndDate,
+      isEntitled: true,
+      remainingDays: entitlement.remainingDays,
+      reason: `Valid 14-day free trial (${entitlement.countdownLabel}).`,
+    };
+  });
+}

@@ -131,12 +131,18 @@ export const AIAssistantView: React.FC = () => {
     setLoading(true);
 
     try {
+      const idToken = user ? await user.getIdToken() : '';
       const response = await fetch('/api/ai/assistant', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({
+          restaurantId: activeRestaurantId,
           question: textToSend.trim(),
           context: {
+            restaurantId: activeRestaurantId,
             restaurantName: activeRestaurant?.name,
             totalStockValue,
             totalCashBlocked,
@@ -159,7 +165,7 @@ export const AIAssistantView: React.FC = () => {
 
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || `Server responded with status ${response.status}`);
+        throw new Error(errData.message || errData.error || `Server responded with status ${response.status}`);
       }
 
       const data = await response.json();

@@ -136,24 +136,25 @@ export async function createRestaurantWithDefaults(
       batch.set(deptRef, deptData);
     });
 
-    // 4. Initialize 14-day Free Trial Subscription
+    // 4. Initialize exact 14-day Free Trial Subscription (₹699/month = 69900 paise after trial)
     const subRef = doc(getTenantCol(restaurantId, 'subscriptions'), 'current');
-    const trialEnd = new Date();
-    trialEnd.setDate(trialEnd.getDate() + 14);
+    const createdAtMs = Date.parse(now);
+    const trialEndIso = new Date(createdAtMs + 14 * 24 * 60 * 60 * 1000).toISOString();
 
     const subData: Subscription = {
       id: 'current',
       restaurantId,
-      planId: 'stoqo_professional_monthly_799',
+      planId: 'stoqo_professional_monthly_699',
       planName: 'STOQO PROFESSIONAL',
       status: 'trialing',
       startDate: now,
-      trialEndDate: trialEnd.toISOString(),
+      trialStartDate: now,
+      trialEndDate: trialEndIso,
       currentPeriodStart: now,
-      currentPeriodEnd: trialEnd.toISOString(),
+      currentPeriodEnd: trialEndIso,
       cancelAtPeriodEnd: false,
-      amount: 799,
-      amountInPaise: 79900,
+      amount: 699,
+      amountInPaise: 69900,
       currency: 'INR',
       billingCycle: 'MONTHLY',
       createdAt: now,

@@ -47,7 +47,7 @@ interface DashboardViewProps {
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
-  const { activeRestaurant, activeRestaurantId } = useAuth();
+  const { activeRestaurant, activeRestaurantId, user } = useAuth();
 
   const [items, setItems] = useState<Item[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
@@ -242,11 +242,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
   const fetchAiDailyBrief = async () => {
     try {
       setLoadingBrief(true);
+      const idToken = user ? await user.getIdToken() : '';
       const res = await fetch('/api/ai/daily-brief', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({
+          restaurantId: activeRestaurantId,
           context: {
+            restaurantId: activeRestaurantId,
             restaurantName: activeRestaurant?.name,
             totalStockValue,
             totalCashBlocked,

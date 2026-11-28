@@ -71,7 +71,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isOpenMobile,
   onCloseMobile,
 }) => {
-  const { hasRole, activeRole, activeRestaurant } = useAuth();
+  const { hasRole, activeRole, activeRestaurant, entitlement } = useAuth();
 
   const navSections: { title: string; items: NavItem[] }[] = [
     {
@@ -115,7 +115,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'pos_integration', label: 'POS Integration (Petpooja/eZee)', icon: ArrowRightLeft, allowedRoles: ['OWNER', 'MANAGER'] },
         { id: 'staff', label: 'Staff & Roles', icon: Users, allowedRoles: ['OWNER', 'MANAGER'] },
         { id: 'audit_logs', label: 'Audit Trail', icon: History, allowedRoles: ['OWNER', 'MANAGER'] },
-        { id: 'subscription', label: 'Subscription (₹799/mo)', icon: ShieldCheck, allowedRoles: ['OWNER'] },
+        { id: 'subscription', label: 'Subscription (₹699/mo)', icon: ShieldCheck, allowedRoles: ['OWNER'] },
         { id: 'settings', label: 'Settings', icon: Settings, allowedRoles: ['OWNER', 'MANAGER'] },
       ],
     },
@@ -217,9 +217,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {/* Subscription trial strip & Legal Page Links */}
         <div className="p-3 border-t border-stone-800 text-[11px] bg-stone-950/40 space-y-2">
-          <div className="flex items-center justify-between text-stone-400">
-            <span>₹799/mo Pro SaaS</span>
-            <span className="text-emerald-400 font-medium">14-Day Trial</span>
+          <div className="flex items-center justify-between gap-2 text-stone-400">
+            <span>₹699/mo Pro SaaS</span>
+            <span
+              className={`font-semibold truncate ${
+                entitlement.isPaidActive
+                  ? 'text-emerald-400'
+                  : entitlement.isTrialExpired
+                  ? 'text-rose-400'
+                  : entitlement.remainingDays <= 3
+                  ? 'text-amber-400'
+                  : 'text-emerald-400'
+              }`}
+              title={entitlement.countdownLabel}
+            >
+              {entitlement.shortBadgeLabel}
+            </span>
           </div>
           <div className="pt-2 border-t border-stone-800/80 flex items-center justify-between text-[10px] text-stone-400">
             <a

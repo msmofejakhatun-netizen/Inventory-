@@ -355,7 +355,7 @@ export const AuthView: React.FC = () => {
               </div>
               <div className="flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>14-day full access trial included (₹799/mo)</span>
+                <span>14-day full access trial included (₹699/mo)</span>
               </div>
             </div>
 

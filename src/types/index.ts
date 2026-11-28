@@ -485,6 +485,7 @@ export interface Subscription {
   planName?: string;
   status: SubscriptionStatus;
   startDate: string;
+  trialStartDate?: string;
   trialEndDate: string;
   currentPeriodStart: string;
   currentPeriodEnd: string;
@@ -496,8 +497,11 @@ export interface Subscription {
   razorpaySubscriptionId?: string;
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
+  processedPaymentIds?: string[];
   lastVerifiedPaymentAt?: string;
   renewalNoticeAccepted?: boolean;
+  auditFlag?: string | null;
+  lastError?: string;
   createdAt: string;
   updatedAt: string;
 }

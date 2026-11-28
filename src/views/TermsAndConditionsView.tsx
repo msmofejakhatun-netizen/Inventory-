@@ -292,7 +292,7 @@ export const TermsAndConditionsView: React.FC<TermsAndConditionsViewProps> = ({ 
               <p>STOQO offers paid subscription plans.</p>
               <p>
                 The current standard monthly subscription price is{' '}
-                <strong>₹799 per month</strong>, unless a different price or promotional offer is clearly displayed at the time of purchase.
+                <strong>₹699 per month</strong>, unless a different price or promotional offer is clearly displayed at the time of purchase.
               </p>
               <p>Subscription terms:</p>
               <ul className="list-disc pl-5 space-y-1.5">

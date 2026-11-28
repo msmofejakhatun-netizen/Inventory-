@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   User as FirebaseUser,
   onAuthStateChanged,
@@ -26,9 +26,21 @@ import {
 } from 'firebase/firestore';
 import { auth, db, validateFirebaseConnection } from '../firebase/config';
 import { handleFirestoreError, OperationType } from '../firebase/errorHandler';
-import { UserProfile, Restaurant, RestaurantUser, StaffAuthorization, UserRole, AuditLog } from '../types';
+import {
+  UserProfile,
+  Restaurant,
+  RestaurantUser,
+  StaffAuthorization,
+  UserRole,
+  AuditLog,
+  Subscription,
+} from '../types';
 import { syncUserAuthorizations } from '../services/restaurantService';
 import { validateDisplayName } from '../utils/profileValidation';
+import {
+  evaluateSubscriptionEntitlement,
+  type SubscriptionEntitlement,
+} from '../utils/subscriptionEntitlement';
 
 export type LoadingStage = 'connecting' | 'authenticating' | 'fetching_data' | 'syncing_inventory' | 'ready';
 
@@ -55,6 +67,11 @@ interface AuthContextType {
   refreshRestaurants: () => Promise<void>;
   hasRole: (allowedRoles: UserRole[]) => boolean;
   updateOwnProfileName: (newName: string) => Promise<{ success: boolean; normalizedName?: string; error?: string }>;
+  subscription: Subscription | null;
+  subscriptionLoading: boolean;
+  entitlement: SubscriptionEntitlement;
+  serverClockOffsetMs: number;
+  refreshServerClock: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -71,6 +88,144 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [loadingProgress, setLoadingProgress] = useState<number>(25);
   const [error, setError] = useState<string | null>(null);
   const [isFirebaseOffline, setIsFirebaseOffline] = useState<boolean>(false);
+  const [subscription, setSubscription] = useState<Subscription | null>(null);
+  const [subscriptionLoading, setSubscriptionLoading] = useState<boolean>(false);
+  const [serverClockOffsetMs, setServerClockOffsetMs] = useState<number>(0);
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
+  const reconciledAuditRef = useRef<Set<string>>(new Set());
+
+  // Sync authoritative server clock to prevent client clock drift/tampering on countdown
+  const refreshServerClock = async () => {
+    try {
+      const res = await fetch('/api/subscription/status', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (typeof data?.serverTimeMs === 'number' && Number.isFinite(data.serverTimeMs)) {
+        const localNow = Date.now();
+        setServerClockOffsetMs(data.serverTimeMs - localNow);
+        setNowTickMs(localNow);
+      }
+    } catch {
+      // Non-fatal: falls back to local clock until server responds
+    }
+  };
+
+  useEffect(() => {
+    refreshServerClock();
+    // Recalculate countdown every 60s while app is open
+    const intervalId = window.setInterval(() => {
+      setNowTickMs(Date.now());
+    }, 60 * 1000);
+
+    // Recalculate immediately when returning to the app or refocusing the tab
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        setNowTickMs(Date.now());
+        refreshServerClock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+    };
+  }, []);
+
+  // Real-time subscription document listener for the active restaurant
+  useEffect(() => {
+    if (!user || !activeRestaurantId) {
+      setSubscription(null);
+      setSubscriptionLoading(false);
+      return;
+    }
+
+    setSubscriptionLoading(true);
+    setNowTickMs(Date.now());
+    refreshServerClock();
+
+    const subRef = doc(db, 'restaurants', activeRestaurantId, 'subscriptions', 'current');
+    const unsubscribe = onSnapshot(
+      subRef,
+      (snap) => {
+        if (snap.exists()) {
+          setSubscription(snap.data() as Subscription);
+        } else {
+          setSubscription(null);
+        }
+        setSubscriptionLoading(false);
+      },
+      (err) => {
+        console.warn('Subscription entitlement listener warning:', err);
+        setSubscriptionLoading(false);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [user, activeRestaurantId]);
+
+  const entitlement = useMemo(
+    () =>
+      evaluateSubscriptionEntitlement(
+        activeRestaurant,
+        subscription,
+        nowTickMs + serverClockOffsetMs
+      ),
+    [activeRestaurant, subscription, nowTickMs, serverClockOffsetMs]
+  );
+
+  // Safe non-extending audit reconciliation for existing accounts with >14d erroneous trial expiry
+  // Never resets trial start date, never extends expired trials, never touches active paid subscriptions
+  useEffect(() => {
+    if (
+      !user ||
+      !activeRestaurantId ||
+      !subscription ||
+      subscriptionLoading ||
+      entitlement.isPaidActive ||
+      !entitlement.needsAuditCorrection ||
+      !entitlement.trialEndDate
+    ) {
+      return;
+    }
+
+    const isOwner = activeRole === 'OWNER' || activeRestaurant?.ownerUid === user.uid;
+    if (!isOwner) return;
+
+    const reconcileKey = `${activeRestaurantId}:${entitlement.trialEndDate}`;
+    if (reconciledAuditRef.current.has(reconcileKey)) return;
+    reconciledAuditRef.current.add(reconcileKey);
+
+    const subRef = doc(db, 'restaurants', activeRestaurantId, 'subscriptions', 'current');
+    const updatePayload: Record<string, any> = {
+      trialEndDate: entitlement.trialEndDate,
+      currentPeriodEnd: entitlement.trialEndDate,
+      auditFlag: entitlement.auditFlagReason || 'TRIAL_CORRECTED_TO_14_DAYS',
+      updatedAt: new Date(nowTickMs + serverClockOffsetMs).toISOString(),
+    };
+    if (!subscription.trialStartDate && entitlement.trialStartDate) {
+      updatePayload.trialStartDate = entitlement.trialStartDate;
+    }
+    if (entitlement.isTrialExpired) {
+      updatePayload.status = 'EXPIRED';
+    }
+
+    updateDoc(subRef, updatePayload).catch((err) => {
+      console.warn('Non-fatal trial audit reconciliation skipped:', err);
+    });
+  }, [
+    user,
+    activeRestaurantId,
+    activeRestaurant?.ownerUid,
+    activeRole,
+    subscription,
+    subscriptionLoading,
+    entitlement,
+    nowTickMs,
+    serverClockOffsetMs,
+  ]);
 
   // 1. Initial connection verification
   useEffect(() => {
@@ -640,6 +795,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         refreshRestaurants,
         hasRole,
         updateOwnProfileName,
+        subscription,
+        subscriptionLoading,
+        entitlement,
+        serverClockOffsetMs,
+        refreshServerClock,
       }}
     >
       {children}

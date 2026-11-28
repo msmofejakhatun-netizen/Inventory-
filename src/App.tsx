@@ -33,6 +33,7 @@ import { TermsAndConditionsView } from './views/TermsAndConditionsView';
 import { LegalFooter } from './components/layout/LegalFooter';
 import { LoadingScreen } from './components/loading/LoadingScreen';
 import { OfflineBanner } from './components/pwa/OfflineBanner';
+import { ExpiredTrialScreen } from './components/subscription/ExpiredTrialScreen';
 
 function getPublicLegalRoute(): 'privacy' | 'terms' | null {
   if (typeof window === 'undefined') return null;
@@ -96,6 +97,8 @@ const AppContent: React.FC = () => {
     retryInitialization,
     userRestaurants,
     activeRestaurant,
+    subscriptionLoading,
+    entitlement,
   } = useAuth();
   const [activeTab, setActiveTab] = useState<NavTab>(readInitialActiveTab);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -179,6 +182,28 @@ const AppContent: React.FC = () => {
     );
   }
 
+  // Wait for active restaurant's subscription status before rendering protected app
+  if (subscriptionLoading) {
+    return (
+      <div className="min-h-screen bg-stone-100 flex items-center justify-center p-6">
+        <div className="bg-white rounded-xl border border-stone-200 px-6 py-5 shadow-xs flex items-center gap-3 text-xs font-semibold text-stone-700">
+          <div className="w-4 h-4 rounded-full border-2 border-stone-300 border-t-[#FF5A1F] animate-spin" />
+          <span>Verifying STOQO subscription status...</span>
+        </div>
+      </div>
+    );
+  }
+
+  // Automatic Account Lock: block protected STOQO app when 14-day free trial or subscription has expired
+  if (!entitlement.isEntitled) {
+    return (
+      <>
+        <OfflineBanner />
+        <ExpiredTrialScreen />
+      </>
+    );
+  }
+
   // Main SaaS layout
   return (
     <div className="flex h-screen bg-stone-100/70 text-stone-900 overflow-hidden font-sans">
@@ -199,6 +224,7 @@ const AppContent: React.FC = () => {
         <Header
           onToggleMobileMenu={() => setIsMobileMenuOpen((prev) => !prev)}
           onOpenNewRestaurantModal={() => {}}
+          onOpenSubscription={() => setActiveTab('subscription')}
         />
 
         <main className="flex-1 overflow-y-auto p-4 md:p-6 lg:p-8">
