@@ -227,6 +227,100 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     serverClockOffsetMs,
   ]);
 
+  // Sync any verified server-side Razorpay webhook subscription updates into Firestore (Owner session)
+  useEffect(() => {
+    if (!user || !activeRestaurantId || subscriptionLoading) return;
+    const isOwner = activeRole === 'OWNER' || activeRestaurant?.ownerUid === user.uid;
+    if (!isOwner) return;
+
+    let cancelled = false;
+
+    const syncVerifiedWebhookUpdate = async () => {
+      try {
+        const idToken = await user.getIdToken();
+        const res = await fetch(
+          `/api/subscription/entitlement?restaurantId=${encodeURIComponent(activeRestaurantId)}`,
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${idToken}` },
+            cache: 'no-store',
+          }
+        );
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        const pending = data?.verifiedWebhookSync;
+        if (!pending || !pending.eventId || cancelled) return;
+
+        const syncKey = `wh:${activeRestaurantId}:${pending.eventId}`;
+        if (reconciledAuditRef.current.has(syncKey)) return;
+        reconciledAuditRef.current.add(syncKey);
+
+        const subRef = doc(db, 'restaurants', activeRestaurantId, 'subscriptions', 'current');
+        const existingIds = Array.isArray(subscription?.processedPaymentIds)
+          ? subscription.processedPaymentIds
+          : [];
+
+        const payload: Record<string, any> = {
+          id: 'current',
+          restaurantId: activeRestaurantId,
+          planId: pending.planId,
+          planName: pending.planName,
+          status: pending.status,
+          amount: pending.amount,
+          amountInPaise: pending.amountInPaise,
+          currency: pending.currency,
+          billingCycle: pending.billingCycle,
+          updatedAt: pending.updatedAt,
+          ...(pending.razorpayPaymentId
+            ? {
+                razorpayPaymentId: pending.razorpayPaymentId,
+                processedPaymentIds: Array.from(
+                  new Set([...existingIds, pending.razorpayPaymentId])
+                ),
+              }
+            : {}),
+          ...(pending.razorpayOrderId ? { razorpayOrderId: pending.razorpayOrderId } : {}),
+          ...(pending.razorpaySubscriptionId
+            ? { razorpaySubscriptionId: pending.razorpaySubscriptionId }
+            : {}),
+          ...(pending.currentPeriodStart
+            ? { currentPeriodStart: pending.currentPeriodStart }
+            : {}),
+          ...(pending.currentPeriodEnd ? { currentPeriodEnd: pending.currentPeriodEnd } : {}),
+          ...(typeof pending.cancelAtPeriodEnd === 'boolean'
+            ? { cancelAtPeriodEnd: pending.cancelAtPeriodEnd }
+            : {}),
+          ...(pending.lastVerifiedPaymentAt
+            ? { lastVerifiedPaymentAt: pending.lastVerifiedPaymentAt }
+            : {}),
+          ...(pending.lastError ? { lastError: pending.lastError } : {}),
+        };
+
+        await setDoc(subRef, payload, { merge: true });
+
+        if (pending.status === 'ACTIVE' && pending.currentPeriodEnd) {
+          await updateDoc(doc(db, 'restaurants', activeRestaurantId), {
+            'subscription.plan': pending.planName,
+            'subscription.planId': pending.planId,
+            'subscription.status': 'ACTIVE',
+            'subscription.amount': pending.amount,
+            'subscription.amountInPaise': pending.amountInPaise,
+            'subscription.currency': pending.currency,
+            'subscription.billingCycle': pending.billingCycle,
+            'subscription.currentPeriodEnd': pending.currentPeriodEnd,
+          });
+        }
+      } catch {
+        // Non-fatal webhook reconciliation skip
+      }
+    };
+
+    syncVerifiedWebhookUpdate();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, activeRestaurantId, activeRestaurant?.ownerUid, activeRole, subscriptionLoading]);
+
   // 1. Initial connection verification
   useEffect(() => {
     validateFirebaseConnection().then((res) => {

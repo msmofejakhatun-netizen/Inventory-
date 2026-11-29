@@ -1,5 +1,24 @@
 {
+  "functions": {
+    "api/subscription/webhook.ts": {
+      "includeFiles": "firebase-applet-config.json"
+    },
+    "api/subscription/[action].ts": {
+      "includeFiles": "firebase-applet-config.json"
+    },
+    "api/index.ts": {
+      "includeFiles": "firebase-applet-config.json"
+    }
+  },
   "rewrites": [
+    {
+      "source": "/api/ai/(.*)",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/api/whatsapp/(.*)",
+      "destination": "/api/index"
+    },
     {
       "source": "/privacy-policy",
       "destination": "/index.html"
