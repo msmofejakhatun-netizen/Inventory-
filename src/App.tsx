@@ -34,6 +34,7 @@ import { LegalFooter } from './components/layout/LegalFooter';
 import { LoadingScreen } from './components/loading/LoadingScreen';
 import { OfflineBanner } from './components/pwa/OfflineBanner';
 import { ExpiredTrialScreen } from './components/subscription/ExpiredTrialScreen';
+import { AdminPanelView } from './views/AdminPanelView';
 
 function getPublicLegalRoute(): 'privacy' | 'terms' | null {
   if (typeof window === 'undefined') return null;
@@ -45,6 +46,12 @@ function getPublicLegalRoute(): 'privacy' | 'terms' | null {
     return 'terms';
   }
   return null;
+}
+
+function getIsAdminRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  const path = window.location.pathname.toLowerCase().replace(/\/+$/, '');
+  return path === '/admin';
 }
 
 const ACTIVE_TAB_STORAGE_KEY = 'stoqo_active_tab_v1';
@@ -107,6 +114,7 @@ const AppContent: React.FC = () => {
   const [publicLegalRoute, setPublicLegalRoute] = useState<'privacy' | 'terms' | null>(
     getPublicLegalRoute
   );
+  const [isAdminRoute, setIsAdminRoute] = useState<boolean>(getIsAdminRoute);
 
   React.useEffect(() => {
     try {
@@ -117,11 +125,28 @@ const AppContent: React.FC = () => {
   }, [activeTab]);
 
   React.useEffect(() => {
-    const syncRoute = () => setPublicLegalRoute(getPublicLegalRoute());
+    const syncRoute = () => {
+      setPublicLegalRoute(getPublicLegalRoute());
+      setIsAdminRoute(getIsAdminRoute());
+    };
     window.addEventListener('popstate', syncRoute);
     return () => {
       window.removeEventListener('popstate', syncRoute);
     };
+  }, []);
+
+  const openAdminPanel = React.useCallback(() => {
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/admin');
+    }
+    setIsAdminRoute(true);
+  }, []);
+
+  const exitAdminPanel = React.useCallback(() => {
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/');
+    }
+    setIsAdminRoute(false);
   }, []);
 
   // Dedicated standalone legal routes (publicly accessible without login)
@@ -171,6 +196,17 @@ const AppContent: React.FC = () => {
     );
   }
 
+  // Dedicated Owner-Only STOQO Platform Admin Panel (/admin)
+  // Server-authoritative authorization is enforced by /api/admin/* and Firestore rules.
+  if (isAdminRoute) {
+    return (
+      <>
+        <OfflineBanner />
+        <AdminPanelView onBack={exitAdminPanel} />
+      </>
+    );
+  }
+
   // Signed in, but no restaurant created yet -> Onboarding
   const hasRestaurants = (userRestaurants?.length ?? 0) > 0;
   if (!hasRestaurants || !activeRestaurant) {
@@ -199,7 +235,7 @@ const AppContent: React.FC = () => {
     return (
       <>
         <OfflineBanner />
-        <ExpiredTrialScreen />
+        <ExpiredTrialScreen onOpenAdminPanel={openAdminPanel} />
       </>
     );
   }
@@ -225,6 +261,7 @@ const AppContent: React.FC = () => {
           onToggleMobileMenu={() => setIsMobileMenuOpen((prev) => !prev)}
           onOpenNewRestaurantModal={() => {}}
           onOpenSubscription={() => setActiveTab('subscription')}
+          onOpenAdminPanel={openAdminPanel}
         />
 
         <main className="flex-1 overflow-y-auto p-4 md:p-6 lg:p-8">

@@ -475,6 +475,8 @@ export type SubscriptionStatus =
   | 'ACTIVE'
   | 'PENDING'
   | 'PAYMENT_FAILED'
+  | 'HALTED'
+  | 'PAUSED'
   | 'CANCELLED'
   | 'EXPIRED';
 
@@ -494,16 +496,126 @@ export interface Subscription {
   amountInPaise?: number;
   currency: string;
   billingCycle?: 'MONTHLY';
-  razorpaySubscriptionId?: string;
-  razorpayOrderId?: string;
-  razorpayPaymentId?: string;
+  razorpayPlanId?: string | null;
+  razorpaySubscriptionId?: string | null;
+  pendingRazorpaySubscriptionId?: string | null;
+  razorpaySubscriptionStatus?: string | null;
+  razorpayOrderId?: string | null;
+  razorpayPaymentId?: string | null;
+  autoPayAuthorized?: boolean;
+  nextChargeAt?: string | null;
+  paidCount?: number;
   processedPaymentIds?: string[];
   lastVerifiedPaymentAt?: string;
   renewalNoticeAccepted?: boolean;
+  recurringConsentAcceptedAt?: string | null;
   auditFlag?: string | null;
-  lastError?: string;
+  lastError?: string | null;
+  paymentSource?: 'RAZORPAY' | 'MANUAL' | 'TRIAL' | null;
+  activationSource?: 'RAZORPAY' | 'MANUAL_ADMIN' | 'SYSTEM' | null;
+  paymentMethod?: 'CASH' | 'UPI' | 'BANK_TRANSFER' | 'OTHER' | 'RAZORPAY' | null;
+  manualPaymentId?: string | null;
+  manualPaymentReference?: string | null;
+  manualPaymentNotes?: string | null;
+  manualActivatedByUid?: string | null;
+  manualActivatedByEmail?: string | null;
+  manualDurationMonths?: number | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export type ManualPaymentMethod = 'CASH' | 'UPI' | 'BANK_TRANSFER' | 'OTHER';
+
+export interface ManualSubscriptionPayment {
+  id: string;
+  customerUid: string;
+  tenantId: string;
+  restaurantName: string;
+  customerName: string;
+  customerEmail: string;
+  customerPhone: string;
+  amount: number;
+  amountInPaise: number;
+  currency: string;
+  paymentMethod: ManualPaymentMethod;
+  durationMonths: number;
+  activationDate: string;
+  effectiveStartDate: string;
+  expiryDate: string;
+  previousExpiryDate?: string | null;
+  adminUid: string;
+  adminEmail: string;
+  timestamp: string;
+  paymentReference: string;
+  paymentNotes: string;
+  activationSource: 'MANUAL_ADMIN';
+  paymentSource: 'MANUAL';
+  idempotencyKey: string;
+}
+
+export interface AdminTenantSummary {
+  tenantId: string;
+  restaurantName: string;
+  ownerUid: string;
+  customerName: string;
+  customerEmail: string;
+  customerPhone: string;
+  registeredAt: string | null;
+  trialStartDate: string | null;
+  trialEndDate: string | null;
+  status: string;
+  isEntitled: boolean;
+  isPaidActive: boolean;
+  isTrialActive: boolean;
+  isExpired: boolean;
+  remainingDays: number;
+  currentPeriodStart: string | null;
+  currentPeriodEnd: string | null;
+  effectiveExpiryDate: string | null;
+  paymentSource: 'RAZORPAY' | 'MANUAL' | 'TRIAL' | 'NONE';
+  activationSource: string | null;
+  paymentMethod: string | null;
+  razorpaySubscriptionId: string | null;
+  razorpayPaymentId: string | null;
+  manualActivationCount: number;
+  lastManualPaymentAt: string | null;
+  lastManualPaymentMethod: string | null;
+  lastManualAmount: number | null;
+  currency: string;
+  subscriptionAmount: number;
+}
+
+export interface AdminMonthlyRevenuePoint {
+  month: string; // YYYY-MM
+  label: string;
+  manualRevenueInr: number;
+  manualCount: number;
+  razorpayRevenueInr: number;
+  razorpayCount: number;
+  totalRevenueInr: number;
+}
+
+export interface AdminOverviewResponse {
+  admin: {
+    uid: string;
+    email: string;
+    configuredViaEnv: boolean;
+  };
+  generatedAt: string;
+  stats: {
+    totalTenants: number;
+    activePaidCount: number;
+    freeTrialCount: number;
+    expiredCount: number;
+    manualActiveCount: number;
+    totalManualActivations: number;
+    totalManualRevenueInr: number;
+    currentMonthManualRevenueInr: number;
+    currentMonthTotalRevenueInr: number;
+  };
+  monthlyRevenue: AdminMonthlyRevenuePoint[];
+  tenants: AdminTenantSummary[];
+  manualPayments: ManualSubscriptionPayment[];
 }
 
 export interface StoreHealthScoreBreakdown {

@@ -260,17 +260,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           ? subscription.processedPaymentIds
           : [];
 
+        const effectiveStatus =
+          pending.status === 'TRIAL' && subscription?.status ? subscription.status : pending.status;
+
         const payload: Record<string, any> = {
           id: 'current',
           restaurantId: activeRestaurantId,
           planId: pending.planId,
           planName: pending.planName,
-          status: pending.status,
+          status: effectiveStatus,
           amount: pending.amount,
           amountInPaise: pending.amountInPaise,
           currency: pending.currency,
           billingCycle: pending.billingCycle,
           updatedAt: pending.updatedAt,
+          ...(pending.razorpayPlanId ? { razorpayPlanId: pending.razorpayPlanId } : {}),
           ...(pending.razorpayPaymentId
             ? {
                 razorpayPaymentId: pending.razorpayPaymentId,
@@ -281,8 +285,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             : {}),
           ...(pending.razorpayOrderId ? { razorpayOrderId: pending.razorpayOrderId } : {}),
           ...(pending.razorpaySubscriptionId
-            ? { razorpaySubscriptionId: pending.razorpaySubscriptionId }
+            ? {
+                razorpaySubscriptionId: pending.razorpaySubscriptionId,
+                pendingRazorpaySubscriptionId: null,
+              }
             : {}),
+          ...(pending.razorpaySubscriptionStatus
+            ? { razorpaySubscriptionStatus: pending.razorpaySubscriptionStatus }
+            : {}),
+          ...(typeof pending.autoPayAuthorized === 'boolean'
+            ? { autoPayAuthorized: pending.autoPayAuthorized }
+            : {}),
+          ...(pending.nextChargeAt !== undefined ? { nextChargeAt: pending.nextChargeAt } : {}),
+          ...(typeof pending.paidCount === 'number' ? { paidCount: pending.paidCount } : {}),
           ...(pending.currentPeriodStart
             ? { currentPeriodStart: pending.currentPeriodStart }
             : {}),
@@ -293,7 +308,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           ...(pending.lastVerifiedPaymentAt
             ? { lastVerifiedPaymentAt: pending.lastVerifiedPaymentAt }
             : {}),
-          ...(pending.lastError ? { lastError: pending.lastError } : {}),
+          ...(pending.lastError !== undefined ? { lastError: pending.lastError } : {}),
         };
 
         await setDoc(subRef, payload, { merge: true });

@@ -6,6 +6,9 @@
     "api/subscription/[action].ts": {
       "includeFiles": "firebase-applet-config.json"
     },
+    "api/admin/[action].ts": {
+      "includeFiles": "firebase-applet-config.json"
+    },
     "api/index.ts": {
       "includeFiles": "firebase-applet-config.json"
     }

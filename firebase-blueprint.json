@@ -571,12 +571,47 @@
         "sentByName": { "type": "string" }
       },
       "required": ["id", "restaurantId", "messageId", "status", "createdAt"]
+    },
+    "ManualSubscriptionPayment": {
+      "title": "ManualSubscriptionPayment",
+      "description": "Immutable append-only audit record for STOQO Platform Owner manual Cash/UPI/Bank subscription activations",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "customerUid": { "type": "string" },
+        "tenantId": { "type": "string" },
+        "restaurantName": { "type": "string" },
+        "customerName": { "type": "string" },
+        "customerEmail": { "type": "string" },
+        "customerPhone": { "type": "string" },
+        "amount": { "type": "number" },
+        "amountInPaise": { "type": "number" },
+        "currency": { "type": "string" },
+        "paymentMethod": { "type": "string", "enum": ["CASH", "UPI", "BANK_TRANSFER", "OTHER"] },
+        "durationMonths": { "type": "number" },
+        "activationDate": { "type": "string" },
+        "effectiveStartDate": { "type": "string" },
+        "expiryDate": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "paymentReference": { "type": "string" },
+        "paymentNotes": { "type": "string" },
+        "activationSource": { "type": "string", "enum": ["MANUAL_ADMIN"] },
+        "paymentSource": { "type": "string", "enum": ["MANUAL"] },
+        "idempotencyKey": { "type": "string" }
+      },
+      "required": ["id", "tenantId", "amount", "paymentMethod", "durationMonths", "activationDate", "expiryDate", "adminUid", "adminEmail", "timestamp", "activationSource", "idempotencyKey"]
     }
   },
   "firestore": {
     "/users/{uid}": {
       "schema": "UserProfile",
       "description": "Root user profile document"
+    },
+    "/manualSubscriptionPayments/{paymentRecordId}": {
+      "schema": "ManualSubscriptionPayment",
+      "description": "Immutable append-only audit ledger of STOQO Platform Owner manual Cash/UPI/Bank subscription activations"
     },
     "/restaurants/{restaurantId}": {
       "schema": "Restaurant",

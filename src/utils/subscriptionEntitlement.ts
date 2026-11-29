@@ -19,6 +19,8 @@ export type LifecycleStatus =
   | 'ACTIVE'
   | 'PENDING'
   | 'PAYMENT_FAILED'
+  | 'HALTED'
+  | 'PAUSED'
   | 'CANCELLED'
   | 'EXPIRED';
 
@@ -56,6 +58,11 @@ export interface SubscriptionEntitlement {
   needsAuditCorrection: boolean;
   needsManualReview: boolean;
   auditFlagReason: string | null;
+  autoPayAuthorized: boolean;
+  razorpaySubscriptionStatus: string | null;
+  nextChargeAt: string | null;
+  paymentSource: 'RAZORPAY' | 'MANUAL' | 'TRIAL' | null;
+  activationSource: 'RAZORPAY' | 'MANUAL_ADMIN' | 'SYSTEM' | null;
   authoritativeNowIso: string;
 }
 
@@ -149,6 +156,30 @@ export function buildInitialTrialWindow(startMs: number = Date.now()): {
   const startIso = new Date(startMs).toISOString();
   const trialEndIso = new Date(startMs + STOQO_FREE_TRIAL_MS).toISOString();
   return { startIso, trialEndIso };
+}
+
+/**
+ * Adds exact calendar months to a timestamp (in UTC, with safe end-of-month clamping:
+ * e.g., Jan 31 + 1 month -> Feb 28/29 instead of overflowing into March).
+ */
+export function addCalendarMonths(baseMs: number, durationMonths: number): number {
+  const safeMonths = Math.max(1, Math.min(24, Math.floor(durationMonths)));
+  const start = new Date(baseMs);
+  const year = start.getUTCFullYear();
+  const month = start.getUTCMonth();
+  const day = start.getUTCDate();
+  const hours = start.getUTCHours();
+  const minutes = start.getUTCMinutes();
+  const seconds = start.getUTCSeconds();
+  const ms = start.getUTCMilliseconds();
+
+  const targetMonthIndex = month + safeMonths;
+  const targetYear = year + Math.floor(targetMonthIndex / 12);
+  const normalizedMonth = ((targetMonthIndex % 12) + 12) % 12;
+  const lastDayOfTargetMonth = new Date(Date.UTC(targetYear, normalizedMonth + 1, 0)).getUTCDate();
+  const clampedDay = Math.min(day, lastDayOfTargetMonth);
+
+  return Date.UTC(targetYear, normalizedMonth, clampedDay, hours, minutes, seconds, ms);
 }
 
 /**
@@ -289,6 +320,44 @@ export function evaluateSubscriptionEntitlement(
 
   const trialWindow = computeCanonicalTrialWindow(restaurant, sub);
 
+  const autoPayAuthorized = Boolean(
+    sub?.autoPayAuthorized ||
+      (sub?.razorpaySubscriptionId &&
+        ['authenticated', 'active'].includes(
+          String(sub?.razorpaySubscriptionStatus || '').toLowerCase()
+        ))
+  );
+  const razorpaySubscriptionStatus = sub?.razorpaySubscriptionStatus
+    ? String(sub.razorpaySubscriptionStatus).toLowerCase()
+    : null;
+  const nextChargeAt = sub?.nextChargeAt || null;
+
+  const isManualPayment = Boolean(
+    sub?.paymentSource === 'MANUAL' ||
+      sub?.activationSource === 'MANUAL_ADMIN' ||
+      sub?.manualPaymentId ||
+      legacySub?.paymentSource === 'MANUAL' ||
+      legacySub?.activationSource === 'MANUAL_ADMIN'
+  );
+
+  const hasRazorpayEvidence = Boolean(
+    sub?.razorpayPaymentId || sub?.razorpaySubscriptionId
+  );
+
+  const resolvedPaymentSource: 'RAZORPAY' | 'MANUAL' | 'TRIAL' | null = isManualPayment
+    ? 'MANUAL'
+    : hasRazorpayEvidence
+    ? 'RAZORPAY'
+    : normalizedRaw === 'TRIAL' || normalizedRaw === 'TRIALING'
+    ? 'TRIAL'
+    : null;
+
+  const resolvedActivationSource: 'RAZORPAY' | 'MANUAL_ADMIN' | 'SYSTEM' | null = isManualPayment
+    ? 'MANUAL_ADMIN'
+    : hasRazorpayEvidence
+    ? 'RAZORPAY'
+    : 'SYSTEM';
+
   // 1. Check active paid subscription first (ALWAYS preserve active paid subscriptions)
   const paidPeriodEndMs =
     parseValidTimestampMs(sub?.currentPeriodEnd) ??
@@ -298,6 +367,7 @@ export function evaluateSubscriptionEntitlement(
     sub?.razorpayPaymentId ||
       sub?.lastVerifiedPaymentAt ||
       sub?.razorpaySubscriptionId ||
+      isManualPayment ||
       normalizedRaw === 'ACTIVE'
   );
 
@@ -313,7 +383,7 @@ export function evaluateSubscriptionEntitlement(
     const activePeriodEndIso = new Date(paidPeriodEndMs).toISOString();
 
     return {
-      status: normalizedRaw === 'CANCELLED' ? 'CANCELLED' : 'ACTIVE',
+      status: normalizedRaw === 'CANCELLED' || normalizedRaw === 'CANCELED' ? 'CANCELLED' : 'ACTIVE',
       rawStatus,
       isEntitled: true,
       isPaidActive: true,
@@ -326,16 +396,24 @@ export function evaluateSubscriptionEntitlement(
       remainingDays,
       remainingMs,
       countdownLabel:
-        normalizedRaw === 'CANCELLED'
+        normalizedRaw === 'CANCELLED' || normalizedRaw === 'CANCELED'
           ? `Active until ${formatDateInIST(activePeriodEndIso)}`
+          : isManualPayment
+          ? `Pro Active • Valid until ${formatDateInIST(activePeriodEndIso)}`
           : `Pro Active • Renews ${formatDateInIST(activePeriodEndIso)}`,
-      shortBadgeLabel: 'Pro Active',
+      shortBadgeLabel:
+        normalizedRaw === 'CANCELLED' || normalizedRaw === 'CANCELED' ? 'Cancelling' : 'Pro Active',
       formattedExpiryIst: formatDateInIST(activePeriodEndIso),
       formattedExpiryDateTimeIst: formatDateTimeInIST(activePeriodEndIso),
       formattedTrialStartIst: formatDateInIST(trialWindow.trialStartIso),
       needsAuditCorrection: false,
       needsManualReview: false,
       auditFlagReason: null,
+      autoPayAuthorized: normalizedRaw === 'ACTIVE' && !isManualPayment ? true : false,
+      razorpaySubscriptionStatus: isManualPayment ? null : razorpaySubscriptionStatus,
+      nextChargeAt: isManualPayment ? null : nextChargeAt || activePeriodEndIso,
+      paymentSource: resolvedPaymentSource || 'RAZORPAY',
+      activationSource: resolvedActivationSource,
       authoritativeNowIso: nowIso,
     };
   }
@@ -364,6 +442,47 @@ export function evaluateSubscriptionEntitlement(
       needsAuditCorrection: false,
       needsManualReview: false,
       auditFlagReason: null,
+      autoPayAuthorized: false,
+      razorpaySubscriptionStatus,
+      nextChargeAt,
+      paymentSource: resolvedPaymentSource,
+      activationSource: resolvedActivationSource,
+      authoritativeNowIso: nowIso,
+    };
+  }
+
+  // Explicitly HALTED or PAUSED recurring subscriptions lose paid access (unless still within an unexpired trial? No — halted/paused after payment failure locks access safely without deleting data)
+  if (normalizedRaw === 'HALTED' || normalizedRaw === 'PAUSED') {
+    const refEndIso =
+      (paidPeriodEndMs !== null ? new Date(paidPeriodEndMs).toISOString() : null) ||
+      trialWindow.effectiveTrialEndIso;
+    const isHalted = normalizedRaw === 'HALTED';
+    return {
+      status: isHalted ? 'HALTED' : 'PAUSED',
+      rawStatus,
+      isEntitled: false,
+      isPaidActive: false,
+      isTrialActive: false,
+      isTrialExpired: true,
+      trialStartDate: trialWindow.trialStartIso,
+      trialEndDate: trialWindow.effectiveTrialEndIso,
+      activePeriodEndDate: paidPeriodEndMs !== null ? new Date(paidPeriodEndMs).toISOString() : null,
+      effectiveExpiryDate: refEndIso,
+      remainingDays: 0,
+      remainingMs: 0,
+      countdownLabel: isHalted ? 'Subscription halted — payment required' : 'Subscription paused',
+      shortBadgeLabel: isHalted ? 'Halted' : 'Paused',
+      formattedExpiryIst: formatDateInIST(refEndIso),
+      formattedExpiryDateTimeIst: formatDateTimeInIST(refEndIso),
+      formattedTrialStartIst: formatDateInIST(trialWindow.trialStartIso),
+      needsAuditCorrection: false,
+      needsManualReview: false,
+      auditFlagReason: null,
+      autoPayAuthorized: false,
+      razorpaySubscriptionStatus: razorpaySubscriptionStatus || (isHalted ? 'halted' : 'paused'),
+      nextChargeAt,
+      paymentSource: resolvedPaymentSource,
+      activationSource: resolvedActivationSource,
       authoritativeNowIso: nowIso,
     };
   }
@@ -395,6 +514,11 @@ export function evaluateSubscriptionEntitlement(
       needsAuditCorrection: false,
       needsManualReview: true,
       auditFlagReason: trialWindow.auditFlagReason || 'MISSING_TRIAL_TIMESTAMPS',
+      autoPayAuthorized,
+      razorpaySubscriptionStatus,
+      nextChargeAt,
+      paymentSource: resolvedPaymentSource,
+      activationSource: resolvedActivationSource,
       authoritativeNowIso: nowIso,
     };
   }
@@ -411,6 +535,8 @@ export function evaluateSubscriptionEntitlement(
     const expiredStatus: LifecycleStatus =
       normalizedRaw === 'PAYMENT_FAILED' || normalizedRaw === 'PAST_DUE'
         ? 'PAYMENT_FAILED'
+        : normalizedRaw === 'PENDING'
+        ? 'PENDING'
         : normalizedRaw === 'CANCELLED' || normalizedRaw === 'CANCELED'
         ? 'CANCELLED'
         : 'EXPIRED';
@@ -428,14 +554,29 @@ export function evaluateSubscriptionEntitlement(
       effectiveExpiryDate: effectiveTrialEndIso,
       remainingDays: 0,
       remainingMs: 0,
-      countdownLabel: 'Trial expired',
-      shortBadgeLabel: 'Trial expired',
+      countdownLabel:
+        expiredStatus === 'PENDING'
+          ? 'Payment verification pending'
+          : expiredStatus === 'PAYMENT_FAILED'
+          ? 'Payment failed — action required'
+          : 'Trial expired',
+      shortBadgeLabel:
+        expiredStatus === 'PENDING'
+          ? 'Pending'
+          : expiredStatus === 'PAYMENT_FAILED'
+          ? 'Payment failed'
+          : 'Trial expired',
       formattedExpiryIst: formatDateInIST(effectiveTrialEndIso),
       formattedExpiryDateTimeIst: formatDateTimeInIST(effectiveTrialEndIso),
       formattedTrialStartIst: formatDateInIST(trialWindow.trialStartIso),
       needsAuditCorrection: trialWindow.needsAuditCorrection,
       needsManualReview: trialWindow.needsManualReview,
       auditFlagReason: trialWindow.auditFlagReason,
+      autoPayAuthorized,
+      razorpaySubscriptionStatus,
+      nextChargeAt,
+      paymentSource: resolvedPaymentSource,
+      activationSource: resolvedActivationSource,
       authoritativeNowIso: nowIso,
     };
   }
@@ -471,6 +612,11 @@ export function evaluateSubscriptionEntitlement(
     needsAuditCorrection: trialWindow.needsAuditCorrection,
     needsManualReview: trialWindow.needsManualReview,
     auditFlagReason: trialWindow.auditFlagReason,
+    autoPayAuthorized,
+    razorpaySubscriptionStatus,
+    nextChargeAt: nextChargeAt || (autoPayAuthorized ? effectiveTrialEndIso : null),
+    paymentSource: 'TRIAL',
+    activationSource: resolvedActivationSource,
     authoritativeNowIso: nowIso,
   };
 }

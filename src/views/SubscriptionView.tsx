@@ -8,14 +8,14 @@ import {
   AlertTriangle,
   Info,
   Clock,
+  RefreshCw,
+  Repeat,
+  XCircle,
 } from 'lucide-react';
-import { doc, setDoc, updateDoc } from 'firebase/firestore';
-import { db } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 import { StoqoLogo } from '../components/brand/StoqoLogo';
-import { Subscription } from '../types';
 import {
   STOQO_MONTHLY_PRICE_INR,
   STOQO_MONTHLY_AMOUNT_PAISE,
@@ -26,6 +26,8 @@ import {
 } from '../utils/subscriptionEntitlement';
 import {
   startStoqoSubscriptionCheckout,
+  cancelStoqoRecurringSubscription,
+  syncStoqoSubscriptionEntitlement,
   type VerifiedPaymentResult,
 } from '../services/subscriptionCheckoutService';
 
@@ -33,6 +35,7 @@ export const SubscriptionView: React.FC = () => {
   const {
     activeRestaurant,
     activeRestaurantId,
+    activeRole,
     user,
     userProfile,
     subscription: subscriptionDoc,
@@ -42,18 +45,32 @@ export const SubscriptionView: React.FC = () => {
   const [gatewayStatus, setGatewayStatus] = useState<{
     gatewayConfigured: boolean;
     recurringPlanConfigured: boolean;
+    webhookConfigured: boolean;
     razorpayPlanId: string | null;
     legacyPlan799Detected: boolean;
   } | null>(null);
 
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [processing, setProcessing] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [paymentSuccess, setPaymentSuccess] = useState(false);
+  const [pendingVerification, setPendingVerification] = useState<VerifiedPaymentResult | null>(
+    null
+  );
   const [verifiedPaymentData, setVerifiedPaymentData] = useState<VerifiedPaymentResult | null>(
     null
   );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [consentGiven, setConsentGiven] = useState(false);
+
+  // Manage Subscription actions
+  const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [manageFeedback, setManageFeedback] = useState<{
+    type: 'success' | 'error' | 'info';
+    text: string;
+  } | null>(null);
 
   // Fetch server-side payment gateway readiness
   useEffect(() => {
@@ -64,6 +81,7 @@ export const SubscriptionView: React.FC = () => {
           setGatewayStatus({
             gatewayConfigured: Boolean(data.gatewayConfigured),
             recurringPlanConfigured: Boolean(data.recurringPlanConfigured),
+            webhookConfigured: Boolean(data.webhookConfigured),
             razorpayPlanId: data.razorpayPlanId || null,
             legacyPlan799Detected: Boolean(data.legacyPlan799Detected),
           });
@@ -74,11 +92,15 @@ export const SubscriptionView: React.FC = () => {
       });
   }, []);
 
+  const isOwner = activeRole === 'OWNER' || activeRestaurant?.ownerUid === user?.uid;
   const legacySub = (activeRestaurant as any)?.subscription;
   const lifecycleStatus = entitlement.status;
   const existingAmount = subscriptionDoc?.amount ?? legacySub?.amount ?? STOQO_MONTHLY_PRICE_INR;
   const isLegacyCustomerPricing =
     entitlement.isPaidActive && existingAmount !== STOQO_MONTHLY_PRICE_INR;
+  const isAlreadySubscribed = entitlement.isPaidActive && !subscriptionDoc?.cancelAtPeriodEnd;
+  const isTrialAutoPayScheduled = entitlement.isTrialActive && entitlement.autoPayAuthorized;
+  const canSubscribeNow = !isAlreadySubscribed && !isTrialAutoPayScheduled;
 
   const formattedRenewalDate = entitlement.formattedExpiryIst;
 
@@ -90,63 +112,50 @@ export const SubscriptionView: React.FC = () => {
       case 'PENDING':
         return 'warning';
       case 'PAYMENT_FAILED':
+      case 'HALTED':
       case 'EXPIRED':
         return 'danger';
+      case 'PAUSED':
       case 'CANCELLED':
       default:
         return 'neutral';
     }
   };
 
-  const persistSubscriptionStatusChange = async (
-    newStatus: Subscription['status'],
-    extraFields: Record<string, any> = {}
-  ) => {
-    if (!activeRestaurantId) return;
-    const nowIso = new Date().toISOString();
-    try {
-      const subRef = doc(db, 'restaurants', activeRestaurantId, 'subscriptions', 'current');
-      await setDoc(
-        subRef,
-        {
-          id: 'current',
-          restaurantId: activeRestaurantId,
-          status: newStatus,
-          updatedAt: nowIso,
-          ...extraFields,
-        },
-        { merge: true }
-      );
-    } catch (err) {
-      console.warn('Could not update subscription subcollection:', err);
-    }
-  };
-
   const handleOpenCheckout = () => {
+    if (!canSubscribeNow || processing) return;
     setErrorMessage(null);
+    setStatusMessage(null);
     setPaymentSuccess(false);
+    setPendingVerification(null);
     setVerifiedPaymentData(null);
-    setConsentGiven(!isLegacyCustomerPricing);
+    setConsentGiven(false);
     setIsCheckoutOpen(true);
   };
 
-  const handleInitiateUpgrade = async () => {
-    if (!activeRestaurantId) return;
-    if (isLegacyCustomerPricing && !consentGiven) {
+  const handleInitiateRecurringSubscription = async () => {
+    if (!activeRestaurantId || processing) return;
+    if (!consentGiven) {
       setErrorMessage(
-        `Please confirm and consent to the updated ₹${STOQO_MONTHLY_PRICE_INR}/month renewal pricing before proceeding.`
+        `Please check the box confirming your consent to automatic recurring billing of ₹${STOQO_MONTHLY_PRICE_INR}/month before continuing.`
       );
       return;
     }
 
     setErrorMessage(null);
+    setPendingVerification(null);
     await startStoqoSubscriptionCheckout({
       restaurantId: activeRestaurantId,
       existingSubscription: subscriptionDoc,
+      recurringConsent: consentGiven,
       user,
       userProfile,
       onProcessingChange: setProcessing,
+      onStatusMessage: setStatusMessage,
       onError: (msg) => setErrorMessage(msg),
+      onPendingVerification: (result) => {
+        setPendingVerification(result);
+      },
       onVerifiedSuccess: (result) => {
         setVerifiedPaymentData(result);
         setPaymentSuccess(true);
@@ -154,19 +163,65 @@ export const SubscriptionView: React.FC = () => {
     });
   };
 
-  const handleCancelAtPeriodEnd = async () => {
-    if (!activeRestaurantId) return;
+  const handleConfirmCancel = async () => {
+    if (!activeRestaurantId || cancelling) return;
+    setCancelling(true);
+    setManageFeedback(null);
     try {
-      await persistSubscriptionStatusChange('CANCELLED', {
-        cancelAtPeriodEnd: true,
+      const res = await cancelStoqoRecurringSubscription({
+        restaurantId: activeRestaurantId,
+        user,
+        userProfile,
       });
-      const restRef = doc(db, 'restaurants', activeRestaurantId);
-      await updateDoc(restRef, {
-        'subscription.status': 'CANCELLED',
+      setManageFeedback({
+        type: res.ok ? 'success' : 'error',
+        text: res.message,
       });
-    } catch (err) {
-      console.error('Failed to cancel subscription:', err);
+      if (res.ok) {
+        setConfirmCancelOpen(false);
+      }
+    } finally {
+      setCancelling(false);
     }
+  };
+
+  const handleRefreshBillingStatus = async () => {
+    if (!activeRestaurantId || syncing) return;
+    setSyncing(true);
+    setManageFeedback(null);
+    try {
+      const res = await syncStoqoSubscriptionEntitlement({
+        restaurantId: activeRestaurantId,
+        user,
+        existingSubscription: subscriptionDoc,
+      });
+      setManageFeedback({
+        type: res.ok ? (res.synced ? 'success' : 'info') : 'error',
+        text: res.message || 'Billing status refreshed.',
+      });
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const primaryCtaLabel = () => {
+    if (isAlreadySubscribed) {
+      return `Active Recurring Plan (₹${STOQO_MONTHLY_PRICE_INR}/mo)`;
+    }
+    if (isTrialAutoPayScheduled) {
+      return `Auto-Pay Scheduled for ${formatDateInIST(entitlement.nextChargeAt || entitlement.trialEndDate)}`;
+    }
+    if (entitlement.isTrialActive) {
+      return `Subscribe Now — ₹${STOQO_MONTHLY_PRICE_INR}/mo After Trial`;
+    }
+    if (
+      lifecycleStatus === 'HALTED' ||
+      lifecycleStatus === 'PAYMENT_FAILED' ||
+      lifecycleStatus === 'PAUSED'
+    ) {
+      return `Restart Subscription — ₹${STOQO_MONTHLY_PRICE_INR}/month`;
+    }
+    return `Subscribe Now — ₹${STOQO_MONTHLY_PRICE_INR} / month`;
   };
 
   return (
@@ -181,11 +236,16 @@ export const SubscriptionView: React.FC = () => {
             <Badge variant={statusBadgeVariant(lifecycleStatus)} size="sm">
               {lifecycleStatus === 'TRIAL' ? entitlement.countdownLabel : lifecycleStatus}
             </Badge>
+            {entitlement.autoPayAuthorized && (
+              <Badge variant="success" size="sm">
+                Auto-Pay Active
+              </Badge>
+            )}
           </div>
           <p className="text-xs text-stone-500 mt-1">
             Plan:{' '}
             <strong className="text-stone-800 font-semibold">
-              STOQO PROFESSIONAL (₹{STOQO_MONTHLY_PRICE_INR} / month)
+              STOQO PROFESSIONAL (₹{STOQO_MONTHLY_PRICE_INR} / month — Automatic Recurring)
             </strong>{' '}
             • {entitlement.isPaidActive ? 'Next Renewal Date:' : '14-Day Trial Expires:'}{' '}
             <strong className="text-stone-800 font-semibold">{formattedRenewalDate}</strong>
@@ -195,30 +255,30 @@ export const SubscriptionView: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
-          {entitlement.isPaidActive && !subscriptionDoc?.cancelAtPeriodEnd && (
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            id="refresh-sub-status-btn"
+            type="button"
+            onClick={handleRefreshBillingStatus}
+            disabled={syncing}
+            className="flex items-center gap-1.5 px-3 py-2 border border-stone-300 hover:bg-stone-50 text-stone-700 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            <span>{syncing ? 'Syncing...' : 'Refresh Status'}</span>
+          </button>
+
+          {isOwner && canSubscribeNow && (
             <button
-              id="cancel-sub-btn"
+              id="upgrade-sub-btn"
               type="button"
-              onClick={handleCancelAtPeriodEnd}
-              className="px-3.5 py-2 border border-stone-300 hover:bg-stone-50 text-stone-700 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+              onClick={handleOpenCheckout}
+              disabled={processing}
+              className="flex items-center gap-1.5 px-4 py-2 bg-[#FF5A1F] hover:bg-[#e04812] text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors disabled:opacity-50 cursor-pointer"
             >
-              Cancel at Period End
+              <Sparkles className="w-4 h-4" />
+              <span>{primaryCtaLabel()}</span>
             </button>
           )}
-          <button
-            id="upgrade-sub-btn"
-            type="button"
-            onClick={handleOpenCheckout}
-            className="flex items-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
-          >
-            <Sparkles className="w-4 h-4" />
-            <span>
-              {entitlement.isPaidActive
-                ? `Renew / Manage STOQO Professional (₹${STOQO_MONTHLY_PRICE_INR}/mo)`
-                : `Activate STOQO Professional — ₹${STOQO_MONTHLY_PRICE_INR} / month`}
-            </span>
-          </button>
         </div>
       </div>
 
@@ -226,36 +286,93 @@ export const SubscriptionView: React.FC = () => {
       {entitlement.isTrialActive && (
         <div
           className={`rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
-            entitlement.remainingDays <= 3
+            isTrialAutoPayScheduled
+              ? 'bg-emerald-50/90 border-emerald-200 text-emerald-950'
+              : entitlement.remainingDays <= 3
               ? 'bg-rose-50 border-rose-200 text-rose-950'
               : 'bg-amber-50/90 border-amber-200 text-amber-950'
           }`}
         >
           <div className="flex items-start gap-3">
-            <Clock
-              className={`w-4 h-4 shrink-0 mt-0.5 ${
-                entitlement.remainingDays <= 3 ? 'text-rose-600' : 'text-amber-700'
-              }`}
-            />
+            {isTrialAutoPayScheduled ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+            ) : (
+              <Clock
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  entitlement.remainingDays <= 3 ? 'text-rose-600' : 'text-amber-700'
+                }`}
+              />
+            )}
             <div className="space-y-0.5">
               <p className="font-bold">
                 {STOQO_FREE_TRIAL_DAYS}-Day Free Trial — {entitlement.countdownLabel}
+                {isTrialAutoPayScheduled && ' • Auto-Pay Scheduled'}
               </p>
-              <p className={entitlement.remainingDays <= 3 ? 'text-rose-800' : 'text-amber-800'}>
-                Trial started on <strong>{entitlement.formattedTrialStartIst}</strong> and expires
-                on <strong>{entitlement.formattedExpiryDateTimeIst}</strong>. Subscribe to STOQO
-                Professional (₹{STOQO_MONTHLY_PRICE_INR}/month) before expiry to avoid interruption.
-              </p>
+              {isTrialAutoPayScheduled ? (
+                <p className="text-emerald-800">
+                  Recurring billing is authorized. Your 14-day free trial continues uninterrupted
+                  until <strong>{entitlement.formattedExpiryDateTimeIst}</strong>, after which{' '}
+                  <strong>₹{STOQO_MONTHLY_PRICE_INR}/month</strong> will be charged automatically
+                  via Razorpay.
+                </p>
+              ) : (
+                <p className={entitlement.remainingDays <= 3 ? 'text-rose-800' : 'text-amber-800'}>
+                  Trial started on <strong>{entitlement.formattedTrialStartIst}</strong> and expires
+                  on <strong>{entitlement.formattedExpiryDateTimeIst}</strong>. Authorize recurring
+                  monthly billing (<strong>₹{STOQO_MONTHLY_PRICE_INR}/month</strong> after your
+                  trial ends) to avoid service interruption.
+                </p>
+              )}
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleOpenCheckout}
-            className="px-4 py-2 rounded-lg bg-[#FF5A1F] hover:bg-[#e04812] text-white font-bold text-xs shrink-0 transition-colors cursor-pointer"
-          >
-            Subscribe Now — ₹{STOQO_MONTHLY_PRICE_INR}/mo
-          </button>
+          {isOwner && !isTrialAutoPayScheduled && (
+            <button
+              type="button"
+              onClick={handleOpenCheckout}
+              disabled={processing}
+              className="px-4 py-2 rounded-lg bg-[#FF5A1F] hover:bg-[#e04812] text-white font-bold text-xs shrink-0 transition-colors disabled:opacity-50 cursor-pointer"
+            >
+              Subscribe — ₹{STOQO_MONTHLY_PRICE_INR}/mo After Trial
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Halted / Failed / Pending / Paused Alert Banner */}
+      {(lifecycleStatus === 'PAYMENT_FAILED' ||
+        lifecycleStatus === 'HALTED' ||
+        lifecycleStatus === 'PAUSED' ||
+        lifecycleStatus === 'PENDING') && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-rose-950">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="font-bold">
+                {lifecycleStatus === 'PENDING'
+                  ? 'Recurring Payment Verification Pending'
+                  : lifecycleStatus === 'HALTED'
+                  ? 'Recurring Subscription Halted'
+                  : lifecycleStatus === 'PAUSED'
+                  ? 'Recurring Subscription Paused'
+                  : 'Subscription Payment Failed'}
+              </p>
+              <p className="text-rose-800">
+                {subscriptionDoc?.lastError ||
+                  'Your store inventory and historical records are safely preserved. Authorize recurring billing at ₹699/month to restore uninterrupted access.'}
+              </p>
+            </div>
+          </div>
+          {isOwner && (
+            <button
+              type="button"
+              onClick={handleOpenCheckout}
+              disabled={processing}
+              className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shrink-0 transition-colors disabled:opacity-50 cursor-pointer"
+            >
+              Authorize ₹{STOQO_MONTHLY_PRICE_INR}/mo
+            </button>
+          )}
         </div>
       )}
 
@@ -279,7 +396,7 @@ export const SubscriptionView: React.FC = () => {
       <div className="max-w-3xl mx-auto pt-2">
         <div className="bg-stone-950 text-white rounded-2xl border border-stone-800 p-6 sm:p-8 shadow-xl relative overflow-hidden space-y-6">
           <div className="absolute top-0 right-0 bg-[#FF5A1F] text-white font-black text-[10px] uppercase tracking-wider px-3.5 py-1.5 rounded-bl-xl">
-            Professional Monthly
+            Auto-Renewing Monthly
           </div>
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-stone-800">
@@ -301,8 +418,7 @@ export const SubscriptionView: React.FC = () => {
                 <span className="text-xs text-stone-300 font-semibold">/ month</span>
               </div>
               <p className="text-[11px] text-stone-400 mt-1">
-                Currency: {STOQO_MONTHLY_CURRENCY} •{' '}
-                {STOQO_MONTHLY_AMOUNT_PAISE.toLocaleString('en-IN')} paise • Renews every month
+                Automatic recurring monthly billing • Cancel anytime
               </p>
             </div>
           </div>
@@ -346,31 +462,36 @@ export const SubscriptionView: React.FC = () => {
             <div className="flex items-center gap-2 text-xs text-stone-400">
               <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
               <span>
-                {STOQO_FREE_TRIAL_DAYS}-day free trial for new stores • Secure Razorpay verification
+                {STOQO_FREE_TRIAL_DAYS}-day free trial for new stores • Secure Razorpay Auto-Pay
               </span>
             </div>
 
-            <button
-              id="activate-stoqo-pro-btn"
-              type="button"
-              onClick={handleOpenCheckout}
-              className="w-full sm:w-auto px-6 py-3 rounded-xl bg-[#FF5A1F] hover:bg-[#e04812] text-white text-xs font-bold uppercase tracking-wider transition-colors shadow-md cursor-pointer"
-            >
-              {entitlement.isPaidActive
-                ? `Renew STOQO Professional (₹${STOQO_MONTHLY_PRICE_INR} / month)`
-                : `Subscribe Now — ₹${STOQO_MONTHLY_PRICE_INR} / month`}
-            </button>
+            {isOwner ? (
+              <button
+                id="activate-stoqo-pro-btn"
+                type="button"
+                onClick={handleOpenCheckout}
+                disabled={!canSubscribeNow || processing}
+                className="w-full sm:w-auto px-6 py-3 rounded-xl bg-[#FF5A1F] hover:bg-[#e04812] text-white text-xs font-bold uppercase tracking-wider transition-colors shadow-md disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+              >
+                {primaryCtaLabel()}
+              </button>
+            ) : (
+              <span className="text-[11px] text-amber-300 font-semibold">
+                Owner permission required to manage billing
+              </span>
+            )}
           </div>
         </div>
       </div>
 
-      {/* Subscription Lifecycle & Payment Details Table */}
+      {/* Manage Subscription & Recurring Billing Summary */}
       <div className="max-w-3xl mx-auto bg-white rounded-xl border border-stone-200 p-6 shadow-2xs space-y-4">
-        <div className="flex items-center justify-between border-b border-stone-100 pb-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-stone-100 pb-3">
           <div className="flex items-center gap-2">
             <CreditCard className="w-4 h-4 text-stone-700" />
             <h3 className="text-xs font-bold uppercase tracking-wider text-stone-900">
-              Subscription Lifecycle &amp; Billing Summary
+              Manage Subscription &amp; Recurring Billing
             </h3>
           </div>
           <span className="text-[11px] text-stone-500">
@@ -384,20 +505,25 @@ export const SubscriptionView: React.FC = () => {
               Plan &amp; Billing Cycle
             </span>
             <p className="font-bold text-stone-900 mt-1">STOQO PROFESSIONAL</p>
-            <p className="text-stone-600 mt-0.5">
-              ₹{STOQO_MONTHLY_PRICE_INR} / month ({STOQO_MONTHLY_CURRENCY} •{' '}
-              {STOQO_MONTHLY_AMOUNT_PAISE.toLocaleString('en-IN')} paise)
+            <p className="text-stone-600 mt-0.5 flex items-center gap-1">
+              <Repeat className="w-3 h-3 text-[#FF5A1F] shrink-0" />
+              <span>₹{STOQO_MONTHLY_PRICE_INR} / month (Recurring)</span>
             </p>
           </div>
 
           <div className="p-3.5 rounded-lg bg-stone-50 border border-stone-200/80">
             <span className="text-[10px] font-semibold uppercase text-stone-400 block">
-              Current Status &amp; Countdown
+              Subscription &amp; Auto-Pay Status
             </span>
-            <div className="mt-1 flex items-center gap-2">
+            <div className="mt-1 flex flex-wrap items-center gap-1.5">
               <Badge variant={statusBadgeVariant(lifecycleStatus)} size="sm">
                 {lifecycleStatus}
               </Badge>
+              {subscriptionDoc?.razorpaySubscriptionStatus && (
+                <span className="text-[10px] font-mono text-stone-500 uppercase">
+                  ({subscriptionDoc.razorpaySubscriptionStatus})
+                </span>
+              )}
             </div>
             <p className="text-stone-700 font-semibold text-[11px] mt-1">
               {entitlement.countdownLabel}
@@ -406,11 +532,21 @@ export const SubscriptionView: React.FC = () => {
 
           <div className="p-3.5 rounded-lg bg-stone-50 border border-stone-200/80">
             <span className="text-[10px] font-semibold uppercase text-stone-400 block">
-              {entitlement.isPaidActive ? 'Next Renewal Date (IST)' : 'Trial Expiry Date (IST)'}
+              {entitlement.isPaidActive
+                ? subscriptionDoc?.cancelAtPeriodEnd
+                  ? 'Access Ends On (IST)'
+                  : 'Next Auto-Charge (IST)'
+                : isTrialAutoPayScheduled
+                ? 'First ₹699 Auto-Charge (IST)'
+                : 'Trial Expiry Date (IST)'}
             </span>
             <p className="font-bold text-stone-900 mt-1 flex items-center gap-1.5">
               <Calendar className="w-3.5 h-3.5 text-amber-600" />
-              {formattedRenewalDate}
+              {entitlement.isPaidActive
+                ? formattedRenewalDate
+                : isTrialAutoPayScheduled
+                ? formatDateInIST(entitlement.nextChargeAt || entitlement.trialEndDate)
+                : formattedRenewalDate}
             </p>
             <p className="text-stone-500 text-[11px] mt-0.5">
               {subscriptionDoc?.lastVerifiedPaymentAt
@@ -420,40 +556,137 @@ export const SubscriptionView: React.FC = () => {
           </div>
         </div>
 
-        {gatewayStatus?.legacyPlan799Detected && (
+        {/* Razorpay Subscription Identifiers & Cancellation Controls */}
+        {(subscriptionDoc?.razorpaySubscriptionId || subscriptionDoc?.razorpayPaymentId) && (
+          <div className="p-3.5 rounded-lg bg-stone-50 border border-stone-200/80 grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+            {subscriptionDoc.razorpaySubscriptionId && (
+              <div>
+                <span className="text-stone-500">Razorpay Subscription ID: </span>
+                <code className="font-mono text-stone-800 font-semibold">
+                  {subscriptionDoc.razorpaySubscriptionId}
+                </code>
+              </div>
+            )}
+            {subscriptionDoc.razorpayPaymentId && (
+              <div>
+                <span className="text-stone-500">Last Verified Payment ID: </span>
+                <code className="font-mono text-stone-800 font-semibold">
+                  {subscriptionDoc.razorpayPaymentId}
+                </code>
+              </div>
+            )}
+          </div>
+        )}
+
+        {manageFeedback && (
+          <div
+            className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
+              manageFeedback.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : manageFeedback.type === 'error'
+                ? 'bg-rose-50 border-rose-200 text-rose-800'
+                : 'bg-stone-50 border-stone-200 text-stone-700'
+            }`}
+          >
+            <Info className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{manageFeedback.text}</span>
+          </div>
+        )}
+
+        {/* Real Razorpay Cancellation Control */}
+        {isOwner &&
+          (isAlreadySubscribed || isTrialAutoPayScheduled) &&
+          !subscriptionDoc?.cancelAtPeriodEnd && (
+            <div className="pt-3 border-t border-stone-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-[11px] text-stone-500">
+                {isTrialAutoPayScheduled
+                  ? 'Cancel scheduled auto-pay anytime before your 14-day trial ends to avoid being charged.'
+                  : `Need to stop automatic ₹${STOQO_MONTHLY_PRICE_INR}/month renewals? You keep full access until ${formattedRenewalDate}, and your inventory data is never deleted.`}
+              </p>
+
+              {!confirmCancelOpen ? (
+                <button
+                  id="cancel-sub-btn"
+                  type="button"
+                  onClick={() => {
+                    setManageFeedback(null);
+                    setConfirmCancelOpen(true);
+                  }}
+                  className="px-3.5 py-2 border border-stone-300 hover:border-rose-300 hover:bg-rose-50 text-stone-700 hover:text-rose-700 rounded-lg text-xs font-semibold transition-colors shrink-0 cursor-pointer"
+                >
+                  {isTrialAutoPayScheduled ? 'Cancel Scheduled Auto-Pay' : 'Cancel Auto-Renewal'}
+                </button>
+              ) : (
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmCancelOpen(false)}
+                    disabled={cancelling}
+                    className="px-3 py-1.5 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50 cursor-pointer"
+                  >
+                    Keep Plan
+                  </button>
+                  <button
+                    id="confirm-cancel-sub-btn"
+                    type="button"
+                    onClick={handleConfirmCancel}
+                    disabled={cancelling}
+                    className="flex items-center gap-1 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    <span>{cancelling ? 'Cancelling...' : 'Confirm Cancel'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+        {gatewayStatus && !gatewayStatus.recurringPlanConfigured && (
           <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-start gap-2">
             <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
             <span>
-              Checkout uses server-verified ₹{STOQO_MONTHLY_PRICE_INR} (69,900 paise) Razorpay
-              Orders. Configure <code className="font-mono">RAZORPAY_PLAN_ID_MONTHLY_699</code> on
-              the server to enable ₹699 recurring subscriptions.
+              Server recurring plan <code className="font-mono">RAZORPAY_PLAN_ID_MONTHLY_699</code>{' '}
+              is required on the server to initiate automatic ₹{STOQO_MONTHLY_PRICE_INR}/month
+              Razorpay subscriptions.
             </span>
           </div>
         )}
       </div>
 
-      {/* Checkout & Payment Confirmation Modal */}
+      {/* Recurring Subscription Checkout & Verification Modal */}
       <Modal
         isOpen={isCheckoutOpen}
-        onClose={() => setIsCheckoutOpen(false)}
+        onClose={() => {
+          if (!processing) setIsCheckoutOpen(false);
+        }}
         title={
           paymentSuccess
-            ? 'Payment Confirmed — STOQO PROFESSIONAL'
-            : 'STOQO PROFESSIONAL Checkout'
+            ? verifiedPaymentData?.isDeferredTrialStart
+              ? 'Recurring Auto-Pay Scheduled — STOQO PROFESSIONAL'
+              : 'Subscription Activated — STOQO PROFESSIONAL'
+            : pendingVerification
+            ? 'Payment Verification Pending'
+            : 'Subscribe to STOQO PROFESSIONAL'
         }
         subtitle={`Smart Stock. Smarter Business. • ₹${STOQO_MONTHLY_PRICE_INR} / month`}
         maxWidth="md"
       >
         {paymentSuccess && verifiedPaymentData ? (
-          /* Payment Confirmation Screen */
+          /* Verified Success Confirmation Screen */
           <div className="space-y-4">
             <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl text-center space-y-1.5">
               <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto" />
               <h4 className="text-sm font-black text-emerald-950 uppercase tracking-wide">
-                STOQO PROFESSIONAL Activated
+                {verifiedPaymentData.isDeferredTrialStart
+                  ? 'Auto-Pay Authorized (14-Day Trial Active)'
+                  : 'STOQO PROFESSIONAL Activated'}
               </h4>
               <p className="text-xs text-emerald-800 font-semibold">
-                ₹{STOQO_MONTHLY_PRICE_INR} / month • Smart Stock. Smarter Business.
+                {verifiedPaymentData.isDeferredTrialStart
+                  ? `₹${STOQO_MONTHLY_PRICE_INR}/month starts automatically after your trial ends on ${formatDateInIST(
+                      verifiedPaymentData.nextChargeAt || verifiedPaymentData.currentPeriodEnd
+                    )}`
+                  : `₹${STOQO_MONTHLY_PRICE_INR} / month • Automatic monthly renewal enabled`}
               </p>
             </div>
 
@@ -463,26 +696,39 @@ export const SubscriptionView: React.FC = () => {
                 <span className="font-bold text-stone-900">STOQO PROFESSIONAL (Monthly)</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-stone-500">Verified Amount Paid:</span>
+                <span className="text-stone-500">Recurring Rate:</span>
                 <span className="font-bold text-emerald-700">
-                  ₹{verifiedPaymentData.amount} / month ({verifiedPaymentData.amountInPaise} paise{' '}
-                  {verifiedPaymentData.currency})
+                  ₹{verifiedPaymentData.amount} / month ({verifiedPaymentData.currency})
                 </span>
               </div>
+              {verifiedPaymentData.subscriptionId && (
+                <div className="flex justify-between">
+                  <span className="text-stone-500">Subscription ID:</span>
+                  <span className="font-mono text-stone-800">
+                    {verifiedPaymentData.subscriptionId}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span className="text-stone-500">Razorpay Payment ID:</span>
                 <span className="font-mono text-stone-800">{verifiedPaymentData.paymentId}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-stone-500">Subscription Status:</span>
+                <span className="text-stone-500">Status:</span>
                 <Badge variant="success" size="sm">
-                  ACTIVE
+                  {verifiedPaymentData.isDeferredTrialStart ? 'AUTO-PAY SCHEDULED' : 'ACTIVE'}
                 </Badge>
               </div>
               <div className="flex justify-between pt-2 border-t border-stone-200">
-                <span className="text-stone-600 font-semibold">Next Monthly Renewal (IST):</span>
+                <span className="text-stone-600 font-semibold">
+                  {verifiedPaymentData.isDeferredTrialStart
+                    ? 'First Automatic Billing (IST):'
+                    : 'Next Monthly Renewal (IST):'}
+                </span>
                 <span className="font-bold text-stone-900">
-                  {formatDateInIST(verifiedPaymentData.currentPeriodEnd)}
+                  {formatDateInIST(
+                    verifiedPaymentData.nextChargeAt || verifiedPaymentData.currentPeriodEnd
+                  )}
                 </span>
               </div>
             </div>
@@ -499,8 +745,49 @@ export const SubscriptionView: React.FC = () => {
               Done
             </button>
           </div>
+        ) : pendingVerification ? (
+          /* Pending Bank/Razorpay Capture State (Never unlocks prematurely) */
+          <div className="space-y-4">
+            <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-center space-y-1.5">
+              <Clock className="w-8 h-8 text-amber-600 mx-auto" />
+              <h4 className="text-sm font-black text-amber-950 uppercase tracking-wide">
+                Awaiting Razorpay Charge Confirmation
+              </h4>
+              <p className="text-xs text-amber-900">
+                {pendingVerification.message ||
+                  'Your recurring mandate was authorized. Paid access unlocks automatically as soon as Razorpay confirms the ₹699 payment.'}
+              </p>
+            </div>
+
+            {pendingVerification.subscriptionId && (
+              <div className="p-3 bg-stone-50 rounded-lg border border-stone-200 text-xs flex justify-between">
+                <span className="text-stone-500">Subscription ID:</span>
+                <span className="font-mono text-stone-800">
+                  {pendingVerification.subscriptionId}
+                </span>
+              </div>
+            )}
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={handleRefreshBillingStatus}
+                disabled={syncing}
+                className="flex-1 py-2.5 bg-[#FF5A1F] hover:bg-[#e04812] text-white rounded-lg text-xs font-bold transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {syncing ? 'Checking Status...' : 'Check Activation Status'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsCheckoutOpen(false)}
+                className="px-4 py-2.5 border border-stone-300 text-stone-700 rounded-lg text-xs font-bold hover:bg-stone-50 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
         ) : (
-          /* Checkout Screen */
+          /* Recurring Subscription Checkout Screen */
           <div className="space-y-4">
             <div className="p-4 bg-stone-950 text-white rounded-xl border border-stone-800 space-y-2">
               <div className="flex items-center justify-between">
@@ -508,7 +795,7 @@ export const SubscriptionView: React.FC = () => {
                   STOQO PROFESSIONAL
                 </span>
                 <span className="text-[11px] bg-stone-800 text-stone-200 px-2 py-0.5 rounded font-semibold">
-                  Monthly Billing
+                  Automatic Monthly
                 </span>
               </div>
               <div className="flex items-baseline gap-1.5">
@@ -517,7 +804,11 @@ export const SubscriptionView: React.FC = () => {
                 </span>
                 <span className="text-xs text-stone-300 font-medium">/ month</span>
               </div>
-              <p className="text-[11px] text-stone-400">Smart Stock. Smarter Business.</p>
+              <p className="text-[11px] text-stone-400">
+                {entitlement.isTrialActive
+                  ? `Your ${STOQO_FREE_TRIAL_DAYS}-day free trial continues until ${entitlement.formattedExpiryIst}. First ₹${STOQO_MONTHLY_PRICE_INR} charge occurs automatically after your trial ends.`
+                  : 'Billed today and renews automatically every month via Razorpay. Cancel anytime.'}
+              </p>
             </div>
 
             <div className="p-4 bg-stone-50 rounded-xl border border-stone-200 text-xs space-y-2">
@@ -527,46 +818,67 @@ export const SubscriptionView: React.FC = () => {
               </div>
               <div className="flex justify-between">
                 <span className="text-stone-600">Plan:</span>
-                <span className="font-bold text-stone-900">Professional Monthly</span>
+                <span className="font-bold text-stone-900">Professional Monthly (Recurring)</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-stone-600">Billing Cycle &amp; Renewal:</span>
-                <span className="font-semibold text-stone-800">Monthly (Every month)</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-stone-600">Currency &amp; Paise:</span>
-                <span className="font-mono text-stone-700">
-                  {STOQO_MONTHLY_CURRENCY} ({STOQO_MONTHLY_AMOUNT_PAISE} paise)
+                <span className="text-stone-600">Billing Cycle:</span>
+                <span className="font-semibold text-stone-800">
+                  Automatic ₹{STOQO_MONTHLY_PRICE_INR} / month ({STOQO_MONTHLY_CURRENCY})
                 </span>
               </div>
+              {entitlement.isTrialActive && (
+                <div className="flex justify-between">
+                  <span className="text-stone-600">Remaining Free Trial:</span>
+                  <span className="font-semibold text-emerald-700">
+                    {entitlement.countdownLabel} (ends {entitlement.formattedExpiryIst})
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between pt-2 border-t border-stone-200">
-                <span className="text-stone-900 font-bold">Total Payable Today:</span>
+                <span className="text-stone-900 font-bold">
+                  {entitlement.isTrialActive ? 'Charge After Trial:' : 'Total Due Today:'}
+                </span>
                 <span className="text-sm font-black text-stone-900">
                   ₹{STOQO_MONTHLY_PRICE_INR} / month
                 </span>
               </div>
             </div>
 
-            {isLegacyCustomerPricing && (
-              <label className="flex items-start gap-2.5 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-950 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={consentGiven}
-                  onChange={(e) => setConsentGiven(e.target.checked)}
-                  className="mt-0.5 rounded border-amber-400 text-amber-600 focus:ring-amber-500"
-                />
-                <span>
-                  I acknowledge and consent to renewing my subscription at the{' '}
-                  <strong>STOQO PROFESSIONAL ₹{STOQO_MONTHLY_PRICE_INR} / month</strong> rate.
-                </span>
-              </label>
+            {/* Mandatory Explicit Recurring Billing Consent Checkbox */}
+            <label className="flex items-start gap-2.5 p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-950 cursor-pointer">
+              <input
+                id="recurring-consent-checkbox"
+                type="checkbox"
+                checked={consentGiven}
+                onChange={(e) => {
+                  setConsentGiven(e.target.checked);
+                  if (e.target.checked) setErrorMessage(null);
+                }}
+                className="mt-0.5 rounded border-amber-400 text-[#FF5A1F] focus:ring-[#FF5A1F]"
+              />
+              <span>
+                I explicitly authorize automatic recurring monthly charges of{' '}
+                <strong>₹{STOQO_MONTHLY_PRICE_INR}/month</strong> via Razorpay for{' '}
+                <strong>{activeRestaurant?.name || 'my STOQO account'}</strong>
+                {entitlement.isTrialActive
+                  ? `, starting automatically after my ${STOQO_FREE_TRIAL_DAYS}-day free trial ends on ${entitlement.formattedExpiryIst}`
+                  : ', starting today'}
+                . I understand I can cancel auto-renewal anytime in Manage Subscription.
+              </span>
+            </label>
+
+            {processing && statusMessage && (
+              <div className="p-3 bg-stone-100 border border-stone-200 text-stone-700 rounded-lg text-xs flex items-center gap-2">
+                <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#FF5A1F] shrink-0" />
+                <span>{statusMessage}</span>
+              </div>
             )}
 
             {errorMessage && (
               <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-lg text-xs flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                 <div>
-                  <span className="font-semibold">Payment Gateway Notice: </span>
+                  <span className="font-semibold">Subscription Notice: </span>
                   {errorMessage}
                 </div>
               </div>
@@ -575,13 +887,15 @@ export const SubscriptionView: React.FC = () => {
             <button
               id="confirm-upgrade-pay-btn"
               type="button"
-              onClick={handleInitiateUpgrade}
-              disabled={processing}
-              className="w-full py-2.5 bg-[#FF5A1F] hover:bg-[#e04812] text-white rounded-lg text-xs font-bold transition-colors disabled:opacity-50 cursor-pointer"
+              onClick={handleInitiateRecurringSubscription}
+              disabled={processing || !consentGiven}
+              className="w-full py-2.5 bg-[#FF5A1F] hover:bg-[#e04812] text-white rounded-lg text-xs font-bold transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               {processing
-                ? 'Verifying with Razorpay Server...'
-                : `Proceed to Secure Razorpay Payment (₹${STOQO_MONTHLY_PRICE_INR} / month)`}
+                ? statusMessage || 'Authorizing with Razorpay...'
+                : entitlement.isTrialActive
+                ? `Authorize Recurring Auto-Pay (₹${STOQO_MONTHLY_PRICE_INR}/mo after trial)`
+                : `Subscribe & Authorize ₹${STOQO_MONTHLY_PRICE_INR} / month`}
             </button>
           </div>
         )}

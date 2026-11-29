@@ -15,6 +15,48 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    // Strict STOQO Platform Owner/Admin predicate (NEVER writable by clients or Firestore user roles)
+    function isPlatformAdmin() {
+      return isSignedIn() && (
+        ('stoqoPlatformAdmin' in request.auth.token && request.auth.token.stoqoPlatformAdmin == true) ||
+        (
+          'email' in request.auth.token &&
+          request.auth.token.email is string &&
+          'email_verified' in request.auth.token &&
+          request.auth.token.email_verified == true &&
+          request.auth.token.email.lower() == 'kjass7577@gmail.com'
+        )
+      );
+    }
+
+    function isValidManualPaymentRecord(data, recordId) {
+      return data.id == recordId &&
+             isValidId(data.tenantId) &&
+             data.customerUid is string &&
+             data.customerUid.size() <= 128 &&
+             data.amount is number &&
+             data.amount >= 1 &&
+             data.amount <= 500000 &&
+             data.amountInPaise is int &&
+             data.amountInPaise >= 100 &&
+             data.currency == 'INR' &&
+             data.paymentMethod in ['CASH', 'UPI', 'BANK_TRANSFER', 'OTHER'] &&
+             data.durationMonths in [1, 3, 6, 12] &&
+             isIsoTimestampString(data.activationDate) &&
+             isIsoTimestampString(data.effectiveStartDate) &&
+             isIsoTimestampString(data.expiryDate) &&
+             data.adminUid == request.auth.uid &&
+             data.adminEmail is string &&
+             data.adminEmail.size() > 0 &&
+             data.adminEmail.size() <= 160 &&
+             isIsoTimestampString(data.timestamp) &&
+             data.activationSource == 'MANUAL_ADMIN' &&
+             data.paymentSource == 'MANUAL' &&
+             data.idempotencyKey is string &&
+             data.idempotencyKey.size() >= 8 &&
+             data.idempotencyKey.size() <= 80;
+    }
+
     function isMemberOfRestaurant(restaurantId) {
       return isSignedIn() && (
         exists(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) ||
@@ -124,7 +166,11 @@ service cloud.firestore {
     function hasActivePaidSubscription(sub) {
       return (
         (sub.status in ['ACTIVE', 'active']) ||
-        (sub.status in ['CANCELLED', 'cancelled'] && sub.get('cancelAtPeriodEnd', false) == true && sub.get('razorpayPaymentId', '') is string && sub.get('razorpayPaymentId', '').size() > 0)
+        (sub.status in ['CANCELLED', 'cancelled'] && sub.get('cancelAtPeriodEnd', false) == true && (
+          (sub.get('razorpayPaymentId', '') is string && sub.get('razorpayPaymentId', '').size() > 0) ||
+          (sub.get('razorpaySubscriptionId', '') is string && sub.get('razorpaySubscriptionId', '').size() > 0) ||
+          (sub.get('paymentSource', '') == 'MANUAL' && sub.get('activationSource', '') == 'MANUAL_ADMIN')
+        ))
       ) &&
       isIsoTimestampString(sub.get('currentPeriodEnd', '')) &&
       parseIsoTimestamp(sub.currentPeriodEnd) > request.time;
@@ -255,8 +301,8 @@ service cloud.firestore {
 
     // Root user profiles
     match /users/{userId} {
-      allow get: if isUser(userId);
-      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow get: if isUser(userId) || isPlatformAdmin();
+      allow list: if isPlatformAdmin();
       allow create: if isUser(userId) &&
                     request.resource.data.uid == request.auth.uid &&
                     (!('name' in request.resource.data) || isValidProfileName(request.resource.data.name));
@@ -268,6 +314,14 @@ service cloud.firestore {
                     !request.resource.data.diff(resource.data).affectedKeys().hasAny(['uid', 'email', 'phone', 'role', 'createdAt']) &&
                     (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['name']) || isValidProfileName(request.resource.data.name));
       allow delete: if isUser(userId);
+    }
+
+    // Immutable Manual Cash/UPI/Bank Subscription Payment Audit Ledger (Platform Owner Only)
+    match /manualSubscriptionPayments/{paymentRecordId} {
+      allow get, list: if isPlatformAdmin();
+      allow create: if isPlatformAdmin() &&
+                    isValidManualPaymentRecord(request.resource.data, paymentRecordId);
+      allow update, delete: if false; // Append-only immutable payment history
     }
 
     // Collection group query for pending invitations by verified email
@@ -286,7 +340,7 @@ service cloud.firestore {
 
     // Multi-tenant Restaurants
     match /restaurants/{restaurantId} {
-      allow get: if isMemberOfRestaurant(restaurantId);
+      allow get: if isMemberOfRestaurant(restaurantId) || isPlatformAdmin();
       allow list: if isSignedIn();
       allow create: if isSignedIn() &&
                     request.resource.data.ownerUid == request.auth.uid &&
@@ -295,10 +349,15 @@ service cloud.firestore {
                     request.resource.data.name is string &&
                     request.resource.data.country is string &&
                     request.resource.data.currency is string;
-      allow update: if isRestaurantManager(restaurantId) &&
-                    request.resource.data.ownerUid == resource.data.ownerUid &&
-                    (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
-                    (hasActiveEntitlement(restaurantId) || isRestaurantOwner(restaurantId));
+      allow update: if (
+                      isRestaurantManager(restaurantId) &&
+                      request.resource.data.ownerUid == resource.data.ownerUid &&
+                      (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
+                      (hasActiveEntitlement(restaurantId) || isRestaurantOwner(restaurantId))
+                    ) || (
+                      isPlatformAdmin() &&
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['subscription'])
+                    );
       allow delete: if isRestaurantOwner(restaurantId);
 
       // Direct Active Staff Authorizations
@@ -378,7 +437,7 @@ service cloud.firestore {
 
       // Staff subcollection
       match /users/{userId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
+        allow get, list: if isMemberOfRestaurant(restaurantId) || isPlatformAdmin();
         allow create: if (
           // Authorized Manager/Owner adding staff to existing restaurant
           isRestaurantManager(restaurantId) &&
@@ -655,80 +714,137 @@ service cloud.firestore {
 
       // Audit Logs
       match /auditLogs/{logId} {
-        allow get, list: if isRestaurantManager(restaurantId);
-        allow create: if isMemberOfRestaurant(restaurantId);
+        allow get, list: if isRestaurantManager(restaurantId) || isPlatformAdmin();
+        allow create: if isMemberOfRestaurant(restaurantId) || isPlatformAdmin();
         allow update, delete: if false; // Immutable audit trail
       }
 
-      // Subscriptions (strict anti-tampering: no client trial resets/extensions, ₹699 / 69900 paise verified activation)
+      // Subscriptions (strict anti-tampering: no client trial resets/extensions, ₹699 / 69900 paise verified activation, plus Owner-only Manual Cash/UPI activation)
       match /subscriptions/{subscriptionId} {
-        allow get: if isMemberOfRestaurant(restaurantId);
-        allow list: if isRestaurantManager(restaurantId);
-        allow create: if isRestaurantOwner(restaurantId) &&
-                      subscriptionId == 'current' &&
-                      request.resource.data.restaurantId == restaurantId &&
-                      request.resource.data.planId == 'stoqo_professional_monthly_699' &&
-                      request.resource.data.amount == 699 &&
-                      request.resource.data.amountInPaise == 69900 &&
-                      request.resource.data.currency == 'INR' &&
-                      (
+        allow get: if isMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow list: if isRestaurantManager(restaurantId) || isPlatformAdmin();
+        allow create: if (
+                        isRestaurantOwner(restaurantId) &&
+                        subscriptionId == 'current' &&
+                        request.resource.data.restaurantId == restaurantId &&
+                        request.resource.data.planId == 'stoqo_professional_monthly_699' &&
+                        request.resource.data.amount == 699 &&
+                        request.resource.data.amountInPaise == 69900 &&
+                        request.resource.data.currency == 'INR' &&
                         (
-                          request.resource.data.status == 'trialing' &&
-                          isIsoTimestampString(request.resource.data.startDate) &&
-                          isIsoTimestampString(request.resource.data.trialEndDate) &&
-                          parseIsoTimestamp(request.resource.data.trialEndDate) <= parseIsoTimestamp(request.resource.data.startDate) + duration.value(336, 'h') + duration.value(5, 'm') &&
-                          parseIsoTimestamp(request.resource.data.trialEndDate) <= request.time + duration.value(336, 'h') + duration.value(10, 'm')
-                        ) || (
-                          request.resource.data.status in ['ACTIVE', 'active'] &&
-                          request.resource.data.get('razorpayPaymentId', '') is string &&
-                          request.resource.data.get('razorpayPaymentId', '').matches('^pay_[a-zA-Z0-9_]+$') &&
-                          isIsoTimestampString(request.resource.data.get('lastVerifiedPaymentAt', '')) &&
-                          isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
-                          parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= request.time + duration.value(768, 'h')
-                        )
-                      );
-        allow update: if isRestaurantOwner(restaurantId) &&
-                      subscriptionId == 'current' &&
-                      request.resource.data.restaurantId == resource.data.restaurantId &&
-                      // Preserve original creation & trial start timestamps (never reset trial)
-                      (!('createdAt' in resource.data) || request.resource.data.get('createdAt', '') == resource.data.createdAt) &&
-                      (!('startDate' in resource.data) || request.resource.data.get('startDate', '') == resource.data.startDate) &&
-                      (!('trialStartDate' in resource.data) || request.resource.data.get('trialStartDate', '') == resource.data.trialStartDate) &&
-                      // Never extend trialEndDate beyond stored timestamp
-                      (
-                        !('trialEndDate' in resource.data) ||
-                        !isIsoTimestampString(resource.data.trialEndDate) ||
-                        (
-                          isIsoTimestampString(request.resource.data.get('trialEndDate', '')) &&
-                          parseIsoTimestamp(request.resource.data.trialEndDate) <= parseIsoTimestamp(resource.data.trialEndDate)
-                        )
-                      ) &&
-                      (
-                        // Case A: Verified ₹699 Razorpay payment activation
-                        (
-                          request.resource.data.status in ['ACTIVE', 'active'] &&
-                          request.resource.data.planId == 'stoqo_professional_monthly_699' &&
-                          request.resource.data.amount == 699 &&
-                          request.resource.data.amountInPaise == 69900 &&
-                          request.resource.data.currency == 'INR' &&
-                          request.resource.data.get('razorpayPaymentId', '') is string &&
-                          request.resource.data.get('razorpayPaymentId', '').matches('^pay_[a-zA-Z0-9_]+$') &&
-                          isIsoTimestampString(request.resource.data.get('lastVerifiedPaymentAt', '')) &&
-                          isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
-                          parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= request.time + duration.value(768, 'h')
-                        ) ||
-                        // Case B: Safe non-activating status updates (clamping erroneous >14d trial, EXPIRED, CANCELLED, PAYMENT_FAILED)
-                        (
-                          !(request.resource.data.status in ['ACTIVE', 'active']) &&
                           (
-                            !('currentPeriodEnd' in resource.data) ||
-                            !isIsoTimestampString(resource.data.currentPeriodEnd) ||
+                            request.resource.data.status == 'trialing' &&
+                            isIsoTimestampString(request.resource.data.startDate) &&
+                            isIsoTimestampString(request.resource.data.trialEndDate) &&
+                            parseIsoTimestamp(request.resource.data.trialEndDate) <= parseIsoTimestamp(request.resource.data.startDate) + duration.value(336, 'h') + duration.value(5, 'm') &&
+                            parseIsoTimestamp(request.resource.data.trialEndDate) <= request.time + duration.value(336, 'h') + duration.value(10, 'm')
+                          ) || (
+                            request.resource.data.status in ['ACTIVE', 'active'] &&
                             (
-                              isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
-                              parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= parseIsoTimestamp(resource.data.currentPeriodEnd)
+                              (request.resource.data.get('razorpayPaymentId', '') is string &&
+                               request.resource.data.get('razorpayPaymentId', '').matches('^pay_[a-zA-Z0-9_]+$')) ||
+                              (request.resource.data.get('razorpaySubscriptionId', '') is string &&
+                               request.resource.data.get('razorpaySubscriptionId', '').matches('^sub_[a-zA-Z0-9_]+$'))
+                            ) &&
+                            isIsoTimestampString(request.resource.data.get('lastVerifiedPaymentAt', '')) &&
+                            isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
+                            parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= request.time + duration.value(768, 'h')
+                          )
+                        )
+                      ) || (
+                        // Platform Owner Manual Cash/UPI/Bank Activation (bootstrap if doc missing)
+                        isPlatformAdmin() &&
+                        subscriptionId == 'current' &&
+                        request.resource.data.restaurantId == restaurantId &&
+                        request.resource.data.status == 'ACTIVE' &&
+                        request.resource.data.paymentSource == 'MANUAL' &&
+                        request.resource.data.activationSource == 'MANUAL_ADMIN' &&
+                        request.resource.data.paymentMethod in ['CASH', 'UPI', 'BANK_TRANSFER', 'OTHER'] &&
+                        request.resource.data.manualActivatedByUid == request.auth.uid &&
+                        request.resource.data.amount is number &&
+                        request.resource.data.amount >= 1 &&
+                        request.resource.data.amount <= 500000 &&
+                        request.resource.data.currency == 'INR' &&
+                        !request.resource.data.keys().hasAny(['razorpayPaymentId', 'razorpaySubscriptionId', 'razorpayOrderId']) &&
+                        isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
+                        parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= request.time + duration.value(18000, 'h')
+                      );
+        allow update: if (
+                        isRestaurantOwner(restaurantId) &&
+                        subscriptionId == 'current' &&
+                        request.resource.data.restaurantId == resource.data.restaurantId &&
+                        // Preserve original creation & trial start timestamps (never reset trial)
+                        (!('createdAt' in resource.data) || request.resource.data.get('createdAt', '') == resource.data.createdAt) &&
+                        (!('startDate' in resource.data) || request.resource.data.get('startDate', '') == resource.data.startDate) &&
+                        (!('trialStartDate' in resource.data) || request.resource.data.get('trialStartDate', '') == resource.data.trialStartDate) &&
+                        // Never extend trialEndDate beyond stored timestamp
+                        (
+                          !('trialEndDate' in resource.data) ||
+                          !isIsoTimestampString(resource.data.trialEndDate) ||
+                          (
+                            isIsoTimestampString(request.resource.data.get('trialEndDate', '')) &&
+                            parseIsoTimestamp(request.resource.data.trialEndDate) <= parseIsoTimestamp(resource.data.trialEndDate)
+                          )
+                        ) &&
+                        (
+                          // Case A: Verified ₹699 Razorpay recurring subscription / payment activation
+                          (
+                            request.resource.data.status in ['ACTIVE', 'active'] &&
+                            request.resource.data.planId == 'stoqo_professional_monthly_699' &&
+                            request.resource.data.amount == 699 &&
+                            request.resource.data.amountInPaise == 69900 &&
+                            request.resource.data.currency == 'INR' &&
+                            (
+                              (request.resource.data.get('razorpayPaymentId', '') is string &&
+                               request.resource.data.get('razorpayPaymentId', '').matches('^pay_[a-zA-Z0-9_]+$')) ||
+                              (request.resource.data.get('razorpaySubscriptionId', '') is string &&
+                               request.resource.data.get('razorpaySubscriptionId', '').matches('^sub_[a-zA-Z0-9_]+$'))
+                            ) &&
+                            isIsoTimestampString(request.resource.data.get('lastVerifiedPaymentAt', '')) &&
+                            isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
+                            parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= request.time + duration.value(768, 'h')
+                          ) ||
+                          // Case B: Safe non-activating status updates (clamping erroneous >14d trial, EXPIRED, CANCELLED, PAYMENT_FAILED, HALTED, PAUSED, PENDING, recurring autopay metadata)
+                          (
+                            !(request.resource.data.status in ['ACTIVE', 'active']) &&
+                            (
+                              !('currentPeriodEnd' in resource.data) ||
+                              !isIsoTimestampString(resource.data.currentPeriodEnd) ||
+                              (
+                                isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
+                                parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= parseIsoTimestamp(resource.data.currentPeriodEnd)
+                              )
                             )
                           )
                         )
+                      ) || (
+                        // Platform Owner Manual Cash/UPI/Bank Activation (preserves trial history & never fabricates Razorpay IDs)
+                        isPlatformAdmin() &&
+                        subscriptionId == 'current' &&
+                        request.resource.data.restaurantId == resource.data.restaurantId &&
+                        (!('createdAt' in resource.data) || request.resource.data.get('createdAt', '') == resource.data.createdAt) &&
+                        (!('startDate' in resource.data) || request.resource.data.get('startDate', '') == resource.data.startDate) &&
+                        (!('trialStartDate' in resource.data) || request.resource.data.get('trialStartDate', '') == resource.data.trialStartDate) &&
+                        (
+                          !('trialEndDate' in resource.data) ||
+                          !isIsoTimestampString(resource.data.trialEndDate) ||
+                          (
+                            isIsoTimestampString(request.resource.data.get('trialEndDate', '')) &&
+                            parseIsoTimestamp(request.resource.data.trialEndDate) <= parseIsoTimestamp(resource.data.trialEndDate)
+                          )
+                        ) &&
+                        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['razorpayPaymentId', 'razorpaySubscriptionId', 'razorpayOrderId']) &&
+                        request.resource.data.status == 'ACTIVE' &&
+                        request.resource.data.paymentSource == 'MANUAL' &&
+                        request.resource.data.activationSource == 'MANUAL_ADMIN' &&
+                        request.resource.data.paymentMethod in ['CASH', 'UPI', 'BANK_TRANSFER', 'OTHER'] &&
+                        request.resource.data.manualActivatedByUid == request.auth.uid &&
+                        request.resource.data.amount is number &&
+                        request.resource.data.amount >= 1 &&
+                        request.resource.data.amount <= 500000 &&
+                        request.resource.data.currency == 'INR' &&
+                        isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
+                        parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= request.time + duration.value(18000, 'h')
                       );
         allow delete: if false; // Preserve historical subscription records
       }

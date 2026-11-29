@@ -10,6 +10,7 @@ import {
   type ApiRouterDependencies,
   type VerifiedWebhookSubscriptionUpdate,
 } from './subscriptionCore.js';
+import { createAdminCore } from './adminCore.js';
 
 export {
   STOQO_PRO_MONTHLY_PLAN,
@@ -46,6 +47,13 @@ export function createApiRouter(deps: ApiRouterDependencies = {}) {
   // Shared server-authoritative subscription, trial entitlement, and Razorpay webhook routes
   const { subscriptionRouter, requireActiveTenantEntitlement } = createSubscriptionCore(deps);
   router.use('/subscription', subscriptionRouter);
+
+  // Secure Owner-Only STOQO Platform Admin routes
+  const { adminRouter } = createAdminCore({
+    fetchImpl: deps.fetchImpl,
+    nowMs: deps.nowMs,
+  });
+  router.use('/admin', adminRouter);
 
   // ============================================================================
   // PROTECTED AI ROUTES (ENFORCE AUTH + TENANT ISOLATION + ACTIVE TRIAL/SUBSCRIPTION)

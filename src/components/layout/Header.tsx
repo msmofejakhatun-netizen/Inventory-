@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Menu,
   Bell,
@@ -19,17 +19,20 @@ import { NotificationDrawer } from './NotificationDrawer';
 import { PWAInstallMenuItem } from '../pwa/PWAInstallMenuItem';
 import { StoqoLogo, StoqoIcon } from '../brand/StoqoLogo';
 import { EditProfileModal } from '../profile/EditProfileModal';
+import { checkIsPlatformAdmin } from '../../services/adminService';
 
 interface HeaderProps {
   onToggleMobileMenu: () => void;
   onOpenNewRestaurantModal: () => void;
   onOpenSubscription?: () => void;
+  onOpenAdminPanel?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
   onToggleMobileMenu,
   onOpenNewRestaurantModal,
   onOpenSubscription,
+  onOpenAdminPanel,
 }) => {
   const {
     user,
@@ -48,6 +51,21 @@ export const Header: React.FC<HeaderProps> = ({
   const [isNotifDrawerOpen, setIsNotifDrawerOpen] = useState(false);
   const [unreadNotifCount, setUnreadNotifCount] = useState(0);
   const [isEditProfileModalOpen, setIsEditProfileModalOpen] = useState(false);
+  const [isPlatformAdmin, setIsPlatformAdmin] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    if (!user?.uid) {
+      setIsPlatformAdmin(false);
+      return;
+    }
+    checkIsPlatformAdmin().then((res) => {
+      if (active) setIsPlatformAdmin(res.isAdmin);
+    });
+    return () => {
+      active = false;
+    };
+  }, [user?.uid]);
 
   return (
     <>
@@ -246,6 +264,20 @@ export const Header: React.FC<HeaderProps> = ({
                     <Edit2 className="w-3.5 h-3.5 text-[#FF5A1F]" />
                     <span>Edit Profile / Name</span>
                   </button>
+                  {isPlatformAdmin && onOpenAdminPanel && (
+                    <button
+                      id="header-owner-admin-btn"
+                      type="button"
+                      onClick={() => {
+                        setIsUserMenuOpen(false);
+                        onOpenAdminPanel();
+                      }}
+                      className="w-full text-left px-3 py-2 text-xs text-indigo-800 hover:bg-indigo-50 flex items-center gap-2 font-bold transition-colors"
+                    >
+                      <Shield className="w-3.5 h-3.5 text-indigo-600" />
+                      <span>Owner Admin Panel</span>
+                    </button>
+                  )}
                 </div>
                 <div className="border-t border-stone-100 my-1" />
                 <button

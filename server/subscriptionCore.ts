@@ -149,35 +149,63 @@ export interface VerifiedWebhookSubscriptionUpdate {
   restaurantId: string;
   eventId: string;
   eventType: string;
-  status: 'ACTIVE' | 'PAYMENT_FAILED' | 'CANCELLED' | 'EXPIRED';
+  status:
+    | 'TRIAL'
+    | 'ACTIVE'
+    | 'PENDING'
+    | 'PAYMENT_FAILED'
+    | 'HALTED'
+    | 'PAUSED'
+    | 'CANCELLED'
+    | 'EXPIRED';
   planId: string;
   planName: string;
   amount: number;
   amountInPaise: number;
   currency: string;
   billingCycle: 'MONTHLY';
+  razorpayPlanId?: string | null;
   razorpayPaymentId?: string | null;
   razorpayOrderId?: string | null;
   razorpaySubscriptionId?: string | null;
+  razorpaySubscriptionStatus?: string | null;
+  autoPayAuthorized?: boolean;
+  nextChargeAt?: string | null;
+  paidCount?: number;
   currentPeriodStart?: string;
   currentPeriodEnd?: string;
   cancelAtPeriodEnd?: boolean;
   lastVerifiedPaymentAt?: string;
-  lastError?: string;
+  lastError?: string | null;
   updatedAt: string;
 }
 
+interface VerifiedPlanCacheEntry {
+  planId: string;
+  amount: number;
+  currency: string;
+  period: string;
+  interval: number;
+  verifiedAtMs: number;
+}
+
 const MAX_TRACKED_WEBHOOK_EVENTS = 10000;
+const PLAN_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const RAZORPAY_TOTAL_MONTHLY_CYCLES = 120; // 10 years of automatic monthly renewals
 
 export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
   const subscriptionRouter = express.Router();
   const fetchFn = deps.fetchImpl || fetch;
   const getNowMs = deps.nowMs || (() => Date.now());
 
-  // Idempotency registries (prevent duplicate payment activation and duplicate webhook retries)
+  // Idempotency & anti-replay registries
   const processedPayments = new Map<string, ProcessedPaymentRecord>();
+  const processedSubscriptions = new Map<string, string>(); // razorpaySubscriptionId -> restaurantId
   const processedWebhookEvents = new Set<string>();
   const verifiedWebhookUpdates = new Map<string, VerifiedWebhookSubscriptionUpdate>();
+  const pendingCreatedSubscriptions = new Map<string, string>(); // restaurantId -> created sub_...
+  const inFlightSubscriptionCreates = new Map<string, Promise<any>>();
+  const verifiedPlanCache = new Map<string, VerifiedPlanCacheEntry>();
 
   function rememberWebhookEventId(eventId: string) {
     if (!eventId) return;
@@ -188,10 +216,287 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
     processedWebhookEvents.add(eventId);
   }
 
-  function applyVerifiedWebhookOverlay(
+  function resolveMonthlyPeriodEndIso(nowMs: number, unixSeconds?: unknown): string {
+    const maxPeriodEndMs = nowMs + 32 * 24 * 60 * 60 * 1000;
+    if (typeof unixSeconds === 'number' && Number.isFinite(unixSeconds) && unixSeconds > 0) {
+      const candidateMs = unixSeconds * 1000;
+      if (candidateMs > nowMs && candidateMs <= maxPeriodEndMs) {
+        return new Date(candidateMs).toISOString();
+      }
+    }
+    const nextMonth = new Date(nowMs);
+    nextMonth.setMonth(nextMonth.getMonth() + 1);
+    return nextMonth.toISOString();
+  }
+
+  function getRazorpayAuthHeader(keyId: string, keySecret: string): string {
+    return 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+  }
+
+  /**
+   * Validates that RAZORPAY_PLAN_ID_MONTHLY_699 exists in Razorpay and is configured for
+   * strictly ₹699 (69900 paise) INR billed monthly (interval = 1).
+   */
+  async function verifyConfiguredMonthlyPlan699(
+    razorpayKey: string,
+    razorpaySecret: string,
+    planId: string
+  ): Promise<{ ok: true; plan: VerifiedPlanCacheEntry } | { ok: false; status: number; error: string }> {
+    const nowMs = getNowMs();
+    const cached = verifiedPlanCache.get(planId);
+    if (cached && nowMs - cached.verifiedAtMs < PLAN_CACHE_TTL_MS) {
+      return { ok: true, plan: cached };
+    }
+
+    try {
+      const planRes = await fetchFn(
+        `https://api.razorpay.com/v1/plans/${encodeURIComponent(planId)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: getRazorpayAuthHeader(razorpayKey, razorpaySecret) },
+        }
+      );
+
+      if (!planRes.ok) {
+        const errBody: any = await planRes.json().catch(() => ({}));
+        return {
+          ok: false,
+          status: planRes.status === 404 ? 503 : 502,
+          error:
+            errBody?.error?.description ||
+            'Configured RAZORPAY_PLAN_ID_MONTHLY_699 could not be verified with Razorpay.',
+        };
+      }
+
+      const planData: any = await planRes.json();
+      const amount = Number(planData?.item?.amount);
+      const currency = String(planData?.item?.currency || '').toUpperCase();
+      const period = String(planData?.period || '').toLowerCase();
+      const interval = Number(planData?.interval || 0);
+
+      if (
+        amount !== STOQO_PRO_MONTHLY_PLAN.amountInPaise ||
+        currency !== STOQO_PRO_MONTHLY_PLAN.currency ||
+        period !== 'monthly' ||
+        interval !== 1
+      ) {
+        return {
+          ok: false,
+          status: 502,
+          error: `Configured Razorpay plan (${planId}) does not match STOQO ₹699/month (69900 paise INR, monthly x 1). Found: ${amount} ${currency} / ${period} x ${interval}.`,
+        };
+      }
+
+      const entry: VerifiedPlanCacheEntry = {
+        planId,
+        amount,
+        currency,
+        period,
+        interval,
+        verifiedAtMs: nowMs,
+      };
+      verifiedPlanCache.set(planId, entry);
+      return { ok: true, plan: entry };
+    } catch (err: any) {
+      return {
+        ok: false,
+        status: 502,
+        error: err?.message || 'Unable to verify Razorpay monthly plan configuration.',
+      };
+    }
+  }
+
+  /**
+   * Reconciles a tenant's stored Razorpay subscription directly against Razorpay's API so
+   * Vercel serverless cold starts still reflect asynchronous renewals, halts, pauses, resumes,
+   * and cancellations reliably.
+   */
+  async function reconcileLiveRazorpaySubscription(
     tenant: TenantEntitlementContext
+  ): Promise<VerifiedWebhookSubscriptionUpdate | null> {
+    const razorpayKey = process.env.RAZORPAY_KEY_ID;
+    const razorpaySecret = process.env.RAZORPAY_KEY_SECRET;
+    const configuredPlanId = process.env.RAZORPAY_PLAN_ID_MONTHLY_699 || null;
+    if (!razorpayKey || !razorpaySecret) return null;
+
+    const existingSub = tenant.subscription;
+    const subId =
+      (typeof existingSub?.razorpaySubscriptionId === 'string' && existingSub.razorpaySubscriptionId) ||
+      (typeof existingSub?.pendingRazorpaySubscriptionId === 'string' &&
+        existingSub.pendingRazorpaySubscriptionId) ||
+      null;
+    if (!subId || !/^sub_[a-zA-Z0-9_]+$/.test(subId)) return null;
+
+    try {
+      const authHeader = getRazorpayAuthHeader(razorpayKey, razorpaySecret);
+      const rzpRes = await fetchFn(
+        `https://api.razorpay.com/v1/subscriptions/${encodeURIComponent(subId)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: authHeader },
+        }
+      );
+      if (!rzpRes.ok) return null;
+
+      const rzpSub: any = await rzpRes.json();
+      if (!rzpSub || rzpSub.id !== subId) return null;
+
+      // Strict tenant & plan isolation check
+      if (rzpSub?.notes?.restaurantId !== tenant.restaurantId) {
+        return null;
+      }
+      if (configuredPlanId && rzpSub.plan_id && rzpSub.plan_id !== configuredPlanId) {
+        return null;
+      }
+
+      const rzpStatus = String(rzpSub.status || '').toLowerCase();
+      if (rzpStatus === 'created') return null;
+
+      const nowMs = getNowMs();
+      const nowIso = new Date(nowMs).toISOString();
+      const paidCount = Number(rzpSub.paid_count || 0);
+      const currentStartIso =
+        typeof rzpSub.current_start === 'number' && rzpSub.current_start > 0
+          ? new Date(rzpSub.current_start * 1000).toISOString()
+          : undefined;
+      const currentEndIso =
+        typeof rzpSub.current_end === 'number' && rzpSub.current_end > 0
+          ? new Date(rzpSub.current_end * 1000).toISOString()
+          : undefined;
+      const nextChargeAtIso =
+        typeof rzpSub.charge_at === 'number' && rzpSub.charge_at > 0
+          ? new Date(rzpSub.charge_at * 1000).toISOString()
+          : typeof rzpSub.start_at === 'number' && rzpSub.start_at > 0
+          ? new Date(rzpSub.start_at * 1000).toISOString()
+          : null;
+
+      let mappedStatus: VerifiedWebhookSubscriptionUpdate['status'] | null = null;
+      let autoPayAuthorized = false;
+      let cancelAtPeriodEnd = Boolean(existingSub?.cancelAtPeriodEnd);
+      let resolvedPaymentId: string | null = existingSub?.razorpayPaymentId || null;
+
+      if (rzpStatus === 'active' && paidCount >= 1) {
+        mappedStatus = 'ACTIVE';
+        autoPayAuthorized = true;
+        cancelAtPeriodEnd = false;
+
+        // Best-effort lookup of latest paid invoice payment_id if we don't have one yet
+        if (!resolvedPaymentId) {
+          try {
+            const invRes = await fetchFn(
+              `https://api.razorpay.com/v1/invoices?subscription_id=${encodeURIComponent(subId)}&count=1`,
+              { method: 'GET', headers: { Authorization: authHeader } }
+            );
+            if (invRes.ok) {
+              const invData: any = await invRes.json();
+              const latestPaid = Array.isArray(invData?.items)
+                ? invData.items.find(
+                    (inv: any) =>
+                      inv?.status === 'paid' &&
+                      typeof inv?.payment_id === 'string' &&
+                      inv.amount_paid === STOQO_PRO_MONTHLY_PLAN.amountInPaise
+                  )
+                : null;
+              if (latestPaid?.payment_id) {
+                resolvedPaymentId = latestPaid.payment_id;
+              }
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+      } else if (rzpStatus === 'authenticated') {
+        autoPayAuthorized = true;
+        mappedStatus = tenant.entitlement.isTrialActive ? 'TRIAL' : 'PENDING';
+      } else if (rzpStatus === 'pending') {
+        autoPayAuthorized = true;
+        mappedStatus = tenant.entitlement.isTrialActive ? 'TRIAL' : 'PENDING';
+      } else if (rzpStatus === 'halted') {
+        autoPayAuthorized = false;
+        mappedStatus = 'HALTED';
+      } else if (rzpStatus === 'paused') {
+        autoPayAuthorized = false;
+        mappedStatus = 'PAUSED';
+      } else if (rzpStatus === 'cancelled' || rzpStatus === 'completed') {
+        autoPayAuthorized = false;
+        cancelAtPeriodEnd = true;
+        const stillInPaidPeriod = Boolean(currentEndIso && Date.parse(currentEndIso) > nowMs);
+        mappedStatus = stillInPaidPeriod ? 'CANCELLED' : 'EXPIRED';
+      }
+
+      if (!mappedStatus) return null;
+
+      // Avoid redundant sync payloads if Firestore already reflects the exact state
+      const existingNormStatus = String(existingSub?.status || '').toUpperCase();
+      const targetNormStatus = mappedStatus === 'TRIAL' ? 'TRIALING' : mappedStatus;
+      const statusMatches =
+        existingNormStatus === mappedStatus ||
+        (mappedStatus === 'TRIAL' &&
+          (existingNormStatus === 'TRIALING' || existingNormStatus === 'TRIAL'));
+      const subStatusMatches =
+        String(existingSub?.razorpaySubscriptionStatus || '').toLowerCase() === rzpStatus;
+      const periodMatches =
+        !currentEndIso || existingSub?.currentPeriodEnd === currentEndIso;
+      const autoPayMatches = Boolean(existingSub?.autoPayAuthorized) === autoPayAuthorized;
+
+      if (
+        statusMatches &&
+        subStatusMatches &&
+        periodMatches &&
+        autoPayMatches &&
+        existingSub?.razorpaySubscriptionId === subId
+      ) {
+        return null;
+      }
+
+      const validPeriodEnd =
+        mappedStatus === 'ACTIVE'
+          ? resolveMonthlyPeriodEndIso(nowMs, rzpSub.current_end)
+          : currentEndIso;
+
+      return {
+        restaurantId: tenant.restaurantId,
+        eventId: `rzp_sync:${subId}:${rzpStatus}:${paidCount}:${validPeriodEnd || 'none'}`,
+        eventType: `razorpay.sync.${rzpStatus}`,
+        status: mappedStatus,
+        planId: STOQO_PRO_MONTHLY_PLAN.planId,
+        planName: STOQO_PRO_MONTHLY_PLAN.planName,
+        amount: STOQO_PRO_MONTHLY_PLAN.priceInInr,
+        amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
+        currency: STOQO_PRO_MONTHLY_PLAN.currency,
+        billingCycle: 'MONTHLY',
+        razorpayPlanId: rzpSub.plan_id || configuredPlanId,
+        razorpayPaymentId: resolvedPaymentId,
+        razorpaySubscriptionId: subId,
+        razorpaySubscriptionStatus: rzpStatus,
+        autoPayAuthorized,
+        nextChargeAt: nextChargeAtIso,
+        paidCount,
+        ...(mappedStatus === 'ACTIVE' && currentStartIso
+          ? { currentPeriodStart: currentStartIso }
+          : {}),
+        ...(validPeriodEnd && (mappedStatus === 'ACTIVE' || mappedStatus === 'CANCELLED')
+          ? { currentPeriodEnd: validPeriodEnd }
+          : {}),
+        cancelAtPeriodEnd,
+        ...(mappedStatus === 'ACTIVE' ? { lastVerifiedPaymentAt: nowIso } : {}),
+        ...(mappedStatus === 'HALTED'
+          ? { lastError: 'Subscription halted after unsuccessful automatic billing retries.' }
+          : mappedStatus === 'PAUSED'
+          ? { lastError: 'Recurring subscription is currently paused.' }
+          : {}),
+        updatedAt: nowIso,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function applyVerifiedWebhookOverlay(
+    tenant: TenantEntitlementContext,
+    explicitSync?: VerifiedWebhookSubscriptionUpdate | null
   ): { tenant: TenantEntitlementContext; pendingWebhookSync: VerifiedWebhookSubscriptionUpdate | null } {
-    const webhookUpdate = verifiedWebhookUpdates.get(tenant.restaurantId);
+    const webhookUpdate = explicitSync || verifiedWebhookUpdates.get(tenant.restaurantId);
     if (!webhookUpdate) {
       return { tenant, pendingWebhookSync: null };
     }
@@ -204,13 +509,16 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       : [];
 
     const alreadyPersisted = Boolean(
-      (webhookUpdate.razorpayPaymentId &&
-        (existingSub?.razorpayPaymentId === webhookUpdate.razorpayPaymentId ||
-          existingPaymentIds.includes(webhookUpdate.razorpayPaymentId)) &&
-        existingSub?.status === webhookUpdate.status) ||
-        (Number.isFinite(existingUpdatedMs) &&
-          existingUpdatedMs >= webhookUpdatedMs &&
-          existingSub?.status === webhookUpdate.status)
+      !explicitSync &&
+        ((webhookUpdate.razorpayPaymentId &&
+          (existingSub?.razorpayPaymentId === webhookUpdate.razorpayPaymentId ||
+            existingPaymentIds.includes(webhookUpdate.razorpayPaymentId)) &&
+          existingSub?.status === webhookUpdate.status) ||
+          (Number.isFinite(existingUpdatedMs) &&
+            existingUpdatedMs >= webhookUpdatedMs &&
+            existingSub?.status === webhookUpdate.status &&
+            String(existingSub?.razorpaySubscriptionStatus || '') ===
+              String(webhookUpdate.razorpaySubscriptionStatus || '')))
     );
 
     if (alreadyPersisted) {
@@ -222,6 +530,12 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       return { tenant, pendingWebhookSync: null };
     }
 
+    // Preserve active 14-day trial status when recurring autopay is authenticated for future start_at
+    const effectiveStatus =
+      webhookUpdate.status === 'TRIAL' && tenant.entitlement.isTrialActive
+        ? existingSub?.status || 'trialing'
+        : webhookUpdate.status;
+
     const mergedSubscription: Record<string, any> = {
       ...(existingSub || {
         id: 'current',
@@ -229,12 +543,13 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       }),
       planId: webhookUpdate.planId,
       planName: webhookUpdate.planName,
-      status: webhookUpdate.status,
+      status: effectiveStatus,
       amount: webhookUpdate.amount,
       amountInPaise: webhookUpdate.amountInPaise,
       currency: webhookUpdate.currency,
       billingCycle: webhookUpdate.billingCycle,
       updatedAt: webhookUpdate.updatedAt,
+      ...(webhookUpdate.razorpayPlanId ? { razorpayPlanId: webhookUpdate.razorpayPlanId } : {}),
       ...(webhookUpdate.razorpayPaymentId
         ? {
             razorpayPaymentId: webhookUpdate.razorpayPaymentId,
@@ -246,6 +561,18 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       ...(webhookUpdate.razorpayOrderId ? { razorpayOrderId: webhookUpdate.razorpayOrderId } : {}),
       ...(webhookUpdate.razorpaySubscriptionId
         ? { razorpaySubscriptionId: webhookUpdate.razorpaySubscriptionId }
+        : {}),
+      ...(webhookUpdate.razorpaySubscriptionStatus
+        ? { razorpaySubscriptionStatus: webhookUpdate.razorpaySubscriptionStatus }
+        : {}),
+      ...(typeof webhookUpdate.autoPayAuthorized === 'boolean'
+        ? { autoPayAuthorized: webhookUpdate.autoPayAuthorized }
+        : {}),
+      ...(webhookUpdate.nextChargeAt !== undefined
+        ? { nextChargeAt: webhookUpdate.nextChargeAt }
+        : {}),
+      ...(typeof webhookUpdate.paidCount === 'number'
+        ? { paidCount: webhookUpdate.paidCount }
         : {}),
       ...(webhookUpdate.currentPeriodStart
         ? { currentPeriodStart: webhookUpdate.currentPeriodStart }
@@ -259,7 +586,7 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       ...(webhookUpdate.lastVerifiedPaymentAt
         ? { lastVerifiedPaymentAt: webhookUpdate.lastVerifiedPaymentAt }
         : {}),
-      ...(webhookUpdate.lastError ? { lastError: webhookUpdate.lastError } : {}),
+      ...(webhookUpdate.lastError !== undefined ? { lastError: webhookUpdate.lastError } : {}),
     };
 
     const mergedEntitlement = evaluateSubscriptionEntitlement(
@@ -508,9 +835,20 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       });
     }
 
-    const { tenant: resolvedTenant, pendingWebhookSync } = applyVerifiedWebhookOverlay(
+    // Check warm webhook overlay first; fall back to live Razorpay Subscription API reconciliation
+    // so serverless cold starts stay 100% synchronized with Razorpay billing state.
+    let { tenant: resolvedTenant, pendingWebhookSync } = applyVerifiedWebhookOverlay(
       tenantResult.data
     );
+    if (!pendingWebhookSync) {
+      const liveSync = await reconcileLiveRazorpaySubscription(resolvedTenant);
+      if (liveSync) {
+        const reconciled = applyVerifiedWebhookOverlay(resolvedTenant, liveSync);
+        resolvedTenant = reconciled.tenant;
+        pendingWebhookSync = reconciled.pendingWebhookSync;
+      }
+    }
+
     const nowMs = getNowMs();
     return res.json({
       restaurantId,
@@ -523,21 +861,30 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
   });
 
   /**
-   * POST /api/subscription/create-order
-   * Strictly enforces server-side price of ₹699 (69900 paise, INR).
-   * Never trusts any amount or currency sent by the frontend.
-   * Requires authenticated restaurant OWNER.
-   * Uses ONLY RAZORPAY_PLAN_ID_MONTHLY_699 for recurring plans (never reuses ₹799 plan ID).
+   * Shared handler for POST /api/subscription/create-subscription (and /create-order alias).
+   * - Exclusively uses Razorpay Subscriptions API (NEVER one-time orders).
+   * - Reads plan ID strictly from RAZORPAY_PLAN_ID_MONTHLY_699 and validates ₹699/month INR with Razorpay.
+   * - Requires authenticated restaurant OWNER and explicit recurring billing consent.
+   * - Prevents duplicate subscriptions via in-flight locks + pending subscription reuse + active checks.
+   * - Preserves active 14-day free trial via start_at (when > 15 min remain) without resetting or extending trial.
    */
-  subscriptionRouter.post('/create-order', async (req: Request, res: Response) => {
+  const handleCreateRecurringSubscription = async (req: Request, res: Response) => {
     const authUser = await extractAuthenticatedUser(req, res);
     if (!authUser) return;
 
-    const { restaurantId, billingMode } = req.body || {};
+    const { restaurantId, recurringConsent } = req.body || {};
     if (!isValidTenantId(restaurantId)) {
       return res.status(400).json({
         error: 'MISSING_RESTAURANT_ID',
-        message: 'A valid restaurantId is required to initiate a STOQO Professional subscription.',
+        message: 'A valid restaurantId is required to create a STOQO recurring subscription.',
+      });
+    }
+
+    if (recurringConsent !== true) {
+      return res.status(400).json({
+        error: 'CONSENT_REQUIRED',
+        message:
+          'Explicit recurring billing consent (₹699/month automatic renewal) is required before starting checkout.',
       });
     }
 
@@ -552,131 +899,273 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
     if (!tenantResult.data.isOwner) {
       return res.status(403).json({
         error: 'OWNER_REQUIRED',
-        message: 'Only the restaurant Owner can manage billing and initiate subscription payments.',
+        message: 'Only the restaurant Owner can manage billing and authorize recurring subscriptions.',
       });
     }
 
     const razorpayKey = process.env.RAZORPAY_KEY_ID;
     const razorpaySecret = process.env.RAZORPAY_KEY_SECRET;
-    // Strictly require the ₹699 plan ID; NEVER fall back to RAZORPAY_PLAN_ID_MONTHLY_799
-    const razorpayPlanId699 = process.env.RAZORPAY_PLAN_ID_MONTHLY_699 || null;
+    // Strictly read recurring ₹699 plan ID from env; NEVER hardcode and NEVER reuse legacy ₹799 plan ID
+    const razorpayPlanId699 = (process.env.RAZORPAY_PLAN_ID_MONTHLY_699 || '').trim();
 
     if (!razorpayKey || !razorpaySecret) {
       return res.status(503).json({
         configured: false,
-        error: 'Payment gateway configuration required',
+        error: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
         message:
-          'Razorpay credentials (RAZORPAY_KEY_ID & RAZORPAY_KEY_SECRET) are not configured in the server environment. To enable live ₹699/month (69900 paise) billing, configure RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, and optionally RAZORPAY_PLAN_ID_MONTHLY_699 on the server.',
+          'Razorpay credentials (RAZORPAY_KEY_ID & RAZORPAY_KEY_SECRET) are not configured on the server.',
       });
     }
 
-    // Server-authoritative pricing: NEVER trust client-supplied amount or currency
-    const strictAmountInPaise = STOQO_PRO_MONTHLY_PLAN.amountInPaise; // 69900
-    const strictCurrency = STOQO_PRO_MONTHLY_PLAN.currency; // INR
-    const authHeader = 'Basic ' + Buffer.from(`${razorpayKey}:${razorpaySecret}`).toString('base64');
+    if (!razorpayPlanId699) {
+      return res.status(503).json({
+        configured: false,
+        error: 'RECURRING_PLAN_NOT_CONFIGURED',
+        message:
+          'Recurring monthly plan (RAZORPAY_PLAN_ID_MONTHLY_699) is not configured on the server. One-time orders are disabled for recurring STOQO subscriptions.',
+      });
+    }
 
-    try {
-      if (razorpayPlanId699 && billingMode !== 'one_time_order') {
-        const subResponse = await fetchFn('https://api.razorpay.com/v1/subscriptions', {
-          method: 'POST',
-          headers: {
-            Authorization: authHeader,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            plan_id: razorpayPlanId699,
-            total_count: 120,
-            quantity: 1,
-            customer_notify: 1,
-            notes: {
-              product: STOQO_PRO_MONTHLY_PLAN.product,
-              plan: STOQO_PRO_MONTHLY_PLAN.displayPlan,
-              planId: STOQO_PRO_MONTHLY_PLAN.planId,
-              restaurantId,
-              amountInPaise: String(strictAmountInPaise),
-              currency: strictCurrency,
-            },
-          }),
-        });
-
-        const subData: any = await subResponse.json();
-        if (!subResponse.ok || !subData.id) {
-          return res.status(subResponse.status || 502).json({
-            error: 'Failed to create Razorpay subscription',
-            message: subData?.error?.description || 'Razorpay API rejected subscription creation.',
-          });
-        }
-
-        return res.json({
-          mode: 'subscription',
-          subscriptionId: subData.id,
-          planId: razorpayPlanId699,
-          stoqoPlanId: STOQO_PRO_MONTHLY_PLAN.planId,
-          keyId: razorpayKey,
-          amount: strictAmountInPaise,
-          priceInInr: STOQO_PRO_MONTHLY_PLAN.priceInInr,
-          currency: strictCurrency,
-          planName: STOQO_PRO_MONTHLY_PLAN.planName,
-          description: 'STOQO Professional Monthly Subscription (₹699 / month)',
+    // Guard against duplicate parallel requests from rapid button clicks
+    const existingFlight = inFlightSubscriptionCreates.get(restaurantId);
+    if (existingFlight) {
+      try {
+        const flightResult = await existingFlight;
+        return res.status(flightResult.status).json(flightResult.body);
+      } catch (err: any) {
+        return res.status(500).json({
+          error: 'SUBSCRIPTION_CREATE_FAILED',
+          message: err?.message || 'Failed to create Razorpay recurring subscription.',
         });
       }
+    }
 
-      // Standard Razorpay Order creation strictly for ₹699.00 (69900 paise, INR)
-      const orderResponse = await fetchFn('https://api.razorpay.com/v1/orders', {
+    const createPromise = (async (): Promise<{ status: number; body: Record<string, any> }> => {
+      const { tenant: resolvedTenant } = applyVerifiedWebhookOverlay(tenantResult.data);
+      const existingSub = resolvedTenant.subscription;
+      const entitlement = resolvedTenant.entitlement;
+
+      // Block duplicate active paid subscriptions (unless cancelled/expired/halted/paused)
+      if (entitlement.isPaidActive && !existingSub?.cancelAtPeriodEnd) {
+        return {
+          status: 409,
+          body: {
+            error: 'ALREADY_SUBSCRIBED',
+            message:
+              'Your restaurant already has an active STOQO Professional ₹699/month subscription.',
+            subscriptionId: existingSub?.razorpaySubscriptionId || null,
+          },
+        };
+      }
+
+      // Validate Razorpay Plan is strictly ₹699 (69900 paise) INR monthly
+      const planCheck = await verifyConfiguredMonthlyPlan699(
+        razorpayKey,
+        razorpaySecret,
+        razorpayPlanId699
+      );
+      if ('error' in planCheck) {
+        return {
+          status: planCheck.status,
+          body: {
+            error: 'INVALID_RAZORPAY_PLAN',
+            message: planCheck.error,
+          },
+        };
+      }
+
+      const authHeader = getRazorpayAuthHeader(razorpayKey, razorpaySecret);
+      const nowMs = getNowMs();
+      const nowSec = Math.floor(nowMs / 1000);
+
+      // Compute optional deferred start_at ONLY if user is currently within their existing 14-day trial (>15 min left)
+      // Never resets or extends trialEndDate!
+      const trialEndMs = entitlement.trialEndDate ? Date.parse(entitlement.trialEndDate) : NaN;
+      const isDeferredTrialStart = Boolean(
+        entitlement.isTrialActive &&
+          Number.isFinite(trialEndMs) &&
+          trialEndMs > nowMs + 15 * 60 * 1000
+      );
+      const desiredStartAtSec = isDeferredTrialStart ? Math.floor(trialEndMs / 1000) : null;
+
+      // Check existing Razorpay subscription to prevent duplicates & reuse incomplete 'created' sessions
+      const candidateSubIds = Array.from(
+        new Set(
+          [
+            existingSub?.razorpaySubscriptionId,
+            existingSub?.pendingRazorpaySubscriptionId,
+            pendingCreatedSubscriptions.get(restaurantId),
+          ].filter((v): v is string => typeof v === 'string' && /^sub_[a-zA-Z0-9_]+$/.test(v))
+        )
+      );
+
+      for (const candidateId of candidateSubIds) {
+        try {
+          const checkRes = await fetchFn(
+            `https://api.razorpay.com/v1/subscriptions/${encodeURIComponent(candidateId)}`,
+            {
+              method: 'GET',
+              headers: { Authorization: authHeader },
+            }
+          );
+          if (!checkRes.ok) continue;
+          const existingRzpSub: any = await checkRes.json();
+          if (
+            existingRzpSub?.notes?.restaurantId !== restaurantId ||
+            existingRzpSub?.plan_id !== razorpayPlanId699
+          ) {
+            continue;
+          }
+
+          const existingRzpStatus = String(existingRzpSub.status || '').toLowerCase();
+
+          // Already authorized or active on Razorpay -> block creating a second recurring mandate!
+          if (existingRzpStatus === 'active' || existingRzpStatus === 'authenticated') {
+            return {
+              status: 409,
+              body: {
+                error: 'ALREADY_AUTHORIZED',
+                message:
+                  existingRzpStatus === 'authenticated'
+                    ? 'Recurring auto-pay is already authorized for this restaurant and scheduled to bill ₹699/month automatically.'
+                    : 'An active recurring subscription already exists for this restaurant.',
+                subscriptionId: existingRzpSub.id,
+                razorpaySubscriptionStatus: existingRzpStatus,
+              },
+            };
+          }
+
+          // Incomplete checkout still in 'created' status -> reuse it cleanly instead of creating duplicates!
+          if (existingRzpStatus === 'created') {
+            const existingStartAtSec =
+              typeof existingRzpSub.start_at === 'number' && existingRzpSub.start_at > 0
+                ? existingRzpSub.start_at
+                : null;
+            const startAtStillValid =
+              (!desiredStartAtSec && !existingStartAtSec) ||
+              (desiredStartAtSec !== null &&
+                existingStartAtSec !== null &&
+                existingStartAtSec > nowSec + 300 &&
+                Math.abs(existingStartAtSec - desiredStartAtSec) <= 3600);
+
+            if (startAtStillValid) {
+              pendingCreatedSubscriptions.set(restaurantId, existingRzpSub.id);
+              return {
+                status: 200,
+                body: {
+                  mode: 'subscription',
+                  subscriptionId: existingRzpSub.id,
+                  planId: razorpayPlanId699,
+                  stoqoPlanId: STOQO_PRO_MONTHLY_PLAN.planId,
+                  keyId: razorpayKey,
+                  amount: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
+                  priceInInr: STOQO_PRO_MONTHLY_PLAN.priceInInr,
+                  currency: STOQO_PRO_MONTHLY_PLAN.currency,
+                  totalCount: RAZORPAY_TOTAL_MONTHLY_CYCLES,
+                  startAt: existingStartAtSec
+                    ? new Date(existingStartAtSec * 1000).toISOString()
+                    : null,
+                  isDeferredTrialStart: Boolean(existingStartAtSec && existingStartAtSec > nowSec),
+                  reusedExisting: true,
+                  planName: STOQO_PRO_MONTHLY_PLAN.planName,
+                  description: 'STOQO Professional Monthly Subscription (₹699 / month)',
+                },
+              };
+            }
+          }
+        } catch {
+          // Non-fatal check failure; continue to create fresh subscription
+        }
+      }
+
+      // Create new recurring subscription via Razorpay Subscriptions API
+      const createPayload: Record<string, any> = {
+        plan_id: razorpayPlanId699,
+        total_count: RAZORPAY_TOTAL_MONTHLY_CYCLES,
+        quantity: 1,
+        customer_notify: 1,
+        ...(desiredStartAtSec ? { start_at: desiredStartAtSec } : {}),
+        notes: {
+          product: STOQO_PRO_MONTHLY_PLAN.product,
+          plan: STOQO_PRO_MONTHLY_PLAN.displayPlan,
+          planId: STOQO_PRO_MONTHLY_PLAN.planId,
+          restaurantId,
+          ownerUid: authUser.uid,
+          amountInPaise: String(STOQO_PRO_MONTHLY_PLAN.amountInPaise),
+          currency: STOQO_PRO_MONTHLY_PLAN.currency,
+          ...(entitlement.trialEndDate ? { trialEndDate: entitlement.trialEndDate } : {}),
+        },
+      };
+
+      const subResponse = await fetchFn('https://api.razorpay.com/v1/subscriptions', {
         method: 'POST',
         headers: {
           Authorization: authHeader,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          amount: strictAmountInPaise,
-          currency: strictCurrency,
-          receipt: `stoqo_699_${restaurantId.slice(0, 12)}_${getNowMs()}`,
-          notes: {
-            product: STOQO_PRO_MONTHLY_PLAN.product,
-            plan: STOQO_PRO_MONTHLY_PLAN.displayPlan,
-            planId: STOQO_PRO_MONTHLY_PLAN.planId,
-            restaurantId,
-            priceInInr: String(STOQO_PRO_MONTHLY_PLAN.priceInInr),
-            billingCycle: 'MONTHLY',
-          },
-        }),
+        body: JSON.stringify(createPayload),
       });
 
-      const orderData: any = await orderResponse.json();
-      if (!orderResponse.ok || !orderData.id) {
-        return res.status(orderResponse.status || 502).json({
-          error: 'Failed to create Razorpay order',
-          message: orderData?.error?.description || 'Razorpay API rejected order creation for ₹699.',
-        });
+      const subData: any = await subResponse.json().catch(() => ({}));
+      if (!subResponse.ok || !subData.id) {
+        return {
+          status: subResponse.status || 502,
+          body: {
+            error: 'RAZORPAY_SUBSCRIPTION_CREATE_FAILED',
+            message:
+              subData?.error?.description || 'Razorpay API rejected recurring subscription creation.',
+          },
+        };
       }
 
-      return res.json({
-        mode: 'order',
-        orderId: orderData.id,
-        stoqoPlanId: STOQO_PRO_MONTHLY_PLAN.planId,
-        keyId: razorpayKey,
-        amount: strictAmountInPaise,
-        priceInInr: STOQO_PRO_MONTHLY_PLAN.priceInInr,
-        currency: strictCurrency,
-        planName: STOQO_PRO_MONTHLY_PLAN.planName,
-        description: 'STOQO Professional Monthly Subscription (₹699 / month)',
-      });
+      pendingCreatedSubscriptions.set(restaurantId, subData.id);
+
+      return {
+        status: 200,
+        body: {
+          mode: 'subscription',
+          subscriptionId: subData.id,
+          planId: razorpayPlanId699,
+          stoqoPlanId: STOQO_PRO_MONTHLY_PLAN.planId,
+          keyId: razorpayKey,
+          amount: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
+          priceInInr: STOQO_PRO_MONTHLY_PLAN.priceInInr,
+          currency: STOQO_PRO_MONTHLY_PLAN.currency,
+          totalCount: RAZORPAY_TOTAL_MONTHLY_CYCLES,
+          startAt: desiredStartAtSec ? new Date(desiredStartAtSec * 1000).toISOString() : null,
+          isDeferredTrialStart,
+          reusedExisting: false,
+          planName: STOQO_PRO_MONTHLY_PLAN.planName,
+          description: 'STOQO Professional Monthly Subscription (₹699 / month)',
+        },
+      };
+    })();
+
+    inFlightSubscriptionCreates.set(restaurantId, createPromise);
+    try {
+      const result = await createPromise;
+      return res.status(result.status).json(result.body);
     } catch (err: any) {
       return res.status(500).json({
-        error: 'Failed to communicate with Razorpay API',
-        message: err?.message || 'Network error while creating Razorpay payment session.',
+        error: 'RAZORPAY_NETWORK_ERROR',
+        message: err?.message || 'Network error while creating Razorpay recurring subscription.',
       });
+    } finally {
+      inFlightSubscriptionCreates.delete(restaurantId);
     }
-  });
+  };
+
+  subscriptionRouter.post('/create-subscription', handleCreateRecurringSubscription);
+  subscriptionRouter.post('/create-order', handleCreateRecurringSubscription);
 
   /**
    * POST /api/subscription/verify-payment
    * Verifies:
    * 1. Authenticated restaurant OWNER
    * 2. Constant-time HMAC-SHA256 signature using server-side RAZORPAY_KEY_SECRET
-   * 3. Mandatory live Razorpay payment verification (status captured/authorized, 69900 paise INR)
-   * 4. Idempotency & cross-tenant anti-replay
+   * 3. Live Razorpay Subscriptions API ownership & plan verification (notes.restaurantId & RAZORPAY_PLAN_ID_MONTHLY_699)
+   * 4. Live Razorpay Payments API capture/amount verification (69900 paise INR for immediate activation)
+   * 5. Idempotency & cross-tenant payment/subscription ID replay protection
    */
   subscriptionRouter.post('/verify-payment', async (req: Request, res: Response) => {
     const authUser = await extractAuthenticatedUser(req, res);
@@ -684,6 +1173,7 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
 
     const razorpayKey = process.env.RAZORPAY_KEY_ID;
     const razorpaySecret = process.env.RAZORPAY_KEY_SECRET;
+    const configuredPlanId = (process.env.RAZORPAY_PLAN_ID_MONTHLY_699 || '').trim() || null;
 
     if (!razorpayKey || !razorpaySecret) {
       return res.status(503).json({
@@ -714,7 +1204,7 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       typeof razorpay_payment_id !== 'string' ||
       !razorpay_signature ||
       typeof razorpay_signature !== 'string' ||
-      (!razorpay_order_id && !razorpay_subscription_id)
+      (!razorpay_subscription_id && !razorpay_order_id)
     ) {
       return res.status(400).json({
         verified: false,
@@ -737,7 +1227,19 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       });
     }
 
-    // Check cross-tenant replay or idempotent repeat activation BEFORE calling Razorpay
+    // Cross-tenant subscription ID anti-replay check
+    if (razorpay_subscription_id) {
+      const boundTenant = processedSubscriptions.get(razorpay_subscription_id);
+      if (boundTenant && boundTenant !== restaurantId) {
+        return res.status(409).json({
+          verified: false,
+          status: 'PAYMENT_FAILED',
+          error: 'Subscription ID has already been claimed by another restaurant account.',
+        });
+      }
+    }
+
+    // Cross-tenant payment ID replay or idempotent repeat activation check
     const existingProcessed = processedPayments.get(razorpay_payment_id);
     if (existingProcessed) {
       if (existingProcessed.restaurantId !== restaurantId) {
@@ -750,11 +1252,15 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       return res.json({
         verified: true,
         duplicate: true,
+        unlocked: true,
         status: 'ACTIVE',
+        autoPayAuthorized: true,
+        razorpaySubscriptionStatus: 'active',
         paymentId: existingProcessed.paymentId,
         orderId: existingProcessed.orderId,
         subscriptionId: existingProcessed.subscriptionId,
         planId: STOQO_PRO_MONTHLY_PLAN.planId,
+        razorpayPlanId: configuredPlanId,
         planName: STOQO_PRO_MONTHLY_PLAN.planName,
         amount: STOQO_PRO_MONTHLY_PLAN.priceInInr,
         amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
@@ -778,11 +1284,15 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       return res.json({
         verified: true,
         duplicate: true,
+        unlocked: true,
         status: 'ACTIVE',
+        autoPayAuthorized: true,
+        razorpaySubscriptionStatus: persistedSub?.razorpaySubscriptionStatus || 'active',
         paymentId: razorpay_payment_id,
         orderId: razorpay_order_id || persistedSub?.razorpayOrderId || null,
         subscriptionId: razorpay_subscription_id || persistedSub?.razorpaySubscriptionId || null,
         planId: STOQO_PRO_MONTHLY_PLAN.planId,
+        razorpayPlanId: persistedSub?.razorpayPlanId || configuredPlanId,
         planName: STOQO_PRO_MONTHLY_PLAN.planName,
         amount: STOQO_PRO_MONTHLY_PLAN.priceInInr,
         amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
@@ -808,12 +1318,49 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
         return res.status(400).json({
           verified: false,
           status: 'PAYMENT_FAILED',
-          error: 'Invalid payment signature. Payment verification failed.',
+          error: 'Invalid payment signature. Subscription was not activated.',
         });
       }
 
-      // Mandatory live Razorpay payment verification (fail closed if unreachable or uncaptured)
-      const authHeader = 'Basic ' + Buffer.from(`${razorpayKey}:${razorpaySecret}`).toString('base64');
+      const authHeader = getRazorpayAuthHeader(razorpayKey, razorpaySecret);
+      const nowMs = getNowMs();
+      const nowIso = new Date(nowMs).toISOString();
+
+      // 1. Live Razorpay Subscription verification (tenant ownership + plan validation)
+      let subDetails: any = null;
+      if (razorpay_subscription_id) {
+        const subRes = await fetchFn(
+          `https://api.razorpay.com/v1/subscriptions/${encodeURIComponent(razorpay_subscription_id)}`,
+          { method: 'GET', headers: { Authorization: authHeader } }
+        );
+        if (!subRes.ok) {
+          return res.status(400).json({
+            verified: false,
+            status: 'PAYMENT_FAILED',
+            error:
+              'Could not verify recurring subscription details with Razorpay. Subscription was not activated.',
+          });
+        }
+        subDetails = await subRes.json();
+
+        if (subDetails?.notes?.restaurantId !== restaurantId) {
+          return res.status(403).json({
+            verified: false,
+            status: 'PAYMENT_FAILED',
+            error: 'Razorpay subscription does not belong to this restaurant tenant.',
+          });
+        }
+
+        if (configuredPlanId && subDetails.plan_id !== configuredPlanId) {
+          return res.status(400).json({
+            verified: false,
+            status: 'PAYMENT_FAILED',
+            error: 'Razorpay subscription plan_id does not match STOQO ₹699/month plan.',
+          });
+        }
+      }
+
+      // 2. Live Razorpay Payment verification (fail closed if unreachable or failed)
       const paymentRes = await fetchFn(
         `https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpay_payment_id)}`,
         {
@@ -831,23 +1378,98 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       }
 
       const paymentDetails: any = await paymentRes.json();
-
-      if (
-        paymentDetails.amount !== STOQO_PRO_MONTHLY_PLAN.amountInPaise ||
-        paymentDetails.currency !== STOQO_PRO_MONTHLY_PLAN.currency
-      ) {
-        return res.status(400).json({
-          verified: false,
-          status: 'PAYMENT_FAILED',
-          error: `Payment amount mismatch. Expected ${STOQO_PRO_MONTHLY_PLAN.amountInPaise} paise (${STOQO_PRO_MONTHLY_PLAN.currency}), received ${paymentDetails.amount} (${paymentDetails.currency}).`,
-        });
-      }
+      const rzpSubStatus = String(subDetails?.status || '').toLowerCase();
+      const startAtMs =
+        typeof subDetails?.start_at === 'number' && subDetails.start_at > 0
+          ? subDetails.start_at * 1000
+          : null;
+      const isDeferredTrialAuth = Boolean(
+        razorpay_subscription_id &&
+          rzpSubStatus === 'authenticated' &&
+          startAtMs !== null &&
+          startAtMs > nowMs &&
+          tenantResult.data.entitlement.isTrialActive
+      );
 
       if (paymentDetails.status !== 'captured' && paymentDetails.status !== 'authorized') {
         return res.status(400).json({
           verified: false,
           status: 'PAYMENT_FAILED',
           error: `Payment is not completed (Razorpay status: ${paymentDetails.status || 'unknown'}). Subscription was not activated.`,
+        });
+      }
+
+      // Case A: Deferred recurring mandate authorized during active 14-day free trial
+      // Keeps 14-day trial window untouched; Razorpay auto-charges ₹699 when trial expires
+      if (isDeferredTrialAuth && startAtMs !== null) {
+        processedSubscriptions.set(razorpay_subscription_id, restaurantId);
+        pendingCreatedSubscriptions.delete(restaurantId);
+
+        const nextChargeAt = new Date(startAtMs).toISOString();
+        return res.json({
+          verified: true,
+          duplicate: false,
+          unlocked: true,
+          isDeferredTrialStart: true,
+          status: 'TRIAL',
+          autoPayAuthorized: true,
+          razorpaySubscriptionStatus: 'authenticated',
+          paymentId: razorpay_payment_id,
+          orderId: razorpay_order_id || null,
+          subscriptionId: razorpay_subscription_id,
+          planId: STOQO_PRO_MONTHLY_PLAN.planId,
+          razorpayPlanId: subDetails?.plan_id || configuredPlanId,
+          planName: STOQO_PRO_MONTHLY_PLAN.planName,
+          amount: STOQO_PRO_MONTHLY_PLAN.priceInInr,
+          amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
+          currency: STOQO_PRO_MONTHLY_PLAN.currency,
+          billingCycle: 'MONTHLY',
+          nextChargeAt,
+          currentPeriodStart: tenantResult.data.entitlement.trialStartDate || nowIso,
+          currentPeriodEnd: tenantResult.data.entitlement.trialEndDate || nextChargeAt,
+          verifiedAt: nowIso,
+        });
+      }
+
+      // Case B: Immediate activation — strictly verify exact ₹699 (69900 paise) INR payment
+      if (
+        paymentDetails.amount !== STOQO_PRO_MONTHLY_PLAN.amountInPaise ||
+        paymentDetails.currency !== STOQO_PRO_MONTHLY_PLAN.currency
+      ) {
+        // If Razorpay subscription is authenticated on an expired account with a ₹0/₹5 mandate auth
+        // before the ₹699 first charge captures, return PENDING (never unlock prematurely!)
+        if (
+          razorpay_subscription_id &&
+          (rzpSubStatus === 'authenticated' || rzpSubStatus === 'pending')
+        ) {
+          processedSubscriptions.set(razorpay_subscription_id, restaurantId);
+          pendingCreatedSubscriptions.delete(restaurantId);
+          return res.json({
+            verified: true,
+            duplicate: false,
+            unlocked: false,
+            status: 'PENDING',
+            autoPayAuthorized: rzpSubStatus === 'authenticated',
+            razorpaySubscriptionStatus: rzpSubStatus,
+            paymentId: razorpay_payment_id,
+            subscriptionId: razorpay_subscription_id,
+            planId: STOQO_PRO_MONTHLY_PLAN.planId,
+            razorpayPlanId: subDetails?.plan_id || configuredPlanId,
+            planName: STOQO_PRO_MONTHLY_PLAN.planName,
+            amount: STOQO_PRO_MONTHLY_PLAN.priceInInr,
+            amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
+            currency: STOQO_PRO_MONTHLY_PLAN.currency,
+            billingCycle: 'MONTHLY',
+            verifiedAt: nowIso,
+            message:
+              'Auto-pay mandate authorized. Waiting for Razorpay to confirm the ₹699 charge before unlocking access.',
+          });
+        }
+
+        return res.status(400).json({
+          verified: false,
+          status: 'PAYMENT_FAILED',
+          error: `Payment amount mismatch. Expected ${STOQO_PRO_MONTHLY_PLAN.amountInPaise} paise (${STOQO_PRO_MONTHLY_PLAN.currency}), received ${paymentDetails.amount} (${paymentDetails.currency}).`,
         });
       }
 
@@ -859,34 +1481,46 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
         });
       }
 
-      const now = new Date(getNowMs());
-      const renewalDate = new Date(now.getTime());
-      renewalDate.setMonth(renewalDate.getMonth() + 1);
+      const periodStartIso =
+        typeof subDetails?.current_start === 'number' && subDetails.current_start > 0
+          ? new Date(subDetails.current_start * 1000).toISOString()
+          : nowIso;
+      const periodEndIso = resolveMonthlyPeriodEndIso(nowMs, subDetails?.current_end);
 
       const activationRecord: ProcessedPaymentRecord = {
         restaurantId,
         paymentId: razorpay_payment_id,
-        orderId: razorpay_order_id || null,
+        orderId: razorpay_order_id || paymentDetails.order_id || null,
         subscriptionId: razorpay_subscription_id || null,
-        currentPeriodStart: now.toISOString(),
-        currentPeriodEnd: renewalDate.toISOString(),
-        verifiedAt: now.toISOString(),
+        currentPeriodStart: periodStartIso,
+        currentPeriodEnd: periodEndIso,
+        verifiedAt: nowIso,
       };
       processedPayments.set(razorpay_payment_id, activationRecord);
+      if (razorpay_subscription_id) {
+        processedSubscriptions.set(razorpay_subscription_id, restaurantId);
+        pendingCreatedSubscriptions.delete(restaurantId);
+      }
 
       return res.json({
         verified: true,
         duplicate: false,
+        unlocked: true,
         status: 'ACTIVE',
+        autoPayAuthorized: Boolean(razorpay_subscription_id),
+        razorpaySubscriptionStatus: rzpSubStatus || 'active',
         paymentId: razorpay_payment_id,
-        orderId: razorpay_order_id || null,
+        orderId: activationRecord.orderId,
         subscriptionId: razorpay_subscription_id || null,
         planId: STOQO_PRO_MONTHLY_PLAN.planId,
+        razorpayPlanId: subDetails?.plan_id || configuredPlanId,
         planName: STOQO_PRO_MONTHLY_PLAN.planName,
         amount: STOQO_PRO_MONTHLY_PLAN.priceInInr,
         amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
         currency: STOQO_PRO_MONTHLY_PLAN.currency,
         billingCycle: 'MONTHLY',
+        paidCount: Number(subDetails?.paid_count || 1),
+        nextChargeAt: periodEndIso,
         currentPeriodStart: activationRecord.currentPeriodStart,
         currentPeriodEnd: activationRecord.currentPeriodEnd,
         verifiedAt: activationRecord.verifiedAt,
@@ -902,10 +1536,145 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
   });
 
   /**
+   * POST /api/subscription/cancel
+   * Cancels the tenant's active/authenticated Razorpay recurring subscription at cycle end
+   * (or immediately if still in trial before first charge) via Razorpay Subscriptions API.
+   * Requires authenticated restaurant OWNER and verifies tenant ownership on Razorpay.
+   */
+  subscriptionRouter.post('/cancel', async (req: Request, res: Response) => {
+    const authUser = await extractAuthenticatedUser(req, res);
+    if (!authUser) return;
+
+    const { restaurantId } = req.body || {};
+    if (!isValidTenantId(restaurantId)) {
+      return res.status(400).json({
+        cancelled: false,
+        error: 'MISSING_RESTAURANT_ID',
+        message: 'A valid restaurantId is required to cancel a subscription.',
+      });
+    }
+
+    const tenantResult = await loadTenantEntitlementFn(restaurantId, authUser);
+    if ('error' in tenantResult) {
+      return res.status(tenantResult.status).json({
+        cancelled: false,
+        error: 'TENANT_ACCESS_DENIED',
+        message: tenantResult.error,
+      });
+    }
+
+    if (!tenantResult.data.isOwner) {
+      return res.status(403).json({
+        cancelled: false,
+        error: 'OWNER_REQUIRED',
+        message: 'Only the restaurant Owner can cancel a subscription.',
+      });
+    }
+
+    const existingSub = tenantResult.data.subscription;
+    const subId = existingSub?.razorpaySubscriptionId || null;
+
+    if (!subId) {
+      // Legacy non-recurring subscription without a Razorpay subscription ID: mark cancel at period end cleanly
+      return res.json({
+        cancelled: true,
+        cancelAtPeriodEnd: true,
+        status: tenantResult.data.entitlement.isTrialActive ? 'TRIAL' : 'CANCELLED',
+        autoPayAuthorized: false,
+        razorpaySubscriptionStatus: 'cancelled',
+        currentPeriodEnd: existingSub?.currentPeriodEnd || tenantResult.data.entitlement.effectiveExpiryDate,
+      });
+    }
+
+    const razorpayKey = process.env.RAZORPAY_KEY_ID;
+    const razorpaySecret = process.env.RAZORPAY_KEY_SECRET;
+    if (!razorpayKey || !razorpaySecret) {
+      return res.status(503).json({
+        cancelled: false,
+        error: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+        message: 'Razorpay credentials are not configured on the server.',
+      });
+    }
+
+    const authHeader = getRazorpayAuthHeader(razorpayKey, razorpaySecret);
+    try {
+      // Verify subscription belongs to this tenant before cancelling
+      const getRes = await fetchFn(
+        `https://api.razorpay.com/v1/subscriptions/${encodeURIComponent(subId)}`,
+        { method: 'GET', headers: { Authorization: authHeader } }
+      );
+      if (!getRes.ok) {
+        return res.status(502).json({
+          cancelled: false,
+          error: 'RAZORPAY_LOOKUP_FAILED',
+          message: 'Unable to verify subscription details with Razorpay.',
+        });
+      }
+      const rzpSub: any = await getRes.json();
+      if (rzpSub?.notes?.restaurantId !== restaurantId) {
+        return res.status(403).json({
+          cancelled: false,
+          error: 'TENANT_MISMATCH',
+          message: 'Subscription does not belong to this restaurant tenant.',
+        });
+      }
+
+      const rzpStatus = String(rzpSub.status || '').toLowerCase();
+      if (rzpStatus !== 'cancelled' && rzpStatus !== 'completed') {
+        // If authenticated during trial (before first charge), cancel immediately so they aren't charged when trial ends;
+        // if already active & paid, cancel at end of paid cycle so they keep what they paid for!
+        const cancelAtCycleEnd = rzpStatus === 'active' ? 1 : 0;
+        const cancelRes = await fetchFn(
+          `https://api.razorpay.com/v1/subscriptions/${encodeURIComponent(subId)}/cancel`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: authHeader,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ cancel_at_cycle_end: cancelAtCycleEnd }),
+          }
+        );
+
+        const cancelData: any = await cancelRes.json().catch(() => ({}));
+        if (!cancelRes.ok) {
+          return res.status(cancelRes.status || 502).json({
+            cancelled: false,
+            error: 'RAZORPAY_CANCEL_FAILED',
+            message:
+              cancelData?.error?.description || 'Razorpay rejected subscription cancellation.',
+          });
+        }
+      }
+
+      const isTrialOnly = tenantResult.data.entitlement.isTrialActive && !tenantResult.data.entitlement.isPaidActive;
+      return res.json({
+        cancelled: true,
+        cancelAtPeriodEnd: true,
+        subscriptionId: subId,
+        status: isTrialOnly ? 'TRIAL' : 'CANCELLED',
+        autoPayAuthorized: false,
+        razorpaySubscriptionStatus: 'cancelled',
+        currentPeriodEnd:
+          typeof rzpSub.current_end === 'number' && rzpSub.current_end > 0
+            ? new Date(rzpSub.current_end * 1000).toISOString()
+            : existingSub?.currentPeriodEnd || tenantResult.data.entitlement.effectiveExpiryDate,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        cancelled: false,
+        error: 'RAZORPAY_CANCEL_ERROR',
+        message: err?.message || 'Failed to cancel recurring subscription with Razorpay.',
+      });
+    }
+  });
+
+  /**
    * POST /api/subscription/webhook
-   * Verifies Razorpay webhook X-Razorpay-Signature (HMAC-SHA256) using RAZORPAY_WEBHOOK_SECRET,
-   * enforces duplicate event & payment idempotency, validates ₹699 (69900 paise, INR) pricing,
-   * and updates verified server-side subscription state only after verified events.
+   * Verifies Razorpay webhook X-Razorpay-Signature (HMAC-SHA256) using RAZORPAY_WEBHOOK_SECRET
+   * over the exact raw request body, validates ₹699 (69900 paise INR) & RAZORPAY_PLAN_ID_MONTHLY_699,
+   * enforces duplicate event & payment/subscription replay protection, and handles all required
+   * Razorpay subscription & payment lifecycle events idempotently.
    */
   subscriptionRouter.post('/webhook', (req: Request, res: Response) => {
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
@@ -945,22 +1714,61 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       });
     }
 
+    const configuredPlanId = (process.env.RAZORPAY_PLAN_ID_MONTHLY_699 || '').trim() || null;
     const paymentEntity = req.body?.payload?.payment?.entity || null;
     const subscriptionEntity = req.body?.payload?.subscription?.entity || null;
     const orderEntity = req.body?.payload?.order?.entity || null;
 
+    // Validate plan_id if subscription entity is present and RAZORPAY_PLAN_ID_MONTHLY_699 is configured
+    if (
+      configuredPlanId &&
+      subscriptionEntity?.plan_id &&
+      subscriptionEntity.plan_id !== configuredPlanId
+    ) {
+      return res.status(400).json({
+        received: false,
+        error: `Webhook subscription plan_id (${subscriptionEntity.plan_id}) does not match configured RAZORPAY_PLAN_ID_MONTHLY_699.`,
+      });
+    }
+
     const rawRestaurantId =
-      paymentEntity?.notes?.restaurantId ||
       subscriptionEntity?.notes?.restaurantId ||
+      paymentEntity?.notes?.restaurantId ||
       orderEntity?.notes?.restaurantId ||
       null;
     const restaurantId = isValidTenantId(rawRestaurantId) ? rawRestaurantId : null;
 
+    const paymentId: string | null =
+      typeof paymentEntity?.id === 'string' && paymentEntity.id.trim()
+        ? paymentEntity.id.trim()
+        : null;
+    const subscriptionId: string | null =
+      typeof subscriptionEntity?.id === 'string' && subscriptionEntity.id.trim()
+        ? subscriptionEntity.id.trim()
+        : null;
+    const orderId: string | null =
+      typeof paymentEntity?.order_id === 'string' && paymentEntity.order_id.trim()
+        ? paymentEntity.order_id.trim()
+        : typeof orderEntity?.id === 'string' && orderEntity.id.trim()
+        ? orderEntity.id.trim()
+        : null;
+
+    // Cross-tenant subscription ID anti-replay protection
+    if (subscriptionId && restaurantId) {
+      const boundTenant = processedSubscriptions.get(subscriptionId);
+      if (boundTenant && boundTenant !== restaurantId) {
+        return res.status(409).json({
+          received: false,
+          error: 'Subscription ID has already been bound to a different restaurant account.',
+        });
+      }
+    }
+
     const headerEventId = String(req.headers['x-razorpay-event-id'] || '').trim();
     const fallbackEntityParts = [
-      paymentEntity?.id || '',
-      subscriptionEntity?.id || '',
-      orderEntity?.id || '',
+      paymentId || '',
+      subscriptionId || '',
+      orderId || '',
       req.body?.created_at ? String(req.body.created_at) : '',
       restaurantId || '',
     ].filter(Boolean);
@@ -980,25 +1788,66 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
 
     const nowMs = getNowMs();
     const nowIso = new Date(nowMs).toISOString();
+    const nextChargeAtIso =
+      typeof subscriptionEntity?.charge_at === 'number' && subscriptionEntity.charge_at > 0
+        ? new Date(subscriptionEntity.charge_at * 1000).toISOString()
+        : typeof subscriptionEntity?.start_at === 'number' && subscriptionEntity.start_at > 0
+        ? new Date(subscriptionEntity.start_at * 1000).toISOString()
+        : null;
 
-    const resolveMonthlyPeriodEndIso = (unixSeconds?: unknown): string => {
-      const maxPeriodEndMs = nowMs + 32 * 24 * 60 * 60 * 1000;
-      if (typeof unixSeconds === 'number' && Number.isFinite(unixSeconds) && unixSeconds > 0) {
-        const candidateMs = unixSeconds * 1000;
-        if (candidateMs > nowMs && candidateMs <= maxPeriodEndMs) {
-          return new Date(candidateMs).toISOString();
-        }
+    // 1. subscription.authenticated (recurring mandate authorized — NEVER unlocks expired account without ₹699 capture)
+    if (eventType === 'subscription.authenticated') {
+      let subscriptionUpdated = false;
+      if (restaurantId && subscriptionId) {
+        processedSubscriptions.set(subscriptionId, restaurantId);
+        const startAtFuture =
+          typeof subscriptionEntity?.start_at === 'number' &&
+          subscriptionEntity.start_at * 1000 > nowMs;
+
+        verifiedWebhookUpdates.set(restaurantId, {
+          restaurantId,
+          eventId: eventId || `${eventType}:${nowMs}`,
+          eventType,
+          status: startAtFuture ? 'TRIAL' : 'PENDING',
+          planId: STOQO_PRO_MONTHLY_PLAN.planId,
+          planName: STOQO_PRO_MONTHLY_PLAN.planName,
+          amount: STOQO_PRO_MONTHLY_PLAN.priceInInr,
+          amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
+          currency: STOQO_PRO_MONTHLY_PLAN.currency,
+          billingCycle: 'MONTHLY',
+          razorpayPlanId: subscriptionEntity?.plan_id || configuredPlanId,
+          razorpaySubscriptionId: subscriptionId,
+          razorpaySubscriptionStatus: 'authenticated',
+          autoPayAuthorized: true,
+          nextChargeAt: nextChargeAtIso,
+          cancelAtPeriodEnd: false,
+          lastError: null,
+          updatedAt: nowIso,
+        });
+        subscriptionUpdated = true;
       }
-      const nextMonth = new Date(nowMs);
-      nextMonth.setMonth(nextMonth.getMonth() + 1);
-      return nextMonth.toISOString();
-    };
 
-    // 1. Successful Payment & Subscription Activation / Renewal Events
+      rememberWebhookEventId(eventId);
+      return res.json({
+        received: true,
+        duplicate: false,
+        event: eventType,
+        eventId: eventId || null,
+        restaurantId,
+        subscriptionId,
+        subscriptionStatus: subscriptionUpdated
+          ? verifiedWebhookUpdates.get(restaurantId!)?.status || null
+          : null,
+        subscriptionUpdated,
+      });
+    }
+
+    // 2. Successful Payment, Subscription Activation, Renewal, or Resume Events
     if (
       eventType === 'payment.captured' ||
       eventType === 'subscription.charged' ||
-      eventType === 'subscription.activated'
+      eventType === 'subscription.activated' ||
+      eventType === 'subscription.resumed'
     ) {
       if (eventType === 'payment.captured' || eventType === 'subscription.charged') {
         if (
@@ -1022,22 +1871,18 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
             error: `Webhook payment status is not completed (${paymentEntity.status}).`,
           });
         }
+      } else if (paymentEntity) {
+        // If paymentEntity is included on subscription.activated/resumed, verify ₹699 INR
+        if (
+          paymentEntity.amount !== STOQO_PRO_MONTHLY_PLAN.amountInPaise ||
+          paymentEntity.currency !== STOQO_PRO_MONTHLY_PLAN.currency
+        ) {
+          return res.status(400).json({
+            received: false,
+            error: `Webhook payment amount/currency mismatch (expected ${STOQO_PRO_MONTHLY_PLAN.amountInPaise} paise ${STOQO_PRO_MONTHLY_PLAN.currency}).`,
+          });
+        }
       }
-
-      const paymentId: string | null =
-        typeof paymentEntity?.id === 'string' && paymentEntity.id.trim()
-          ? paymentEntity.id.trim()
-          : null;
-      const subscriptionId: string | null =
-        typeof subscriptionEntity?.id === 'string' && subscriptionEntity.id.trim()
-          ? subscriptionEntity.id.trim()
-          : null;
-      const orderId: string | null =
-        typeof paymentEntity?.order_id === 'string' && paymentEntity.order_id.trim()
-          ? paymentEntity.order_id.trim()
-          : typeof orderEntity?.id === 'string' && orderEntity.id.trim()
-          ? orderEntity.id.trim()
-          : null;
 
       // Cross-check payment idempotency against /verify-payment & earlier webhook events
       if (paymentId && processedPayments.has(paymentId)) {
@@ -1064,7 +1909,7 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
         typeof subscriptionEntity?.current_start === 'number' && subscriptionEntity.current_start > 0
           ? new Date(subscriptionEntity.current_start * 1000).toISOString()
           : nowIso;
-      const periodEndIso = resolveMonthlyPeriodEndIso(subscriptionEntity?.current_end);
+      const periodEndIso = resolveMonthlyPeriodEndIso(nowMs, subscriptionEntity?.current_end);
 
       let subscriptionUpdated = false;
       if (restaurantId) {
@@ -1078,22 +1923,35 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
               paymentEntity.status === 'authorized')
         );
 
-        const canActivate =
-          hasVerified699Payment &&
-          (eventType === 'payment.captured' ||
-            eventType === 'subscription.charged' ||
-            (eventType === 'subscription.activated' && subscriptionEntity?.status === 'active'));
+        const hasVerifiedPaidSubscriptionCycle = Boolean(
+          subscriptionId &&
+            subscriptionEntity?.status === 'active' &&
+            Number(subscriptionEntity?.paid_count || 0) >= 1 &&
+            (!configuredPlanId || subscriptionEntity?.plan_id === configuredPlanId)
+        );
 
-        if (canActivate && paymentId) {
-          processedPayments.set(paymentId, {
-            restaurantId,
-            paymentId,
-            orderId,
-            subscriptionId,
-            currentPeriodStart: periodStartIso,
-            currentPeriodEnd: periodEndIso,
-            verifiedAt: nowIso,
-          });
+        const canActivate =
+          (eventType === 'payment.captured' && hasVerified699Payment) ||
+          (eventType === 'subscription.charged' && hasVerified699Payment) ||
+          (eventType === 'subscription.activated' &&
+            (hasVerified699Payment || hasVerifiedPaidSubscriptionCycle)) ||
+          (eventType === 'subscription.resumed' && hasVerifiedPaidSubscriptionCycle);
+
+        if (canActivate) {
+          if (paymentId) {
+            processedPayments.set(paymentId, {
+              restaurantId,
+              paymentId,
+              orderId,
+              subscriptionId,
+              currentPeriodStart: periodStartIso,
+              currentPeriodEnd: periodEndIso,
+              verifiedAt: nowIso,
+            });
+          }
+          if (subscriptionId) {
+            processedSubscriptions.set(subscriptionId, restaurantId);
+          }
 
           verifiedWebhookUpdates.set(restaurantId, {
             restaurantId,
@@ -1106,13 +1964,22 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
             amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
             currency: STOQO_PRO_MONTHLY_PLAN.currency,
             billingCycle: 'MONTHLY',
+            razorpayPlanId: subscriptionEntity?.plan_id || configuredPlanId,
             razorpayPaymentId: paymentId,
             razorpayOrderId: orderId,
             razorpaySubscriptionId: subscriptionId,
+            razorpaySubscriptionStatus: 'active',
+            autoPayAuthorized: Boolean(subscriptionId),
+            nextChargeAt: nextChargeAtIso || periodEndIso,
+            paidCount:
+              typeof subscriptionEntity?.paid_count === 'number'
+                ? subscriptionEntity.paid_count
+                : undefined,
             currentPeriodStart: periodStartIso,
             currentPeriodEnd: periodEndIso,
             cancelAtPeriodEnd: false,
             lastVerifiedPaymentAt: nowIso,
+            lastError: null,
             updatedAt: nowIso,
           });
           subscriptionUpdated = true;
@@ -1134,31 +2001,61 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       });
     }
 
-    // 2. Payment Failure / Subscription Halted / Pending Events (NEVER unlock access)
+    // 3. Payment Failure, Pending Retry, Halted, or Paused Events (NEVER unlock access)
     if (
       eventType === 'payment.failed' ||
+      eventType === 'subscription.pending' ||
       eventType === 'subscription.halted' ||
-      eventType === 'subscription.pending'
+      eventType === 'subscription.paused'
     ) {
+      const nextStatus: VerifiedWebhookSubscriptionUpdate['status'] =
+        eventType === 'subscription.halted'
+          ? 'HALTED'
+          : eventType === 'subscription.paused'
+          ? 'PAUSED'
+          : eventType === 'subscription.pending'
+          ? 'PENDING'
+          : 'PAYMENT_FAILED';
+
       const failureReason =
         paymentEntity?.error_description ||
         paymentEntity?.error_reason ||
-        `Razorpay event: ${eventType}`;
+        (eventType === 'subscription.halted'
+          ? 'Recurring billing halted after unsuccessful payment retries.'
+          : eventType === 'subscription.paused'
+          ? 'Recurring subscription has been paused.'
+          : eventType === 'subscription.pending'
+          ? 'Recurring charge is pending bank retry.'
+          : `Razorpay event: ${eventType}`);
 
       let subscriptionUpdated = false;
       if (restaurantId) {
+        if (subscriptionId) {
+          processedSubscriptions.set(subscriptionId, restaurantId);
+        }
         verifiedWebhookUpdates.set(restaurantId, {
           restaurantId,
           eventId: eventId || `${eventType}:${nowMs}`,
           eventType,
-          status: 'PAYMENT_FAILED',
+          status: nextStatus,
           planId: STOQO_PRO_MONTHLY_PLAN.planId,
           planName: STOQO_PRO_MONTHLY_PLAN.planName,
           amount: STOQO_PRO_MONTHLY_PLAN.priceInInr,
           amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
           currency: STOQO_PRO_MONTHLY_PLAN.currency,
           billingCycle: 'MONTHLY',
-          razorpaySubscriptionId: subscriptionEntity?.id || null,
+          razorpayPlanId: subscriptionEntity?.plan_id || configuredPlanId,
+          razorpaySubscriptionId: subscriptionId,
+          razorpaySubscriptionStatus:
+            eventType === 'subscription.halted'
+              ? 'halted'
+              : eventType === 'subscription.paused'
+              ? 'paused'
+              : eventType === 'subscription.pending'
+              ? 'pending'
+              : subscriptionEntity?.status || null,
+          autoPayAuthorized: eventType === 'subscription.pending',
+          nextChargeAt: nextChargeAtIso,
           lastError: String(failureReason).slice(0, 240),
           updatedAt: nowIso,
         });
@@ -1172,12 +2069,13 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
         event: eventType,
         eventId: eventId || null,
         restaurantId,
-        subscriptionStatus: subscriptionUpdated ? 'PAYMENT_FAILED' : null,
+        subscriptionId,
+        subscriptionStatus: subscriptionUpdated ? nextStatus : null,
         subscriptionUpdated,
       });
     }
 
-    // 3. Subscription Cancelled / Completed Events
+    // 4. Subscription Cancelled / Completed Events
     if (eventType === 'subscription.cancelled' || eventType === 'subscription.completed') {
       const periodEndIso =
         typeof subscriptionEntity?.current_end === 'number' && subscriptionEntity.current_end > 0
@@ -1188,6 +2086,9 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
 
       let subscriptionUpdated = false;
       if (restaurantId) {
+        if (subscriptionId) {
+          processedSubscriptions.set(subscriptionId, restaurantId);
+        }
         verifiedWebhookUpdates.set(restaurantId, {
           restaurantId,
           eventId: eventId || `${eventType}:${nowMs}`,
@@ -1199,7 +2100,12 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
           amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
           currency: STOQO_PRO_MONTHLY_PLAN.currency,
           billingCycle: 'MONTHLY',
-          razorpaySubscriptionId: subscriptionEntity?.id || null,
+          razorpayPlanId: subscriptionEntity?.plan_id || configuredPlanId,
+          razorpaySubscriptionId: subscriptionId,
+          razorpaySubscriptionStatus:
+            eventType === 'subscription.completed' ? 'completed' : 'cancelled',
+          autoPayAuthorized: false,
+          nextChargeAt: null,
           ...(periodEndIso ? { currentPeriodEnd: periodEndIso } : {}),
           cancelAtPeriodEnd: true,
           updatedAt: nowIso,
@@ -1214,12 +2120,13 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
         event: eventType,
         eventId: eventId || null,
         restaurantId,
+        subscriptionId,
         subscriptionStatus: subscriptionUpdated ? nextStatus : null,
         subscriptionUpdated,
       });
     }
 
-    // 4. Benign / Unhandled Razorpay events acknowledged after signature verification
+    // 5. Benign / Unhandled Razorpay events acknowledged after signature verification
     rememberWebhookEventId(eventId);
     return res.json({
       received: true,
