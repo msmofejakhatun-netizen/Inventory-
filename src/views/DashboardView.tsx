@@ -32,7 +32,9 @@ import {
   StockCount,
 } from '../types';
 import {
-  calculateStockValue,
+  calculateTotalInventoryValue,
+  getAuthoritativeAvailableStock,
+  getCurrentItemValuationRate,
   calculateExcessStock,
   calculateAverageDailyConsumption,
   calculateStoreHealthScore,
@@ -67,8 +69,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
   // Health Score Modal
   const [isHealthModalOpen, setIsHealthModalOpen] = useState(false);
 
-  // Real-time Firestore Listeners
+  // Real-time Firestore Listeners (strictly scoped to the currently selected restaurant/tenant)
   useEffect(() => {
+    // Clear previous tenant state immediately to guarantee zero cross-tenant or stale-cache leakage
+    setItems([]);
+    setVendors([]);
+    setPurchases([]);
+    setIssues([]);
+    setEmergencyIssues([]);
+    setWastages([]);
+    setRecentTxns([]);
+    setNotifications([]);
+    setStockCounts([]);
+
     if (!activeRestaurantId) {
       setLoading(false);
       return;
@@ -76,46 +89,62 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
 
     setLoading(true);
 
-    const unsubItems = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'items'), (snap) => {
-      setItems(snap.docs.map((d) => d.data() as Item));
-    });
+    const unsubItems = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'items'),
+      (snap) => {
+        setItems(snap.docs.map((d) => ({ ...(d.data() as Item), id: d.id })));
+      },
+      (err) => console.error('Failed to subscribe to dashboard items:', err)
+    );
 
-    const unsubVendors = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'vendors'), (snap) => {
-      setVendors(snap.docs.map((d) => d.data() as Vendor));
-    });
+    const unsubVendors = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'vendors'),
+      (snap) => {
+        setVendors(snap.docs.map((d) => ({ ...(d.data() as Vendor), id: d.id })));
+      },
+      (err) => console.error('Failed to subscribe to dashboard vendors:', err)
+    );
 
     const unsubPurchases = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'purchases'), orderBy('createdAt', 'desc'), limit(50)),
       (snap) => {
-        setPurchases(snap.docs.map((d) => d.data() as Purchase));
-      }
+        setPurchases(snap.docs.map((d) => ({ ...(d.data() as Purchase), id: d.id })));
+      },
+      (err) => console.error('Failed to subscribe to dashboard purchases:', err)
     );
 
     const unsubIssues = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'issues'), orderBy('createdAt', 'desc'), limit(100)),
       (snap) => {
-        setIssues(snap.docs.map((d) => d.data() as Issue));
-      }
+        setIssues(snap.docs.map((d) => ({ ...(d.data() as Issue), id: d.id })));
+      },
+      (err) => console.error('Failed to subscribe to dashboard issues:', err)
     );
 
     const unsubEmerg = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'emergencyIssues'), orderBy('createdAt', 'desc'), limit(50)),
       (snap) => {
-        setEmergencyIssues(snap.docs.map((d) => d.data() as EmergencyIssue));
-      }
+        setEmergencyIssues(snap.docs.map((d) => ({ ...(d.data() as EmergencyIssue), id: d.id })));
+      },
+      (err) => console.error('Failed to subscribe to dashboard emergency issues:', err)
     );
 
     const unsubWastage = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'wastage'), orderBy('createdAt', 'desc'), limit(50)),
       (snap) => {
-        setWastages(snap.docs.map((d) => d.data() as Wastage));
-      }
+        setWastages(snap.docs.map((d) => ({ ...(d.data() as Wastage), id: d.id })));
+      },
+      (err) => console.error('Failed to subscribe to dashboard wastage:', err)
     );
 
     const unsubTxns = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'stockTransactions'), orderBy('createdAt', 'desc'), limit(10)),
       (snap) => {
-        setRecentTxns(snap.docs.map((d) => d.data() as StockTransaction));
+        setRecentTxns(snap.docs.map((d) => ({ ...(d.data() as StockTransaction), id: d.id })));
+        setLoading(false);
+      },
+      (err) => {
+        console.error('Failed to subscribe to dashboard transactions:', err);
         setLoading(false);
       }
     );
@@ -123,15 +152,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
     const unsubNotifs = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'notifications'), orderBy('createdAt', 'desc'), limit(20)),
       (snap) => {
-        setNotifications(snap.docs.map((d) => d.data() as NotificationItem));
-      }
+        setNotifications(snap.docs.map((d) => ({ ...(d.data() as NotificationItem), id: d.id })));
+      },
+      (err) => console.error('Failed to subscribe to dashboard notifications:', err)
     );
 
     const unsubStockCounts = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'stockCounts'), orderBy('createdAt', 'desc'), limit(100)),
       (snap) => {
-        setStockCounts(snap.docs.map((d) => d.data() as StockCount));
-      }
+        setStockCounts(snap.docs.map((d) => ({ ...(d.data() as StockCount), id: d.id })));
+      },
+      (err) => console.error('Failed to subscribe to dashboard stock counts:', err)
     );
 
     return () => {
@@ -147,20 +178,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
     };
   }, [activeRestaurantId]);
 
-  // Pure mathematical calculations on real data
+  // Pure mathematical calculations on real tenant data
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
-  const totalStockValue = items.reduce((sum, item) => {
-    return sum + calculateStockValue(item.currentStock, item.averageStockRate || item.lastPurchaseRate || 0);
-  }, 0);
+  // Active inventory items strictly belonging to the currently selected restaurant/tenant
+  const activeItems = items.filter((item) => {
+    const isActive = String(item.status ?? 'active').trim().toLowerCase() !== 'inactive';
+    const matchesTenant = !activeRestaurantId || !item.restaurantId || item.restaurantId === activeRestaurantId;
+    return isActive && matchesTenant;
+  });
 
-  // Cash blocked calculation based on consumption history
+  // Total Current Stock Value = Sum of (Available Stock Quantity × Current Item Rate)
+  const totalStockValue = calculateTotalInventoryValue(activeItems, activeRestaurantId);
+
+  // Cash blocked calculation based on consumption history & Current Item Rate valuation
   let totalCashBlocked = 0;
-  items.forEach((item) => {
+  activeItems.forEach((item) => {
     const { avgDailyQty } = calculateAverageDailyConsumption(issues, item.id, 14);
     const { excessValue } = calculateExcessStock(item, avgDailyQty);
     totalCashBlocked += excessValue;
   });
+  totalCashBlocked = Number(totalCashBlocked.toFixed(2));
 
   // Today's Purchases
   const todayIsoPrefix = new Date().toISOString().slice(0, 10);
@@ -197,8 +235,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
     .reduce((sum, p) => sum + (Number(p.netAmount) || 0), 0);
 
   // Low stock items count
-  const itemsWithLowStockCount = items.filter(
-    (item) => item.minimumStock > 0 && item.currentStock <= item.minimumStock
+  const itemsWithLowStockCount = activeItems.filter(
+    (item) => item.minimumStock > 0 && getAuthoritativeAvailableStock(item) <= item.minimumStock
   ).length;
 
   // Real variance incidents from physical stock audits in last 30 days
@@ -211,7 +249,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
     totalStockValue,
     totalCashBlocked,
     itemsWithLowStockCount,
-    totalItemsCount: items.length,
+    totalItemsCount: activeItems.length,
     totalVendorDue,
     totalPurchases30Days,
     totalWastageValue30Days,
@@ -222,19 +260,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
   });
 
   // Recommended Purchase Today
-  const recommendedItems = items.filter((item) => {
+  const recommendedItems = activeItems.filter((item) => {
+    const availableStock = getAuthoritativeAvailableStock(item);
     const { avgDailyQty } = calculateAverageDailyConsumption(issues, item.id, 14);
     if (avgDailyQty > 0) {
-      const stockDays = item.currentStock / avgDailyQty;
+      const stockDays = availableStock / avgDailyQty;
       return stockDays <= 1.5;
     }
-    return item.minimumStock > 0 && item.currentStock <= item.minimumStock;
+    return item.minimumStock > 0 && availableStock <= item.minimumStock;
   });
 
   const recommendedPurchaseTotal = recommendedItems.reduce((sum, item) => {
-    const rate = item.averageStockRate || item.lastPurchaseRate || 0;
+    const rate = getCurrentItemValuationRate(item);
+    const availableStock = getAuthoritativeAvailableStock(item);
     const target = item.maximumStock || item.minimumStock * 2 || 10;
-    const needed = Math.max(0, target - item.currentStock);
+    const needed = Math.max(0, target - availableStock);
     return sum + needed * rate;
   }, 0);
 
@@ -371,9 +411,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard
           id="stat-stock-value"
-          title="Current Stock Value"
+          title="Total Current Stock Value"
           value={`${currencySymbol}${totalStockValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}
-          subtitle={`${items.length} active inventory items`}
+          subtitle={`Valuation based on Current Item Rate • ${activeItems.length} active items`}
           icon={Boxes}
           colorClass="bg-blue-50 text-blue-700 border-blue-200"
           onClick={() => onNavigate('stock')}

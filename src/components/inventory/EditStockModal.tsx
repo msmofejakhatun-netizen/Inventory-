@@ -13,6 +13,7 @@ import {
 import { Item, UserRole } from '../../types';
 import { Modal } from '../common/Modal';
 import { executeStockAdjustmentTransaction } from '../../services/restaurantService';
+import { getAuthoritativeAvailableStock } from '../../services/calculations';
 import {
   STOCK_ADJUSTMENT_REASONS,
   StockAdjustmentReasonOption,
@@ -25,6 +26,7 @@ import {
 
 export interface StockAdjustmentSuccessPayload {
   countId: string;
+  itemId: string;
   itemName: string;
   unit: string;
   previousStock: number;
@@ -96,7 +98,7 @@ export const EditStockModal: React.FC<EditStockModalProps> = ({
       if (lastOpenedItemIdRef.current !== item.id) {
         lastOpenedItemIdRef.current = item.id;
         setStep('edit');
-        setNewStockInput(String(roundStockQuantity(item.currentStock || 0)));
+        setNewStockInput(String(getAuthoritativeAvailableStock(item)));
         setReasonOption('Physical Stock Correction');
         setCustomReason('');
         setFormError(null);
@@ -113,8 +115,8 @@ export const EditStockModal: React.FC<EditStockModalProps> = ({
   }, [isOpen, item]);
 
   const currentStock = useMemo(
-    () => roundStockQuantity(Number(item?.currentStock || 0)),
-    [item?.currentStock]
+    () => getAuthoritativeAvailableStock(item),
+    [item]
   );
 
   const unit = item?.unit || 'Pcs';
@@ -217,6 +219,7 @@ export const EditStockModal: React.FC<EditStockModalProps> = ({
 
       onSuccess({
         countId,
+        itemId: item.id,
         itemName: item.name,
         unit: item.unit,
         previousStock: currentStock,

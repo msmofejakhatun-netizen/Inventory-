@@ -19,7 +19,13 @@ import {
 } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { handleFirestoreError, OperationType } from '../firebase/errorHandler';
-import { calculateWeightedAverageCost } from './calculations';
+import {
+  calculateValuationRevaluationPreview,
+  calculateWeightedAverageCost,
+  getAuthoritativeAvailableStock,
+  getAuthoritativeAverageRate,
+} from './calculations';
+import { getEffectiveCurrentItemRate } from '../utils/inwardItemSearch';
 import { validateDisplayName } from '../utils/profileValidation';
 import {
   formatDateKeyReadable,
@@ -309,15 +315,17 @@ export async function executePurchaseTransaction(
         }
         const currentItem = itemSnap.data() as Item;
 
+        const existingStock = getAuthoritativeAvailableStock(currentItem);
+        const existingRate = getAuthoritativeAverageRate(currentItem) || itemRow.rate;
         const updatedAverageRate = calculateWeightedAverageCost(
-          currentItem.currentStock || 0,
-          currentItem.averageStockRate || currentItem.lastPurchaseRate || itemRow.rate,
+          existingStock,
+          existingRate,
           itemRow.quantity,
           itemRow.rate
         );
 
-        const newStock = Number(((currentItem.currentStock || 0) + itemRow.quantity).toFixed(2));
-        const prevRate = currentItem.lastPurchaseRate || 0;
+        const newStock = Number((existingStock + itemRow.quantity).toFixed(2));
+        const prevRate = Number(currentItem.lastPurchaseRate) || 0;
         const hikePct = prevRate > 0 ? Number((((itemRow.rate - prevRate) / prevRate) * 100).toFixed(2)) : 0;
 
         itemUpdates.push({
@@ -484,13 +492,14 @@ export async function executeDepartmentIssueTransaction(
       }
       const item = itemSnap.data() as Item;
 
-      if ((item.currentStock || 0) < issueData.quantity) {
-        throw new Error(`Insufficient stock for ${item.name}. Available: ${item.currentStock} ${item.unit}, Requested: ${issueData.quantity} ${item.unit}`);
+      const availableStock = getAuthoritativeAvailableStock(item);
+      if (availableStock < issueData.quantity) {
+        throw new Error(`Insufficient stock for ${item.name}. Available: ${availableStock} ${item.unit}, Requested: ${issueData.quantity} ${item.unit}`);
       }
 
-      const rate = item.averageStockRate || item.lastPurchaseRate || 0;
+      const rate = getAuthoritativeAverageRate(item);
       const issueValue = Number((issueData.quantity * rate).toFixed(2));
-      const newStock = Number(((item.currentStock || 0) - issueData.quantity).toFixed(2));
+      const newStock = Number((availableStock - issueData.quantity).toFixed(2));
 
       // Decrement stock
       transaction.update(itemRef, {
@@ -764,7 +773,7 @@ export async function executeMultiItemIssueSessionTransaction(
           throw new IssueSessionValidationError(`Archived item "${liveItem.name}" cannot be issued.`);
         }
 
-        const previousStock = Number(Number(liveItem.currentStock || 0).toFixed(2));
+        const previousStock = getAuthoritativeAvailableStock(liveItem);
         const qty = Number(Number(line.quantity).toFixed(2));
 
         if (qty > previousStock) {
@@ -774,7 +783,7 @@ export async function executeMultiItemIssueSessionTransaction(
         }
 
         // Preserve existing WAC costing without modifying averageStockRate or lastPurchaseRate
-        const rate = Number(liveItem.averageStockRate || liveItem.lastPurchaseRate || 0);
+        const rate = getAuthoritativeAverageRate(liveItem);
         const value = Number((qty * rate).toFixed(2));
         const newStock = Number((previousStock - qty).toFixed(2));
         sessionTotalValue = Number((sessionTotalValue + value).toFixed(2));
@@ -1105,13 +1114,14 @@ export async function executeEmergencyIssueTransaction(
       }
       const item = itemSnap.data() as Item;
 
-      if ((item.currentStock || 0) < emergencyData.quantity) {
-        throw new Error(`Insufficient stock for emergency issue. Available: ${item.currentStock} ${item.unit}`);
+      const availableStock = getAuthoritativeAvailableStock(item);
+      if (availableStock < emergencyData.quantity) {
+        throw new Error(`Insufficient stock for emergency issue. Available: ${availableStock} ${item.unit}`);
       }
 
-      const rate = item.averageStockRate || item.lastPurchaseRate || 0;
+      const rate = getAuthoritativeAverageRate(item);
       const value = Number((emergencyData.quantity * rate).toFixed(2));
-      const newStock = Number(((item.currentStock || 0) - emergencyData.quantity).toFixed(2));
+      const newStock = Number((availableStock - emergencyData.quantity).toFixed(2));
 
       // Decrement stock
       transaction.update(itemRef, {
@@ -1253,13 +1263,14 @@ export async function executeWastageTransaction(
       }
       const item = itemSnap.data() as Item;
 
-      if ((item.currentStock || 0) < wastageData.quantity) {
-        throw new Error(`Available stock is only ${item.currentStock} ${item.unit}. Cannot record wastage of ${wastageData.quantity} ${item.unit}.`);
+      const availableStock = getAuthoritativeAvailableStock(item);
+      if (availableStock < wastageData.quantity) {
+        throw new Error(`Available stock is only ${availableStock} ${item.unit}. Cannot record wastage of ${wastageData.quantity} ${item.unit}.`);
       }
 
-      const rate = item.averageStockRate || item.lastPurchaseRate || 0;
+      const rate = getAuthoritativeAverageRate(item);
       const value = Number((wastageData.quantity * rate).toFixed(2));
-      const newStock = Number(((item.currentStock || 0) - wastageData.quantity).toFixed(2));
+      const newStock = Number((availableStock - wastageData.quantity).toFixed(2));
 
       transaction.update(itemRef, {
         currentStock: newStock,
@@ -1402,7 +1413,7 @@ export async function executeStockAdjustmentTransaction(
 
       // Always read live systemStock & UOM inside the transaction to prevent race conditions
       // and ensure UOM is never altered during manual stock adjustment.
-      const systemStock = Number(Number(item.currentStock || 0).toFixed(2));
+      const systemStock = getAuthoritativeAvailableStock(item);
       const itemUnit = item.unit || countData.unit;
       const itemName = item.name || countData.itemName;
       const varianceQuantity = Number((normalizedNewStock - systemStock).toFixed(2));
@@ -1413,9 +1424,9 @@ export async function executeStockAdjustmentTransaction(
         );
       }
 
-      // Read-only reference to existing WAC / last purchase rate for variance value reporting only.
+      // Read-only reference to authoritative WAC / valuation rate for variance value reporting only.
       // Manual stock correction NEVER modifies averageStockRate, lastPurchaseRate, or currentItemRate.
-      const rate = Number(item.averageStockRate || item.lastPurchaseRate || 0);
+      const rate = getAuthoritativeAverageRate(item);
       const varianceValue = Number((varianceQuantity * rate).toFixed(2));
       const adjustmentType: 'INCREASE' | 'DECREASE' | 'NO_CHANGE' =
         varianceQuantity > 0 ? 'INCREASE' : varianceQuantity < 0 ? 'DECREASE' : 'NO_CHANGE';
@@ -2143,8 +2154,8 @@ export async function receivePurchaseOrderTransaction(
         }
 
         // Recalculate WAC strictly using the actual purchase rate
-        const currentStock = itemDoc.currentStock || 0;
-        const currentRate = itemDoc.averageStockRate || itemDoc.lastPurchaseRate || input.actualRate;
+        const currentStock = getAuthoritativeAvailableStock(itemDoc);
+        const currentRate = getAuthoritativeAverageRate(itemDoc) || input.actualRate;
         const newAverageStockRate = calculateWeightedAverageCost(
           currentStock,
           currentRate,
@@ -3492,6 +3503,204 @@ export async function deleteInventoryItemSafely(params: {
       error: 'Unexpected error deleting inventory item.',
     }
   );
+}
+
+// ============================================================================
+// ITEM MASTER RATE UPDATE & AUTOMATIC WAC SYNCHRONIZATION
+// ============================================================================
+
+export interface ItemMasterRateUpdateInput {
+  itemId: string;
+  name: string;
+  category: string;
+  unit: string;
+  departmentId: string;
+  departmentName: string;
+  primaryVendorId: string;
+  primaryVendorName: string;
+  currentItemRate: number;
+  minimumStock: number;
+  maximumStock: number;
+  targetStockDays: number;
+  taxPercent: number;
+  currencySymbol?: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole | null;
+}
+
+export interface ItemMasterRateUpdateResult {
+  item: Item;
+  valuationUpdated: boolean;
+  previousCurrentItemRate: number;
+  newCurrentItemRate: number;
+  previousAverageRate: number;
+  newAverageRate: number;
+  availableStock: number;
+  previousStockValue: number;
+  newStockValue: number;
+  valueDelta: number;
+}
+
+/**
+ * Atomically saves Edit Item Master changes and automatically synchronizes:
+ * - `currentItemRate` (Current Item Rate / Default Purchase Rate)
+ * - `averageStockRate` (Average Rate / WAC) -> synced immediately to the newly saved Current Item Rate
+ *
+ * Strictly preserves `lastPurchaseRate`, `currentStock`, historical purchase bills,
+ * stock transactions, and vendor balances untouched. Future inward purchases continue
+ * recalculating WAC from the updated `averageStockRate` and incoming purchase quantities/rates.
+ */
+export async function executeItemMasterRateUpdateTransaction(
+  restaurantId: string,
+  input: ItemMasterRateUpdateInput
+): Promise<ItemMasterRateUpdateResult> {
+  if (!restaurantId || !input.itemId) {
+    throw new Error('Restaurant ID and Item ID are required.');
+  }
+
+  if (input.actorRole !== 'OWNER' && input.actorRole !== 'MANAGER') {
+    throw new Error(
+      'Permission denied: Only Owner or authorized Manager can update item master details and rates.'
+    );
+  }
+
+  const trimmedName = String(input.name ?? '').trim();
+  if (!trimmedName) {
+    throw new Error('Item name is required.');
+  }
+
+  const parsedCurrentRate = Number(input.currentItemRate);
+  if (!Number.isFinite(parsedCurrentRate) || parsedCurrentRate < 0) {
+    throw new Error('Please enter a valid Current Item Rate (0 or greater). Negative values are not allowed.');
+  }
+  const roundedCurrentRate = Number(parsedCurrentRate.toFixed(2));
+
+  class ItemMasterUpdateValidationError extends Error {
+    constructor(message: string) {
+      super(message);
+      this.name = 'ItemMasterUpdateValidationError';
+    }
+  }
+
+  const itemRef = getTenantDoc(restaurantId, 'items', input.itemId);
+  const now = new Date().toISOString();
+  const currency = input.currencySymbol || '₹';
+
+  let committedResult: ItemMasterRateUpdateResult | null = null;
+
+  try {
+    await runTransaction(db, async (transaction) => {
+      const itemSnap = await transaction.get(itemRef);
+      if (!itemSnap.exists()) {
+        throw new ItemMasterUpdateValidationError('Inventory item not found.');
+      }
+
+      const liveItem = { ...(itemSnap.data() as Item), id: itemSnap.id };
+      if (liveItem.restaurantId && liveItem.restaurantId !== restaurantId) {
+        throw new ItemMasterUpdateValidationError(
+          'Tenant isolation check failed: Item does not belong to the active restaurant.'
+        );
+      }
+
+      const availableStock = getAuthoritativeAvailableStock(liveItem);
+      const previousCurrentItemRate = getEffectiveCurrentItemRate(liveItem);
+      const previousAverageRate = getAuthoritativeAverageRate(liveItem);
+
+      const preview = calculateValuationRevaluationPreview({
+        availableStock,
+        currentAverageRate: previousAverageRate,
+        newAverageRate: roundedCurrentRate,
+      });
+
+      const minStockNum = Number.isFinite(Number(input.minimumStock))
+        ? Math.max(0, Number(input.minimumStock))
+        : 0;
+      const maxStockNum = Number.isFinite(Number(input.maximumStock))
+        ? Math.max(0, Number(input.maximumStock))
+        : 0;
+      const targetDaysNum = Number.isFinite(Number(input.targetStockDays))
+        ? Math.max(1, Number(input.targetStockDays))
+        : 5;
+      const taxNum = Number.isFinite(Number(input.taxPercent))
+        ? Math.max(0, Number(input.taxPercent))
+        : 0;
+
+      // Atomically sync both currentItemRate and averageStockRate (WAC).
+      // Strictly never alter lastPurchaseRate, currentStock, historical purchases, or stockTransactions.
+      const updatePayload: Partial<Item> & { updatedAt: string } = {
+        name: trimmedName,
+        category: String(input.category ?? '').trim() || 'General',
+        unit: String(input.unit ?? '').trim() || liveItem.unit || 'Kg',
+        departmentId: input.departmentId || '',
+        departmentName: input.departmentName || '',
+        primaryVendorId: input.primaryVendorId || '',
+        primaryVendorName: input.primaryVendorName || '',
+        currentItemRate: roundedCurrentRate,
+        averageStockRate: roundedCurrentRate,
+        minimumStock: minStockNum,
+        maximumStock: maxStockNum,
+        targetStockDays: targetDaysNum,
+        taxPercent: taxNum,
+        updatedAt: now,
+      };
+
+      transaction.update(itemRef, updatePayload);
+
+      const defaultRateChanged = Math.abs(roundedCurrentRate - previousCurrentItemRate) >= 0.01;
+      const valuationUpdated = preview.hasRateChange;
+
+      if (valuationUpdated || defaultRateChanged) {
+        const signedDelta = `${preview.valueDelta >= 0 ? '+' : '-'}${currency}${Math.abs(
+          preview.valueDelta
+        ).toFixed(2)}`;
+        const auditRef = doc(getTenantCol(restaurantId, 'auditLogs'));
+        const audit: AuditLog = {
+          id: auditRef.id,
+          actorUid: input.actorUid || 'system',
+          actorName: input.actorName || 'Authorized User',
+          ...(input.actorRole ? { actorRole: input.actorRole } : {}),
+          action: 'ITEM_RATE_AND_WAC_SYNCED',
+          entity: 'Item',
+          entityId: input.itemId,
+          details: `Updated Current Item Rate & synced Avg Rate (WAC) for "${trimmedName}" (${availableStock} ${updatePayload.unit}): Current Rate ${currency}${previousCurrentItemRate.toFixed(2)} -> ${currency}${roundedCurrentRate.toFixed(2)} | Avg Rate (WAC) ${currency}${previousAverageRate.toFixed(2)} -> ${currency}${roundedCurrentRate.toFixed(2)} | Stock Value ${currency}${preview.previousStockValue.toFixed(2)} -> ${currency}${preview.newStockValue.toFixed(2)} (${signedDelta}). Last Purchase Rate and historical records preserved.`,
+          restaurantId,
+          createdAt: now,
+        };
+        transaction.set(auditRef, audit);
+      }
+
+      const updatedItem: Item = {
+        ...liveItem,
+        ...updatePayload,
+        id: itemSnap.id,
+      };
+
+      committedResult = {
+        item: updatedItem,
+        valuationUpdated,
+        previousCurrentItemRate,
+        newCurrentItemRate: roundedCurrentRate,
+        previousAverageRate,
+        newAverageRate: roundedCurrentRate,
+        availableStock,
+        previousStockValue: preview.previousStockValue,
+        newStockValue: preview.newStockValue,
+        valueDelta: preview.valueDelta,
+      };
+    });
+
+    if (!committedResult) {
+      throw new Error('Failed to commit item rate update.');
+    }
+
+    return committedResult;
+  } catch (err) {
+    if (err instanceof ItemMasterUpdateValidationError) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.WRITE, `restaurants/${restaurantId}/items/${input.itemId}`);
+  }
 }
 
 

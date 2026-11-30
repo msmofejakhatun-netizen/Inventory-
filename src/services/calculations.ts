@@ -1,5 +1,58 @@
 import { Item, Issue, Purchase, StoreHealthScoreBreakdown } from '../types';
 
+function parseNonNegativeNumber(value: unknown): number | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  return Number(parsed.toFixed(2));
+}
+
+/**
+ * Single authoritative source for an item's available stock quantity.
+ * Safely normalizes numeric and legacy string-numeric Firestore values without returning NaN or negative drift.
+ */
+export function getAuthoritativeAvailableStock(
+  item: Pick<Item, 'currentStock'> | null | undefined
+): number {
+  if (!item) return 0;
+  return parseNonNegativeNumber(item.currentStock) ?? 0;
+}
+
+/**
+ * Single authoritative source for an item's Weighted Average Rate (AVG RATE / WAC).
+ * Uses stored WAC (`averageStockRate`) directly whenever > 0 (or explicitly synced to 0 alongside `currentItemRate: 0`).
+ * Falls back to `lastPurchaseRate` or `currentItemRate` only for legacy items where `averageStockRate` was not yet populated.
+ */
+export function getAuthoritativeAverageRate(
+  item: Pick<Item, 'averageStockRate' | 'lastPurchaseRate' | 'currentItemRate'> | null | undefined
+): number {
+  if (!item) return 0;
+
+  const wac = parseNonNegativeNumber(item.averageStockRate);
+  const currentRate = parseNonNegativeNumber(item.currentItemRate);
+
+  if (wac !== null && wac > 0) {
+    return wac;
+  }
+
+  // If both WAC and Current Item Rate were explicitly set to 0, respect 0 instead of leaking lastPurchaseRate
+  if (wac === 0 && currentRate === 0) {
+    return 0;
+  }
+
+  const lastPurchase = parseNonNegativeNumber(item.lastPurchaseRate);
+  if (lastPurchase !== null && lastPurchase > 0) {
+    return lastPurchase;
+  }
+
+  if (currentRate !== null && currentRate > 0) {
+    return currentRate;
+  }
+
+  return 0;
+}
+
 /**
  * Weighted Average Costing Formula:
  * New Average Cost = (Current Stock Qty * Current Average Cost + New Purchase Qty * New Purchase Rate) / (Current Stock Qty + New Purchase Qty)
@@ -17,10 +70,10 @@ export function calculateWeightedAverageCost(
 
   const totalQty = validCurrentQty + validNewQty;
   if (totalQty <= 0) {
-    return validNewRate > 0 ? validNewRate : validCurrentCost;
+    return Number((validNewRate > 0 ? validNewRate : validCurrentCost).toFixed(2));
   }
   if (validCurrentQty === 0) {
-    return validNewRate;
+    return Number(validNewRate.toFixed(2));
   }
 
   const totalValue = (validCurrentQty * validCurrentCost) + (validNewQty * validNewRate);
@@ -29,10 +82,144 @@ export function calculateWeightedAverageCost(
 }
 
 /**
- * Stock Value: Quantity * Weighted Average Cost
+ * Single authoritative rate for Current Stock Valuation across Owner/Boss Dashboard,
+ * Current Stock Inventory, and Stock Value reports.
+ * Strictly uses the saved `currentItemRate` field from Firestore Item Master (including explicit 0).
+ * Falls back to `averageStockRate` / `lastPurchaseRate` ONLY for legacy items where `currentItemRate`
+ * was never saved on the Firestore document.
  */
-export function calculateStockValue(quantity: number, averageStockRate: number): number {
-  return Number(((Math.max(0, quantity || 0)) * (Math.max(0, averageStockRate || 0))).toFixed(2));
+export function getCurrentItemValuationRate(
+  item: Pick<Item, 'currentItemRate' | 'averageStockRate' | 'lastPurchaseRate'> | null | undefined
+): number {
+  if (!item) return 0;
+
+  const savedCurrentItemRate = parseNonNegativeNumber(item.currentItemRate);
+  if (savedCurrentItemRate !== null) {
+    return savedCurrentItemRate;
+  }
+
+  const wac = parseNonNegativeNumber(item.averageStockRate);
+  if (wac !== null && wac > 0) {
+    return wac;
+  }
+
+  const lastPurchase = parseNonNegativeNumber(item.lastPurchaseRate);
+  if (lastPurchase !== null && lastPurchase > 0) {
+    return lastPurchase;
+  }
+
+  return 0;
+}
+
+/**
+ * Stock Value: Available Stock Quantity * Valuation Rate
+ */
+export function calculateStockValue(quantity: number, valuationRate: number): number {
+  const validQty = parseNonNegativeNumber(quantity) ?? 0;
+  const validRate = parseNonNegativeNumber(valuationRate) ?? 0;
+  return Number((validQty * validRate).toFixed(2));
+}
+
+/**
+ * Single authoritative inventory valuation calculation ensuring:
+ * VALUE = Available Stock Quantity × Current Item Rate.
+ * Preserves `averageRate` (stored WAC) alongside `valuationRate` (Current Item Rate)
+ * so displays and reports stay 100% consistent without mutating WAC or historical data.
+ */
+export function calculateItemInventoryValuation(
+  item: Pick<Item, 'currentStock' | 'averageStockRate' | 'lastPurchaseRate' | 'currentItemRate'> | null | undefined
+): {
+  availableStock: number;
+  currentItemRate: number;
+  averageRate: number;
+  valuationRate: number;
+  stockValue: number;
+} {
+  const availableStock = getAuthoritativeAvailableStock(item);
+  const currentItemRate = getCurrentItemValuationRate(item);
+  const averageRate = getAuthoritativeAverageRate(item);
+  const valuationRate = currentItemRate;
+  const stockValue = calculateStockValue(availableStock, valuationRate);
+  return {
+    availableStock,
+    currentItemRate,
+    averageRate,
+    valuationRate,
+    stockValue,
+  };
+}
+
+/**
+ * Calculates total active inventory valuation for the currently selected restaurant/tenant:
+ * Total Inventory Value = Sum of (Available Stock Quantity × Current Item Rate).
+ * Excludes archived (`inactive`) items and enforces tenant isolation when `restaurantId` is supplied.
+ */
+export function calculateTotalInventoryValue(
+  items: Array<
+    Pick<Item, 'currentStock' | 'currentItemRate' | 'averageStockRate' | 'lastPurchaseRate' | 'status' | 'restaurantId'>
+  >,
+  restaurantId?: string | null
+): number {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+
+  let total = 0;
+  for (const item of items) {
+    if (!item) continue;
+    const normalizedStatus = String(item.status ?? 'active').trim().toLowerCase();
+    if (normalizedStatus === 'inactive') continue;
+    if (restaurantId && item.restaurantId && item.restaurantId !== restaurantId) continue;
+    total += calculateItemInventoryValuation(item).stockValue;
+  }
+
+  return Number(total.toFixed(2));
+}
+
+export interface ItemValuationRevaluationPreview {
+  availableStock: number;
+  previousAverageRate: number;
+  newAverageRate: number;
+  previousStockValue: number;
+  newStockValue: number;
+  valueDelta: number;
+  hasRateChange: boolean;
+}
+
+/**
+ * Pure preview helper for explicit, confirmed inventory valuation (WAC) updates.
+ * Guarantees Stock Value = Available Stock Quantity × Applicable Valuation Rate.
+ */
+export function calculateValuationRevaluationPreview(params: {
+  availableStock: unknown;
+  currentAverageRate: unknown;
+  newAverageRate: unknown;
+}): ItemValuationRevaluationPreview {
+  const availableStock = parseNonNegativeNumber(params.availableStock) ?? 0;
+  const previousAverageRate = parseNonNegativeNumber(params.currentAverageRate) ?? 0;
+  const newAverageRate = parseNonNegativeNumber(params.newAverageRate) ?? 0;
+  const previousStockValue = calculateStockValue(availableStock, previousAverageRate);
+  const newStockValue = calculateStockValue(availableStock, newAverageRate);
+  const valueDelta = Number((newStockValue - previousStockValue).toFixed(2));
+  const hasRateChange = Math.abs(newAverageRate - previousAverageRate) >= 0.01;
+
+  return {
+    availableStock,
+    previousAverageRate,
+    newAverageRate,
+    previousStockValue,
+    newStockValue,
+    valueDelta,
+    hasRateChange,
+  };
+}
+
+/**
+ * Checks whether an item's Default Purchase Rate (`currentItemRate`) meaningfully differs
+ * from its active Valuation Rate (`AVG RATE / WAC`).
+ */
+export function hasRateDivergence(currentItemRate: number, averageRate: number): boolean {
+  const a = parseNonNegativeNumber(currentItemRate) ?? 0;
+  const b = parseNonNegativeNumber(averageRate) ?? 0;
+  return Math.abs(a - b) >= 0.01;
 }
 
 /**
@@ -88,11 +275,14 @@ export function calculateExcessStock(
   isExcess: boolean;
 } {
   const targetDays = item.targetStockDays || 5;
+  const availableStock = getAuthoritativeAvailableStock(item);
+  const rate = getCurrentItemValuationRate(item);
+
   if (!avgDailyConsumption || avgDailyConsumption <= 0) {
     // If no consumption history, treat stock exceeding maximumStock as potential excess
-    if (item.maximumStock && item.currentStock > item.maximumStock) {
-      const excessQty = item.currentStock - item.maximumStock;
-      const excessValue = excessQty * (item.averageStockRate || item.lastPurchaseRate || 0);
+    if (item.maximumStock && availableStock > item.maximumStock) {
+      const excessQty = availableStock - item.maximumStock;
+      const excessValue = excessQty * rate;
       return {
         targetStockQty: item.maximumStock,
         excessQty: Number(excessQty.toFixed(2)),
@@ -104,8 +294,7 @@ export function calculateExcessStock(
   }
 
   const targetStockQty = Number((avgDailyConsumption * targetDays).toFixed(2));
-  const excessQty = Math.max(0, item.currentStock - targetStockQty);
-  const rate = item.averageStockRate || item.lastPurchaseRate || 0;
+  const excessQty = Math.max(0, availableStock - targetStockQty);
   const excessValue = Number((excessQty * rate).toFixed(2));
 
   return {
@@ -128,16 +317,17 @@ export function calculate15DayPurchaseRequirement(
   estimatedAmount: number;
   reason: string;
 } {
-  const rate = item.averageStockRate || item.lastPurchaseRate || 0;
+  const availableStock = getAuthoritativeAvailableStock(item);
+  const rate = getCurrentItemValuationRate(item);
 
   if (!avgDailyConsumption || avgDailyConsumption <= 0) {
-    if (item.minimumStock && item.currentStock < item.minimumStock) {
+    if (item.minimumStock && availableStock < item.minimumStock) {
       const target = item.maximumStock || item.minimumStock * 2;
-      const qty = Math.max(0, target - item.currentStock);
+      const qty = Math.max(0, target - availableStock);
       return {
         recommendedQty: Number(qty.toFixed(2)),
         estimatedAmount: Number((qty * rate).toFixed(2)),
-        reason: `Current stock (${item.currentStock} ${item.unit}) is below minimum threshold (${item.minimumStock} ${item.unit}).`,
+        reason: `Current stock (${availableStock} ${item.unit}) is below minimum threshold (${item.minimumStock} ${item.unit}).`,
       };
     }
     return {
@@ -149,20 +339,20 @@ export function calculate15DayPurchaseRequirement(
 
   const targetDays = item.targetStockDays || 5;
   const neededForCycle = avgDailyConsumption * Math.max(15, targetDays);
-  const requiredPurchase = Math.max(0, neededForCycle - item.currentStock);
+  const requiredPurchase = Math.max(0, neededForCycle - availableStock);
 
   if (requiredPurchase <= 0) {
     return {
       recommendedQty: 0,
       estimatedAmount: 0,
-      reason: `Current stock is already sufficient for ${((item.currentStock / avgDailyConsumption) || 0).toFixed(1)} days.`,
+      reason: `Current stock is already sufficient for ${((availableStock / avgDailyConsumption) || 0).toFixed(1)} days.`,
     };
   }
 
   return {
     recommendedQty: Number(requiredPurchase.toFixed(2)),
     estimatedAmount: Number((requiredPurchase * rate).toFixed(2)),
-    reason: `Projected 15-day need: ${neededForCycle.toFixed(1)} ${item.unit}, current stock: ${item.currentStock} ${item.unit}.`,
+    reason: `Projected 15-day need: ${neededForCycle.toFixed(1)} ${item.unit}, current stock: ${availableStock} ${item.unit}.`,
   };
 }
 
@@ -413,7 +603,7 @@ export function getInventoryStockStatus(
   item: Pick<Item, 'currentStock' | 'minimumStock' | 'reorderLevel' | 'status'>,
   isExcess: boolean = false
 ): InventoryStockStatusInfo {
-  const currentStock = Number(item.currentStock) || 0;
+  const currentStock = getAuthoritativeAvailableStock(item);
   const minThreshold =
     Number(item.minimumStock) > 0
       ? Number(item.minimumStock)

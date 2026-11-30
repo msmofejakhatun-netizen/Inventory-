@@ -1,4 +1,5 @@
 import { Issue, IssueSession, Item, UserRole } from '../types';
+import { getAuthoritativeAverageRate } from '../services/calculations';
 
 export type IssueDateFilterPreset = 'TODAY' | 'YESTERDAY' | 'LAST_7_DAYS' | 'CUSTOM';
 
@@ -66,9 +67,10 @@ export function formatQty(val: number): string {
   return Number.isInteger(rounded) ? String(rounded) : String(rounded);
 }
 
-export function getEffectiveItemWacRate(item: Pick<Item, 'averageStockRate' | 'lastPurchaseRate'>): number {
-  const rate = Number(item.averageStockRate || item.lastPurchaseRate || 0);
-  return Number.isFinite(rate) && rate >= 0 ? rate : 0;
+export function getEffectiveItemWacRate(
+  item: Pick<Item, 'averageStockRate' | 'lastPurchaseRate' | 'currentItemRate'>
+): number {
+  return getAuthoritativeAverageRate(item);
 }
 
 /**

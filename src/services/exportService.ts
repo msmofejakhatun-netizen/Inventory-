@@ -1,6 +1,9 @@
 import jsPDF from 'jspdf';
 import { Item, Purchase, PurchaseOrder, StockCount } from '../types';
-import { getInventoryStockStatus } from './calculations';
+import {
+  calculateItemInventoryValuation,
+  getInventoryStockStatus,
+} from './calculations';
 import {
   A4_LAYOUT,
   PdfHeaderOptions,
@@ -235,11 +238,17 @@ export function buildCurrentStockInventoryPdf(options: CurrentStockPdfOptions): 
 
   const doc = createA4PdfDocument('portrait');
 
-  // Compute unified status for every row using the shared source-of-truth helper
-  const enriched = items.map((entry) => ({
-    ...entry,
-    statusInfo: getInventoryStockStatus(entry.item, Boolean(entry.isExcess)),
-  }));
+  // Compute unified status & authoritative valuation for every row using the shared source-of-truth helpers
+  const enriched = items.map((entry) => {
+    const valuation = calculateItemInventoryValuation(entry.item);
+    return {
+      ...entry,
+      availableStock: valuation.availableStock,
+      valuationRate: valuation.valuationRate,
+      resolvedStockValue: valuation.stockValue,
+      statusInfo: getInventoryStockStatus(entry.item, Boolean(entry.isExcess)),
+    };
+  });
 
   let activeSkusCount = 0;
   let totalInventoryValue = 0;
@@ -248,7 +257,7 @@ export function buildCurrentStockInventoryPdf(options: CurrentStockPdfOptions): 
   let inStockCount = 0;
 
   enriched.forEach((entry) => {
-    totalInventoryValue += Number(entry.stockValue) || 0;
+    totalInventoryValue = Number((totalInventoryValue + entry.resolvedStockValue).toFixed(2));
     if (entry.statusInfo.code !== 'INACTIVE') {
       activeSkusCount += 1;
     }
@@ -299,7 +308,7 @@ export function buildCurrentStockInventoryPdf(options: CurrentStockPdfOptions): 
     { header: 'Department', weight: 21.5, align: 'left' },
     { header: 'Current\nStock', weight: 14.5, align: 'right', isBold: true },
     { header: 'Min /\nReorder', weight: 13.5, align: 'right' },
-    { header: 'Avg Rate\n(WAC)', weight: 16.0, align: 'right' },
+    { header: 'Current\nRate', weight: 16.0, align: 'right' },
     { header: 'Stock\nValue', weight: 19.5, align: 'right', isBold: true },
     { header: 'Days\nStock', weight: 11.0, align: 'right' },
     { header: 'Stock\nStatus', weight: 20.5, align: 'center', isStatusBadge: true },
@@ -310,7 +319,7 @@ export function buildCurrentStockInventoryPdf(options: CurrentStockPdfOptions): 
     const minThreshold = entry.statusInfo.minThreshold;
     const minDisplay =
       minThreshold > 0 ? `${formatQuantityClean(minThreshold)} ${unit}` : 'Not Set';
-    const avgRate = entry.item.averageStockRate || entry.item.lastPurchaseRate || 0;
+    const currentRate = entry.valuationRate;
     const daysDisplay =
       entry.stockDaysLabel ||
       (entry.daysOfStock === undefined
@@ -324,10 +333,10 @@ export function buildCurrentStockInventoryPdf(options: CurrentStockPdfOptions): 
       entry.item.name,
       entry.categoryName || entry.item.category || 'Uncategorized',
       entry.departmentName || entry.item.departmentName || 'General Store',
-      `${formatQuantityClean(entry.item.currentStock)} ${unit}`,
+      `${formatQuantityClean(entry.availableStock)} ${unit}`,
       minDisplay,
-      formatInrAmount(avgRate, currencySymbol),
-      formatInrAmount(entry.stockValue || 0, currencySymbol),
+      formatInrAmount(currentRate, currencySymbol),
+      formatInrAmount(entry.resolvedStockValue, currencySymbol),
       daysDisplay,
       entry.statusInfo.pdfLabel,
     ];

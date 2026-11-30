@@ -15,7 +15,10 @@ import { collection, onSnapshot, query, orderBy } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
 import { Item, Purchase, Issue, Wastage, Department } from '../types';
-import { calculateWhereDidMyMoneyGo } from '../services/calculations';
+import {
+  calculateTotalInventoryValue,
+  calculateWhereDidMyMoneyGo,
+} from '../services/calculations';
 import { exportToCsv, exportToPdf } from '../services/exportService';
 import { Badge } from '../components/common/Badge';
 
@@ -35,12 +38,30 @@ export const WhereDidMoneyGoView: React.FC = () => {
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
   useEffect(() => {
-    if (!activeRestaurantId) return;
+    setItems([]);
+    setPurchases([]);
+    setIssues([]);
+    setWastages([]);
+    setDepartments([]);
 
-    const unsubItems = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'items'), (snap) => {
-      setItems(snap.docs.map((d) => d.data() as Item));
+    if (!activeRestaurantId) {
       setLoading(false);
-    });
+      return;
+    }
+
+    setLoading(true);
+
+    const unsubItems = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'items'),
+      (snap) => {
+        setItems(snap.docs.map((d) => ({ ...(d.data() as Item), id: d.id })));
+        setLoading(false);
+      },
+      (err) => {
+        console.error('Failed to subscribe to reconciliation items:', err);
+        setLoading(false);
+      }
+    );
 
     const unsubPurchases = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'purchases'), orderBy('createdAt', 'desc')),
@@ -117,12 +138,8 @@ export const WhereDidMoneyGoView: React.FC = () => {
   );
 
   const closingStockValue = useMemo(
-    () =>
-      items.reduce(
-        (sum, i) => sum + (Number(i.currentStock) || 0) * (Number(i.averageStockRate) || Number(i.lastPurchaseRate) || 0),
-        0
-      ),
-    [items]
+    () => calculateTotalInventoryValue(items, activeRestaurantId),
+    [items, activeRestaurantId]
   );
 
   const totalWastageValue = useMemo(

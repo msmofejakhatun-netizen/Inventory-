@@ -21,8 +21,8 @@ import {
   collection,
   onSnapshot,
   doc,
+  getDoc,
   setDoc,
-  updateDoc,
   writeBatch,
   query,
   orderBy,
@@ -32,7 +32,12 @@ import { db } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
 import { Item, Department, Vendor, Issue, StockCount } from '../types';
 import {
-  calculateStockValue,
+  calculateItemInventoryValuation,
+  calculateValuationRevaluationPreview,
+  getAuthoritativeAvailableStock,
+  getAuthoritativeAverageRate,
+  getCurrentItemValuationRate,
+  hasRateDivergence,
   calculateAverageDailyConsumption,
   calculateStockDays,
   calculateExcessStock,
@@ -47,6 +52,7 @@ import {
   deleteInventoryItemSafely,
   bulkDeleteInventoryItemsSafely,
   BulkItemDeleteResult,
+  executeItemMasterRateUpdateTransaction,
 } from '../services/restaurantService';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
@@ -103,8 +109,8 @@ export const StockView: React.FC = () => {
   const [stockAdjustments, setStockAdjustments] = useState<StockCount[]>([]);
   const [adjustmentHistorySearch, setAdjustmentHistorySearch] = useState('');
 
-  // View Item Modal
-  const [viewingItem, setViewingItem] = useState<(Item & { stockValue: number; stockDaysLabel: string; statusType: string }) | null>(null);
+  // View Item Modal (tracks item ID so modal always renders live authoritative state)
+  const [viewingItemId, setViewingItemId] = useState<string | null>(null);
 
   // Action Menu Popover (fixed positioning avoids overflow-hidden/overflow-x-auto clipping)
   const [openMenu, setOpenMenu] = useState<{ itemId: string; top: number; right: number; openUp: boolean } | null>(null);
@@ -133,6 +139,7 @@ export const StockView: React.FC = () => {
   const [departmentId, setDepartmentId] = useState('');
   const [primaryVendorId, setPrimaryVendorId] = useState('');
   const [currentItemRateInput, setCurrentItemRateInput] = useState<string>('0');
+  const [isSavingItem, setIsSavingItem] = useState<boolean>(false);
   const [itemFormError, setItemFormError] = useState<string | null>(null);
   const [minimumStock, setMinimumStock] = useState(5);
   const [maximumStock, setMaximumStock] = useState(25);
@@ -150,8 +157,17 @@ export const StockView: React.FC = () => {
 
   const getEffectiveCurrentRate = (item: Item): number => getEffectiveCurrentItemRate(item);
 
-  // Reset selection and notice when switching restaurants
+  // Reset selection, filters, modals, and stale snapshot state when switching restaurants
   useEffect(() => {
+    setItems([]);
+    setLoading(Boolean(activeRestaurantId));
+    setSelectedDept('ALL');
+    setSelectedStatus('ALL');
+    setSearchQuery('');
+    setViewingItemId(null);
+    setEditingItem(null);
+    setIsItemModalOpen(false);
+    setIsSavingItem(false);
     setSelectedItemIds(new Set());
     setOpenMenu(null);
     setDeleteNotice(null);
@@ -161,29 +177,73 @@ export const StockView: React.FC = () => {
   }, [activeRestaurantId]);
 
   useEffect(() => {
-    if (!activeRestaurantId) return;
+    setItems([]);
+    setDepartments([]);
+    setVendors([]);
+    setIssues([]);
+    setStockAdjustments([]);
+    setLoading(true);
 
-    const unsubItems = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'items'), (snap) => {
-      setItems(
-        snap.docs.map((d) => {
-          const data = d.data() as Item;
-          return { ...data, id: data.id || d.id };
-        })
-      );
+    if (!activeRestaurantId) {
       setLoading(false);
-    });
+      return;
+    }
 
-    const unsubDepts = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'departments'), (snap) => {
-      setDepartments(snap.docs.map((d) => d.data() as Department));
-    });
+    const unsubItems = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'items'),
+      (snap) => {
+        setItems(
+          snap.docs.map((d) => {
+            const data = d.data() as Item;
+            return { ...data, id: d.id };
+          })
+        );
+        setLoading(false);
+      },
+      (err) => {
+        console.error('Failed to subscribe to inventory items:', err);
+        setLoading(false);
+      }
+    );
 
-    const unsubVendors = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'vendors'), (snap) => {
-      setVendors(snap.docs.map((d) => d.data() as Vendor));
-    });
+    const unsubDepts = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'departments'),
+      (snap) => {
+        setDepartments(
+          snap.docs.map((d) => {
+            const data = d.data() as Department;
+            return { ...data, id: d.id };
+          })
+        );
+      },
+      (err) => console.error('Failed to subscribe to departments:', err)
+    );
 
-    const unsubIssues = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'issues'), (snap) => {
-      setIssues(snap.docs.map((d) => d.data() as Issue));
-    });
+    const unsubVendors = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'vendors'),
+      (snap) => {
+        setVendors(
+          snap.docs.map((d) => {
+            const data = d.data() as Vendor;
+            return { ...data, id: d.id };
+          })
+        );
+      },
+      (err) => console.error('Failed to subscribe to vendors:', err)
+    );
+
+    const unsubIssues = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'issues'),
+      (snap) => {
+        setIssues(
+          snap.docs.map((d) => {
+            const data = d.data() as Issue;
+            return { ...data, id: d.id };
+          })
+        );
+      },
+      (err) => console.error('Failed to subscribe to issues:', err)
+    );
 
     let unsubStockCounts: (() => void) | undefined;
     if (canAdjustStock) {
@@ -194,8 +254,14 @@ export const StockView: React.FC = () => {
           limit(50)
         ),
         (snap) => {
-          setStockAdjustments(snap.docs.map((d) => d.data() as StockCount));
-        }
+          setStockAdjustments(
+            snap.docs.map((d) => {
+              const data = d.data() as StockCount;
+              return { ...data, id: d.id };
+            })
+          );
+        },
+        (err) => console.error('Failed to subscribe to stock adjustment history:', err)
       );
     } else {
       setStockAdjustments([]);
@@ -209,6 +275,28 @@ export const StockView: React.FC = () => {
       if (unsubStockCounts) unsubStockCounts();
     };
   }, [activeRestaurantId, canAdjustStock]);
+
+  /**
+   * Immediately fetches the freshly committed authoritative item record from Firestore
+   * and merges it into local state so STOCK, AVG RATE, and VALUE refresh with zero stale lag.
+   */
+  const refreshAuthoritativeItem = async (itemId: string) => {
+    if (!activeRestaurantId || !itemId) return;
+    try {
+      const snap = await getDoc(doc(db, 'restaurants', activeRestaurantId, 'items', itemId));
+      if (!snap.exists()) return;
+      const freshItem: Item = { ...(snap.data() as Item), id: snap.id };
+      setItems((prev) => {
+        const idx = prev.findIndex((entry) => entry.id === freshItem.id);
+        if (idx === -1) return [...prev, freshItem];
+        const next = [...prev];
+        next[idx] = freshItem;
+        return next;
+      });
+    } catch (err) {
+      console.error('Failed to refresh updated inventory item:', err);
+    }
+  };
 
   const liveAdjustingItem = useMemo(
     () => (adjustingStockItemId ? items.find((i) => i.id === adjustingStockItemId) || null : null),
@@ -234,6 +322,7 @@ export const StockView: React.FC = () => {
   };
 
   const handleStockAdjustmentSuccess = (result: StockAdjustmentSuccessPayload) => {
+    void refreshAuthoritativeItem(result.itemId);
     const signedDiff = formatSignedStockDifference(result.difference);
     setSaveSuccessNotice(
       `Stock updated for ${result.itemName}: ${formatStockQuantity(result.previousStock)} ${result.unit} → ${formatStockQuantity(result.newStock)} ${result.unit} (${signedDiff} ${result.unit}). Reason: ${result.reason}`
@@ -272,18 +361,26 @@ export const StockView: React.FC = () => {
     [items]
   );
 
-  // Filtered List with Metrics
+  // Filtered List with Authoritative Inventory Metrics
   const processedItems = useMemo(() => {
     return items.map((item) => {
-      const value = calculateStockValue(item.currentStock, item.averageStockRate || item.lastPurchaseRate || 0);
+      const { availableStock, currentItemRate, averageRate, valuationRate, stockValue } =
+        calculateItemInventoryValuation(item);
+      const effectiveCurrentRate = currentItemRate;
+      const hasRateDifference = hasRateDivergence(valuationRate, averageRate);
       const { avgDailyQty, hasData } = calculateAverageDailyConsumption(issues, item.id, 14);
-      const stockDaysObj = calculateStockDays(item.currentStock, avgDailyQty);
+      const stockDaysObj = calculateStockDays(availableStock, avgDailyQty);
       const excessObj = calculateExcessStock(item, avgDailyQty);
       const stockStatus = getInventoryStockStatus(item, excessObj.isExcess);
 
       return {
         ...item,
-        stockValue: value,
+        availableStock,
+        valuationRate,
+        effectiveAverageRate: averageRate,
+        effectiveCurrentRate,
+        hasRateDifference,
+        stockValue,
         avgDailyQty,
         hasConsumptionData: hasData,
         stockDaysValue: stockDaysObj.days,
@@ -296,18 +393,59 @@ export const StockView: React.FC = () => {
     });
   }, [items, issues]);
 
+  const liveViewingItem = useMemo(
+    () => (viewingItemId ? processedItems.find((i) => i.id === viewingItemId) || null : null),
+    [viewingItemId, processedItems]
+  );
+
+  const liveEditingItem = useMemo(
+    () => (editingItem ? processedItems.find((i) => i.id === editingItem.id) || editingItem : null),
+    [editingItem, processedItems]
+  );
+
+  const editValuationPreview = useMemo(() => {
+    if (!liveEditingItem) return null;
+    const trimmed = String(currentItemRateInput).trim();
+    const parsed = trimmed === '' ? NaN : Number(trimmed);
+    const liveValuationRate = getCurrentItemValuationRate(liveEditingItem);
+    const liveStock = getAuthoritativeAvailableStock(liveEditingItem);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      return calculateValuationRevaluationPreview({
+        availableStock: liveStock,
+        currentAverageRate: liveValuationRate,
+        newAverageRate: liveValuationRate,
+      });
+    }
+    return calculateValuationRevaluationPreview({
+      availableStock: liveStock,
+      currentAverageRate: liveValuationRate,
+      newAverageRate: parsed,
+    });
+  }, [liveEditingItem, currentItemRateInput]);
+
   const filteredItems = useMemo(() => {
+    const queryLower = searchQuery.trim().toLowerCase();
+    const selectedDeptObj =
+      selectedDept === 'ALL' ? null : departments.find((d) => d.id === selectedDept) || null;
+    const selectedDeptNameLower = (selectedDeptObj?.name || '').trim().toLowerCase();
+
     return processedItems.filter((item) => {
       const isArchived = item.status === 'inactive';
       if (!showArchived && isArchived) return false;
       const matchSearch =
-        item.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        item.category.toLowerCase().includes(searchQuery.toLowerCase());
-      const matchDept = selectedDept === 'ALL' || item.departmentId === selectedDept;
+        !queryLower ||
+        (item.name || '').toLowerCase().includes(queryLower) ||
+        (item.category || '').toLowerCase().includes(queryLower);
+      const matchDept =
+        selectedDept === 'ALL' ||
+        item.departmentId === selectedDept ||
+        (!item.departmentId &&
+          Boolean(selectedDeptNameLower) &&
+          (item.departmentName || '').trim().toLowerCase() === selectedDeptNameLower);
       const matchStatus = selectedStatus === 'ALL' || item.statusType === selectedStatus;
       return matchSearch && matchDept && matchStatus;
     });
-  }, [processedItems, showArchived, searchQuery, selectedDept, selectedStatus]);
+  }, [processedItems, departments, showArchived, searchQuery, selectedDept, selectedStatus]);
 
   // Selectable items are active (non-archived) visible items
   const selectableVisibleItems = useMemo(
@@ -405,6 +543,12 @@ export const StockView: React.FC = () => {
     });
   };
 
+  const closeItemModal = () => {
+    if (isSavingItem) return;
+    setIsItemModalOpen(false);
+    setItemFormError(null);
+  };
+
   const openAddModal = () => {
     setEditingItem(null);
     setName('');
@@ -435,8 +579,8 @@ export const StockView: React.FC = () => {
     setMinimumStock(item.minimumStock || 0);
     setMaximumStock(item.maximumStock || 0);
     setTargetStockDays(item.targetStockDays || 5);
-    setOpeningStock(item.currentStock || 0);
-    setOpeningRate(item.averageStockRate || item.lastPurchaseRate || 0);
+    setOpeningStock(getAuthoritativeAvailableStock(item));
+    setOpeningRate(getAuthoritativeAverageRate(item));
     setTaxPercent(item.taxPercent || 0);
     setIsItemModalOpen(true);
   };
@@ -445,10 +589,6 @@ export const StockView: React.FC = () => {
     e.preventDefault();
     if (!activeRestaurantId || !name.trim()) return;
     setItemFormError(null);
-
-    const deptObj = departments.find((d) => d.id === departmentId);
-    const vendorObj = vendors.find((v) => v.id === primaryVendorId);
-    const now = new Date().toISOString();
 
     if (editingItem) {
       if (!canManageInventory) {
@@ -464,11 +604,13 @@ export const StockView: React.FC = () => {
       }
 
       const roundedCurrentRate = Number(parsedRate.toFixed(2));
+      const deptObj = departments.find((d) => d.id === departmentId);
+      const vendorObj = vendors.find((v) => v.id === primaryVendorId);
 
+      setIsSavingItem(true);
       try {
-        const itemRef = doc(db, 'restaurants', activeRestaurantId, 'items', editingItem.id);
-        // Save updated item master fields and currentItemRate ONLY (never directly alter WAC averageStockRate, lastPurchaseRate, or currentStock)
-        await updateDoc(itemRef, {
+        const result = await executeItemMasterRateUpdateTransaction(activeRestaurantId, {
+          itemId: editingItem.id,
           name: name.trim(),
           category,
           unit,
@@ -481,54 +623,87 @@ export const StockView: React.FC = () => {
           maximumStock: Number(maximumStock),
           targetStockDays: Number(targetStockDays),
           taxPercent: Number(taxPercent),
-          updatedAt: now,
+          currencySymbol,
+          actorUid: user?.uid || 'system',
+          actorName: userProfile?.name || user?.displayName || 'Authorized User',
+          actorRole: activeRole,
         });
 
+        // Immediately merge authoritative committed item into local state to prevent any stale render frame
+        setItems((prev) => {
+          const idx = prev.findIndex((entry) => entry.id === result.item.id);
+          if (idx === -1) return [...prev, result.item];
+          const next = [...prev];
+          next[idx] = result.item;
+          return next;
+        });
+        void refreshAuthoritativeItem(editingItem.id);
+
         setSaveSuccessNotice(
-          `Saved changes for "${name.trim()}". Current Item Rate updated to ${currencySymbol}${roundedCurrentRate.toFixed(2)} / ${unit}.`
+          `Saved "${name.trim()}". Current Item Rate & Avg Rate (WAC) updated to ${currencySymbol}${result.newAverageRate.toFixed(
+            2
+          )} / ${unit}. Stock Value: ${currencySymbol}${result.newStockValue.toFixed(2)} (${formatStockQuantity(
+            result.availableStock
+          )} ${unit}).`
         );
         setIsItemModalOpen(false);
       } catch (err: any) {
         setItemFormError(err?.message || 'Unable to save item changes. Please check your permissions and try again.');
+      } finally {
+        setIsSavingItem(false);
       }
-    } else {
-      const parsedOpeningRate = Number(openingRate);
-      if (!Number.isFinite(parsedOpeningRate) || parsedOpeningRate < 0) {
-        setItemFormError('Opening rate cannot be negative.');
-        return;
-      }
-      const roundedOpeningRate = Number(parsedOpeningRate.toFixed(2));
+      return;
+    }
 
-      try {
-        const itemRef = doc(collection(db, 'restaurants', activeRestaurantId, 'items'));
-        const newItem: Item = {
-          id: itemRef.id,
-          name: name.trim(),
-          category,
-          unit,
-          departmentId: departmentId || '',
-          departmentName: deptObj?.name || '',
-          primaryVendorId: primaryVendorId || '',
-          primaryVendorName: vendorObj?.name || '',
-          currentStock: Number(openingStock),
-          minimumStock: Number(minimumStock),
-          maximumStock: Number(maximumStock),
-          targetStockDays: Number(targetStockDays),
-          currentItemRate: roundedOpeningRate,
-          lastPurchaseRate: roundedOpeningRate,
-          averageStockRate: roundedOpeningRate,
-          taxPercent: Number(taxPercent),
-          reorderLevel: Number(minimumStock),
-          status: 'active',
-          restaurantId: activeRestaurantId,
-          updatedAt: now,
-        };
-        await setDoc(itemRef, newItem);
-        setSaveSuccessNotice(`Created item "${name.trim()}" (${currencySymbol}${roundedOpeningRate.toFixed(2)} / ${unit}).`);
-        setIsItemModalOpen(false);
-      } catch (err: any) {
-        setItemFormError(err?.message || 'Unable to create item. Please try again.');
-      }
+    const deptObj = departments.find((d) => d.id === departmentId);
+    const vendorObj = vendors.find((v) => v.id === primaryVendorId);
+    const now = new Date().toISOString();
+
+    const parsedOpeningRate = Number(openingRate);
+    if (!Number.isFinite(parsedOpeningRate) || parsedOpeningRate < 0) {
+      setItemFormError('Opening rate cannot be negative.');
+      return;
+    }
+    const parsedOpeningStock = Number(openingStock);
+    if (!Number.isFinite(parsedOpeningStock) || parsedOpeningStock < 0) {
+      setItemFormError('Opening stock cannot be negative.');
+      return;
+    }
+    const roundedOpeningRate = Number(parsedOpeningRate.toFixed(2));
+    const roundedOpeningStock = Number(parsedOpeningStock.toFixed(2));
+
+    setIsSavingItem(true);
+    try {
+      const itemRef = doc(collection(db, 'restaurants', activeRestaurantId, 'items'));
+      const newItem: Item = {
+        id: itemRef.id,
+        name: name.trim(),
+        category,
+        unit,
+        departmentId: departmentId || '',
+        departmentName: deptObj?.name || '',
+        primaryVendorId: primaryVendorId || '',
+        primaryVendorName: vendorObj?.name || '',
+        currentStock: roundedOpeningStock,
+        minimumStock: Number(minimumStock),
+        maximumStock: Number(maximumStock),
+        targetStockDays: Number(targetStockDays),
+        currentItemRate: roundedOpeningRate,
+        lastPurchaseRate: roundedOpeningRate,
+        averageStockRate: roundedOpeningRate,
+        taxPercent: Number(taxPercent),
+        reorderLevel: Number(minimumStock),
+        status: 'active',
+        restaurantId: activeRestaurantId,
+        updatedAt: now,
+      };
+      await setDoc(itemRef, newItem);
+      setSaveSuccessNotice(`Created item "${name.trim()}" (${currencySymbol}${roundedOpeningRate.toFixed(2)} / ${unit}).`);
+      setIsItemModalOpen(false);
+    } catch (err: any) {
+      setItemFormError(err?.message || 'Unable to create item. Please try again.');
+    } finally {
+      setIsSavingItem(false);
     }
   };
 
@@ -707,10 +882,10 @@ export const StockView: React.FC = () => {
             name: itemName,
             category: itemCat || 'General',
             unit: normalizeImportedUnit(itemUnit),
-            currentStock: Number(currentQty) || 0,
-            currentItemRate: Number(avgRate) || 0,
-            averageStockRate: Number(avgRate) || 0,
-            lastPurchaseRate: Number(avgRate) || 0,
+            currentStock: Number(Math.max(0, Number(currentQty) || 0).toFixed(2)),
+            currentItemRate: Number(Math.max(0, Number(avgRate) || 0).toFixed(2)),
+            averageStockRate: Number(Math.max(0, Number(avgRate) || 0).toFixed(2)),
+            lastPurchaseRate: Number(Math.max(0, Number(avgRate) || 0).toFixed(2)),
             minimumStock: Number(minStock) || 5,
             maximumStock: (Number(minStock) || 5) * 4,
             targetStockDays: Number(targetDays) || 5,
@@ -745,7 +920,8 @@ export const StockView: React.FC = () => {
       'Unit',
       'Current Stock',
       'Min / Reorder Level',
-      'Avg Rate',
+      'Current Item Rate (Default Purchase)',
+      'Avg Rate (WAC)',
       'Stock Value',
       'Stock Days',
       'Stock Status',
@@ -755,9 +931,10 @@ export const StockView: React.FC = () => {
       i.category,
       i.departmentName || 'General Store',
       i.unit,
-      i.currentStock,
+      i.availableStock,
       i.stockStatus.minThreshold > 0 ? i.stockStatus.minThreshold : 'Not Set',
-      i.averageStockRate || i.lastPurchaseRate,
+      i.effectiveCurrentRate,
+      i.effectiveAverageRate,
       i.stockValue,
       i.stockDaysLabel,
       i.stockStatus.pdfLabel,
@@ -833,7 +1010,7 @@ export const StockView: React.FC = () => {
             )}
           </div>
           <p className="text-xs text-stone-500 mt-1">
-            Real-time stock ledger calculated using Weighted Average Costing and daily consumption rates.
+            Real-time stock ledger valued using Current Item Rate and daily consumption rates.
           </p>
         </div>
 
@@ -1063,7 +1240,7 @@ export const StockView: React.FC = () => {
                 <th className="py-3 px-4">Category</th>
                 <th className="py-3 px-4">Department</th>
                 <th className="py-3 px-4 text-right">Current Stock</th>
-                <th className="py-3 px-4 text-right">Avg Rate</th>
+                <th className="py-3 px-4 text-right">Current Rate</th>
                 <th className="py-3 px-4 text-right">Stock Value</th>
                 <th className="py-3 px-4">Stock Days</th>
                 <th className="py-3 px-4">Status</th>
@@ -1124,12 +1301,23 @@ export const StockView: React.FC = () => {
                       </td>
                       <td className="py-3 px-4 text-stone-500">{item.departmentName || 'General Store'}</td>
                       <td className="py-3 px-4 text-right font-bold text-stone-900">
-                        {item.currentStock}{' '}
+                        {formatStockQuantity(item.availableStock)}{' '}
                         <span className="text-[11px] font-normal text-stone-500">{item.unit}</span>
                       </td>
                       <td className="py-3 px-4 text-right font-medium text-stone-700">
-                        {currencySymbol}
-                        {(item.averageStockRate || item.lastPurchaseRate || 0).toFixed(2)}
+                        <div title="Current Item Rate used for Current Stock Valuation">
+                          {currencySymbol}
+                          {item.valuationRate.toFixed(2)}
+                        </div>
+                        {item.hasRateDifference && item.effectiveAverageRate > 0 && (
+                          <div
+                            className="text-[10px] font-medium text-stone-400 mt-0.5"
+                            title="Historical Weighted Average Cost (WAC) from prior purchases"
+                          >
+                            WAC: {currencySymbol}
+                            {item.effectiveAverageRate.toFixed(2)}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-right font-bold text-stone-900">
                         {currencySymbol}
@@ -1294,15 +1482,21 @@ export const StockView: React.FC = () => {
                   <div>
                     <span className="text-[10px] text-stone-400 uppercase block">Stock</span>
                     <span className="font-bold text-stone-900">
-                      {item.currentStock} {item.unit}
+                      {formatStockQuantity(item.availableStock)} {item.unit}
                     </span>
                   </div>
                   <div>
-                    <span className="text-[10px] text-stone-400 uppercase block">Avg Rate</span>
-                    <span className="font-semibold text-stone-700">
+                    <span className="text-[10px] text-stone-400 uppercase block">Current Rate</span>
+                    <span className="font-semibold text-stone-700 block">
                       {currencySymbol}
-                      {(item.averageStockRate || item.lastPurchaseRate || 0).toFixed(2)}
+                      {item.valuationRate.toFixed(2)}
                     </span>
+                    {item.hasRateDifference && item.effectiveAverageRate > 0 && (
+                      <span className="text-[10px] font-medium text-stone-400 block mt-0.5">
+                        WAC: {currencySymbol}
+                        {item.effectiveAverageRate.toFixed(2)}
+                      </span>
+                    )}
                   </div>
                   <div className="text-right">
                     <span className="text-[10px] text-stone-400 uppercase block">Value</span>
@@ -1552,7 +1746,7 @@ export const StockView: React.FC = () => {
             id={`action-view-item-${openMenuItem.id}`}
             type="button"
             onClick={() => {
-              setViewingItem(openMenuItem);
+              setViewingItemId(openMenuItem.id);
               setOpenMenu(null);
             }}
             className="w-full text-left px-3 py-2 text-stone-700 hover:bg-stone-50 flex items-center gap-2 font-medium"
@@ -1612,15 +1806,14 @@ export const StockView: React.FC = () => {
 
       {/* View Item Details Modal */}
       <Modal
-        isOpen={Boolean(viewingItem)}
-        onClose={() => setViewingItem(null)}
-        title={viewingItem?.name || 'Item Details'}
+        isOpen={Boolean(liveViewingItem)}
+        onClose={() => setViewingItemId(null)}
+        title={liveViewingItem?.name || 'Item Details'}
         subtitle="Inventory Master Specification"
         maxWidth="md"
       >
-        {viewingItem && (() => {
-          const liveViewingItem = processedItems.find((i) => i.id === viewingItem.id) || viewingItem;
-          const effectiveRate = getEffectiveCurrentRate(liveViewingItem);
+        {liveViewingItem && (() => {
+          const effectiveRate = liveViewingItem.valuationRate;
           const hasPreviousPurchaseRate = Number(liveViewingItem.lastPurchaseRate) > 0;
           return (
             <div className="space-y-4 text-xs">
@@ -1641,43 +1834,61 @@ export const StockView: React.FC = () => {
                   <span className="text-[10px] uppercase font-semibold text-stone-400 block">Primary Vendor</span>
                   <p className="text-stone-700 mt-0.5">{liveViewingItem.primaryVendorName || 'Not assigned'}</p>
                 </div>
-                <div className="col-span-2 p-2.5 rounded-lg bg-white border border-stone-200 flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <span className="text-[10px] uppercase font-bold text-stone-500 block">
-                      Current Item Rate ({currencySymbol})
-                    </span>
-                    <p className="text-sm font-bold text-stone-900 mt-0.5 font-mono">
-                      {currencySymbol}
-                      {effectiveRate.toFixed(2)} / {liveViewingItem.unit}
-                    </p>
-                  </div>
-                  {hasPreviousPurchaseRate && (
-                    <div className="text-right">
-                      <span className="text-[11px] font-semibold text-stone-600 bg-stone-100 px-2.5 py-1 rounded-md border border-stone-200 inline-block">
-                        Last Purchase Rate: {currencySymbol}
-                        {Number(liveViewingItem.lastPurchaseRate).toFixed(2)}
+                <div className="col-span-2 p-2.5 rounded-lg bg-white border border-stone-200 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="text-[10px] uppercase font-bold text-stone-500 block">
+                        Current Item Rate (Valuation &amp; Default Purchase)
                       </span>
+                      <p className="text-sm font-bold text-stone-900 mt-0.5 font-mono">
+                        {currencySymbol}
+                        {effectiveRate.toFixed(2)} / {liveViewingItem.unit}
+                      </p>
                     </div>
+                    {hasPreviousPurchaseRate && (
+                      <div className="text-right">
+                        <span className="text-[11px] font-semibold text-stone-600 bg-stone-100 px-2.5 py-1 rounded-md border border-stone-200 inline-block">
+                          Last Purchase Rate: {currencySymbol}
+                          {Number(liveViewingItem.lastPurchaseRate).toFixed(2)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                  {liveViewingItem.hasRateDifference && (
+                    <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5 leading-relaxed">
+                      Stock valuation uses Current Item Rate ({currencySymbol}
+                      {effectiveRate.toFixed(2)}/{liveViewingItem.unit}). Historical Avg Rate (WAC) is{' '}
+                      {currencySymbol}
+                      {liveViewingItem.effectiveAverageRate.toFixed(2)}/{liveViewingItem.unit}.
+                    </p>
                   )}
                 </div>
                 <div>
                   <span className="text-[10px] uppercase font-semibold text-stone-400 block">Current Stock</span>
                   <p className="font-bold text-stone-900 mt-0.5">
-                    {liveViewingItem.currentStock} {liveViewingItem.unit}
+                    {formatStockQuantity(liveViewingItem.availableStock)} {liveViewingItem.unit}
                   </p>
                 </div>
                 <div>
-                  <span className="text-[10px] uppercase font-semibold text-stone-400 block">Avg Rate (WAC)</span>
+                  <span className="text-[10px] uppercase font-semibold text-stone-400 block">
+                    Avg Rate (WAC)
+                  </span>
                   <p className="font-semibold text-stone-800 mt-0.5">
                     {currencySymbol}
-                    {(liveViewingItem.averageStockRate || liveViewingItem.lastPurchaseRate || 0).toFixed(2)} / {liveViewingItem.unit}
+                    {liveViewingItem.effectiveAverageRate.toFixed(2)} / {liveViewingItem.unit}
                   </p>
                 </div>
                 <div>
-                  <span className="text-[10px] uppercase font-semibold text-stone-400 block">Stock Value</span>
+                  <span className="text-[10px] uppercase font-semibold text-stone-400 block">
+                    Current Stock Value
+                  </span>
                   <p className="font-bold text-stone-900 mt-0.5">
                     {currencySymbol}
                     {liveViewingItem.stockValue.toFixed(2)}
+                  </p>
+                  <p className="text-[10px] text-stone-400 font-mono">
+                    {formatStockQuantity(liveViewingItem.availableStock)} × {currencySymbol}
+                    {liveViewingItem.valuationRate.toFixed(2)}
                   </p>
                 </div>
                 <div>
@@ -1695,7 +1906,7 @@ export const StockView: React.FC = () => {
                     type="button"
                     onClick={() => {
                       const target = liveViewingItem;
-                      setViewingItem(null);
+                      setViewingItemId(null);
                       handleOpenEditStock(target);
                     }}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#FF5A1F] hover:bg-[#e24c16] text-white font-bold shadow-xs transition-colors"
@@ -1709,7 +1920,7 @@ export const StockView: React.FC = () => {
                     type="button"
                     onClick={() => {
                       const target = liveViewingItem;
-                      setViewingItem(null);
+                      setViewingItemId(null);
                       openEditModal(target);
                     }}
                     className="px-4 py-2 border border-stone-200 hover:bg-stone-50 text-stone-700 rounded-lg font-semibold"
@@ -1719,7 +1930,7 @@ export const StockView: React.FC = () => {
                 )}
                 <button
                   type="button"
-                  onClick={() => setViewingItem(null)}
+                  onClick={() => setViewingItemId(null)}
                   className="px-4 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg font-semibold"
                 >
                   Close
@@ -1865,9 +2076,9 @@ export const StockView: React.FC = () => {
       {/* Add/Edit Modal */}
       <Modal
         isOpen={isItemModalOpen}
-        onClose={() => setIsItemModalOpen(false)}
+        onClose={closeItemModal}
         title={editingItem ? 'Edit Item Master' : 'Add New Inventory Item'}
-        subtitle="Manage item specifications, target stock days, and reorder levels"
+        subtitle="Manage item specifications, rates, target stock days, and reorder levels"
         maxWidth="xl"
       >
         <form onSubmit={handleSaveItem} className="space-y-4">
@@ -1959,8 +2170,8 @@ export const StockView: React.FC = () => {
             </div>
           </div>
 
-          {editingItem && (
-            <div className="p-3.5 bg-stone-50 rounded-xl border border-stone-200 space-y-2">
+          {editingItem && editValuationPreview && (
+            <div className="p-3.5 bg-stone-50 rounded-xl border border-stone-200 space-y-2.5">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
                 <div>
                   <label
@@ -1995,23 +2206,57 @@ export const StockView: React.FC = () => {
                 </div>
 
                 <div className="flex flex-col sm:items-end justify-center gap-1 text-xs">
-                  {Number(editingItem.lastPurchaseRate) > 0 && (
+                  {Number(liveEditingItem?.lastPurchaseRate) > 0 && (
                     <span
                       id="edit-item-last-purchase-rate"
                       className="px-2.5 py-1 rounded-md bg-white border border-stone-200 font-semibold text-stone-700"
                     >
                       Last Purchase Rate: {currencySymbol}
-                      {Number(editingItem.lastPurchaseRate).toFixed(2)}
+                      {Number(liveEditingItem?.lastPurchaseRate).toFixed(2)}
                     </span>
                   )}
-                  <span className="text-[11px] text-stone-500">
-                    Current WAC: {currencySymbol}
-                    {Number(editingItem.averageStockRate || 0).toFixed(2)} / {unit} (protected)
+                  <span className="text-[11px] text-stone-600 font-medium">
+                    Current Rate: {currencySymbol}
+                    {editValuationPreview.previousAverageRate.toFixed(2)} / {unit}
+                  </span>
+                  <span className="text-[11px] text-stone-500 font-mono">
+                    Stock Value: {formatStockQuantity(editValuationPreview.availableStock)} {unit} ×{' '}
+                    {currencySymbol}
+                    {editValuationPreview.previousAverageRate.toFixed(2)} = {currencySymbol}
+                    {editValuationPreview.previousStockValue.toFixed(2)}
                   </span>
                 </div>
               </div>
+
+              {editValuationPreview.hasRateChange && (
+                <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+                  <div>
+                    <span className="text-stone-500 block uppercase text-[10px]">Available Stock</span>
+                    <span className="font-bold text-stone-900 font-mono">
+                      {formatStockQuantity(editValuationPreview.availableStock)} {unit}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-stone-500 block uppercase text-[10px]">Updated Rate (Synced WAC)</span>
+                    <span className="font-bold text-amber-900 font-mono">
+                      {currencySymbol}
+                      {editValuationPreview.previousAverageRate.toFixed(2)} → {currencySymbol}
+                      {editValuationPreview.newAverageRate.toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="sm:text-right">
+                    <span className="text-stone-500 block uppercase text-[10px]">Updated Stock Value</span>
+                    <span className="font-bold text-stone-900 font-mono">
+                      {currencySymbol}
+                      {editValuationPreview.previousStockValue.toFixed(2)} → {currencySymbol}
+                      {editValuationPreview.newStockValue.toFixed(2)}
+                    </span>
+                  </div>
+                </div>
+              )}
+
               <p className="text-[11px] text-stone-500 leading-relaxed">
-                Used as the default purchase rate for Inward Purchase Bills and new Purchase Orders. Updating this rate does not modify existing stock valuation, Weighted Average Cost (WAC), or historical invoices.
+                Saving <strong>Current Item Rate</strong> automatically updates <strong>Avg Rate (WAC)</strong> and recalculates Current Stock Value. <strong>Last Purchase Rate</strong>, historical purchase bills, stock transactions, and vendor balances remain unchanged.
               </p>
             </div>
           )}
@@ -2099,17 +2344,20 @@ export const StockView: React.FC = () => {
           <div className="pt-4 flex justify-end gap-2 border-t border-stone-100">
             <button
               type="button"
-              onClick={() => setIsItemModalOpen(false)}
-              className="px-4 py-2 text-xs font-semibold text-stone-600 hover:text-stone-900"
+              disabled={isSavingItem}
+              onClick={closeItemModal}
+              className="px-4 py-2 text-xs font-semibold text-stone-600 hover:text-stone-900 disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               id="save-item-submit-btn"
               type="submit"
-              className="px-5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg shadow-xs"
+              disabled={isSavingItem}
+              className="inline-flex items-center gap-1.5 px-5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg shadow-xs disabled:opacity-50"
             >
-              {editingItem ? 'Save Changes' : 'Create Item'}
+              {isSavingItem && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>{editingItem ? 'Save Changes' : 'Create Item'}</span>
             </button>
           </div>
         </form>
