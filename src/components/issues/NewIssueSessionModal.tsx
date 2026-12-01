@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -161,6 +162,7 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
   staffMembersRef.current = staffMembers;
   const timezoneRef = useRef(timezone);
   timezoneRef.current = timezone;
+  const workspaceBodyRef = useRef<HTMLDivElement | null>(null);
 
   const clearPendingSaveTimer = useCallback(() => {
     if (saveTimerRef.current !== null) {
@@ -245,15 +247,25 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
     latestDraftPayloadRef.current = draft;
   }, []);
 
-  // Lock body scroll while full-screen workspace is open
+  // Lock background page scroll while full-screen workspace is open
   useEffect(() => {
     if (!isOpen) return;
-    const prevOverflow = document.body.style.overflow;
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
     document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
     return () => {
-      document.body.style.overflow = prevOverflow;
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overflow = prevHtmlOverflow;
     };
   }, [isOpen]);
+
+  // Ensure validation errors are immediately visible on mobile when tapping Confirm while scrolled down
+  useEffect(() => {
+    if (formError && workspaceBodyRef.current) {
+      workspaceBodyRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [formError]);
 
   // Hydrate ONCE per open cycle for (restaurantId, actorUid) — NEVER resets on re-renders/timezone updates
   useEffect(() => {
@@ -834,13 +846,13 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
     ? new Date(lastSavedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     : null;
 
-  return (
+  const modalContent = (
     <div
       id="new-issue-session-modal"
       role="dialog"
       aria-modal="true"
       aria-label="Issue Stock to Kitchen Department"
-      className="fixed inset-0 z-50 w-screen h-screen h-[100dvh] flex flex-col bg-stone-100 overflow-hidden"
+      className="fixed inset-0 z-[80] max-h-dvh flex flex-col bg-stone-100 overflow-hidden"
     >
       {/* Top Sticky Full-Screen Header (Mobile Safe-Area Aware) */}
       <header className="shrink-0 bg-[#0D2149] text-white border-b border-white/10 pt-[env(safe-area-inset-top)] shadow-xs">
@@ -935,8 +947,11 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
       </header>
 
       {/* Scrollable Main Full-Screen Workspace Body */}
-      <div className="flex-1 overflow-y-auto overscroll-contain">
-        <div className="max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-4">
+      <div
+        ref={workspaceBodyRef}
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain"
+      >
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 pt-4 pb-6 sm:py-6 space-y-4">
           {/* Restored Draft Notification Banner */}
           {restoredBannerVisible && (
             <div
@@ -1515,8 +1530,11 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
         </div>
       </div>
 
-      {/* Sticky Bottom Action Bar (Mobile Safe-Area Friendly) */}
-      <footer className="shrink-0 bg-white border-t border-stone-200 px-3 sm:px-6 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] shadow-[0_-4px_16px_rgba(13,33,73,0.06)]">
+      {/* Pinned Bottom Action Bar (Mobile Browser Toolbar & Safe-Area Aware) */}
+      <footer
+        id="issue-session-bottom-bar"
+        className="shrink-0 relative z-20 bg-white border-t border-stone-200 px-3 sm:px-6 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] shadow-[0_-4px_16px_rgba(13,33,73,0.08)]"
+      >
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4">
           <div className="flex items-center justify-between sm:justify-start gap-3 text-[11px] text-stone-600">
             <div className="flex items-center gap-1.5 min-w-0">
@@ -1542,10 +1560,11 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
 
           <div className="flex items-center justify-end gap-2">
             <button
+              id="save-close-issue-session-btn"
               type="button"
               disabled={submitting}
               onClick={handleSafeClose}
-              className="px-4 min-h-[44px] sm:min-h-[40px] py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100 rounded-xl border border-stone-200 disabled:opacity-50 transition-colors"
+              className="shrink-0 whitespace-nowrap px-4 min-h-[44px] sm:min-h-[40px] py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100 rounded-xl border border-stone-200 disabled:opacity-50 transition-colors"
             >
               Save &amp; Close
             </button>
@@ -1559,7 +1578,7 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
                 hasOverStockLine ||
                 !issueDateValidation.valid
               }
-              className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-5 min-h-[44px] sm:min-h-[40px] py-2 rounded-xl bg-[#FF5A1F] hover:bg-[#e24c16] text-white text-xs font-bold shadow-xs disabled:opacity-50 transition-colors"
+              className="flex-1 sm:flex-none whitespace-nowrap inline-flex items-center justify-center gap-2 px-4 sm:px-5 min-h-[44px] sm:min-h-[40px] py-2 rounded-xl bg-[#FF5A1F] hover:bg-[#e24c16] text-white text-xs font-bold shadow-xs disabled:opacity-50 transition-colors"
             >
               {submitting ? (
                 <>
@@ -1568,7 +1587,7 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
                 </>
               ) : (
                 <>
-                  <CheckCircle2 className="w-4 h-4" />
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
                   <span>
                     Confirm &amp; Issue {totalItems} {totalItems === 1 ? 'Item' : 'Items'}
                   </span>
@@ -1580,4 +1599,10 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
       </footer>
     </div>
   );
+
+  if (typeof document !== 'undefined') {
+    return createPortal(modalContent, document.body);
+  }
+
+  return modalContent;
 };
