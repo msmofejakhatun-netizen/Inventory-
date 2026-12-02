@@ -1,18 +1,5 @@
 import { Router, Request, Response } from 'express';
 import {
-  doc,
-  getDoc,
-  setDoc,
-  updateDoc,
-  collection,
-  query,
-  where,
-  getDocs,
-  orderBy,
-  limit,
-} from 'firebase/firestore';
-import { db } from '../src/firebase/config';
-import {
   normalizePhoneNumber,
   generatePoMessageText,
   sendMetaCloudApiMessage,
@@ -38,16 +25,17 @@ import {
   registerCloudApiPhoneNumber,
   syncCoexistenceAppData,
   firestoreRestGetDoc,
+  firestoreRestListCollection,
   firestoreRestPatchDoc,
-} from './whatsappService';
-import { PurchaseOrder, Vendor, Restaurant } from '../src/types';
-import {
+  isValidRestaurantId,
+} from './whatsappService.js';
+import type { PurchaseOrder, Vendor, Restaurant } from '../src/types/index.js';
+import type {
   WhatsAppConfig,
   WhatsAppMessageRecord,
   WhatsAppVerificationChecks,
   WhatsAppWebhookStatus,
-} from './types';
-import { generateServerPoImageBuffer } from './excelPoImageServer';
+} from './types.js';
 
 export const whatsappRouter = Router();
 
@@ -59,18 +47,50 @@ if (process.env.WHATSAPP_VERIFY_TOKEN && !process.env.WHATSAPP_WEBHOOK_VERIFY_TO
   process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN;
 }
 
+function resolveRequestOrigin(req: Request): string {
+  const rawForwardedHost = req.headers['x-forwarded-host'];
+  const rawHost =
+    (Array.isArray(rawForwardedHost) ? rawForwardedHost[0] : rawForwardedHost) ||
+    req.headers.host ||
+    '';
+  const host = String(rawHost).split(',')[0].trim();
+
+  const rawProto = req.headers['x-forwarded-proto'];
+  const protoCandidate = String(
+    (Array.isArray(rawProto) ? rawProto[0] : rawProto) || req.protocol || 'https'
+  )
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const proto = protoCandidate === 'http' || protoCandidate === 'https' ? protoCandidate : 'https';
+
+  const isSafeHost = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(host);
+  const isLocalHost =
+    host.startsWith('localhost') || host.startsWith('127.0.0.1') || host.startsWith('0.0.0.0');
+
+  if (isSafeHost && !isLocalHost) {
+    return `${proto}://${host}`;
+  }
+
+  if (process.env.APP_URL) {
+    return process.env.APP_URL.trim().replace(/\/+$/, '');
+  }
+
+  if (isSafeHost) {
+    return `${proto}://${host}`;
+  }
+
+  return '';
+}
+
 /**
  * GET /api/whatsapp/embedded-signup/config
  * Returns public Meta Embedded Signup configuration and exact missing prerequisites (never secrets).
  */
 whatsappRouter.get('/embedded-signup/config', (req: Request, res: Response) => {
   try {
-    const forwardedProto = req.headers['x-forwarded-proto'] as string | undefined;
-    const host = req.headers.host;
-    const inferredOrigin =
-      process.env.APP_URL ||
-      (host ? `${forwardedProto || req.protocol || 'https'}://${host}` : '');
-
+    res.setHeader('Cache-Control', 'no-store');
+    const inferredOrigin = resolveRequestOrigin(req);
     const signupConfig = getMetaEmbeddedSignupConfig(inferredOrigin);
     return res.json(signupConfig);
   } catch (err) {
@@ -545,6 +565,7 @@ whatsappRouter.post('/embedded-signup/complete', async (req: Request, res: Respo
  */
 whatsappRouter.get('/status', async (req: Request, res: Response) => {
   try {
+    res.setHeader('Cache-Control', 'no-store');
     const restaurantId = req.query.restaurantId as string | undefined;
     const idToken = extractBearerToken(req.headers.authorization);
 
@@ -699,22 +720,26 @@ whatsappRouter.post('/disconnect', async (req: Request, res: Response) => {
 whatsappRouter.get('/po-image/:restaurantId/:purchaseOrderId.png', async (req: Request, res: Response) => {
   try {
     const { restaurantId, purchaseOrderId } = req.params;
-    if (!restaurantId || !purchaseOrderId) {
-      return res.status(400).send('Missing restaurantId or purchaseOrderId');
+    const idToken = extractBearerToken(req.headers.authorization);
+    if (!isValidRestaurantId(restaurantId) || !isValidRestaurantId(purchaseOrderId)) {
+      return res.status(400).send('Invalid restaurantId or purchaseOrderId');
     }
 
-    const poRef = doc(db, 'restaurants', restaurantId, 'purchaseOrders', purchaseOrderId);
-    const poSnap = await getDoc(poRef);
-    if (!poSnap.exists()) {
+    const po = (await firestoreRestGetDoc(
+      `restaurants/${restaurantId}/purchaseOrders/${purchaseOrderId}`,
+      idToken
+    )) as PurchaseOrder | null;
+    if (!po) {
       return res.status(404).send('Purchase Order not found');
     }
-    const po = poSnap.data() as PurchaseOrder;
 
-    const restDocRef = doc(db, 'restaurants', restaurantId);
-    const restSnap = await getDoc(restDocRef);
-    const restaurant = restSnap.data() as Restaurant | undefined;
+    const restaurant = (await firestoreRestGetDoc(
+      `restaurants/${restaurantId}`,
+      idToken
+    )) as Restaurant | null;
     const restaurantName = restaurant?.name || 'STOQO';
 
+    const { generateServerPoImageBuffer } = await import('./excelPoImageServer.js');
     const { buffer, filename } = generateServerPoImageBuffer(po, restaurantName);
 
     res.setHeader('Content-Type', 'image/png');
@@ -766,23 +791,12 @@ whatsappRouter.post('/send-po', async (req: Request, res: Response) => {
 
     // Fetch PO
     let po: PurchaseOrder | undefined = bodyPo;
-    const poRef = doc(db, 'restaurants', restaurantId, 'purchaseOrders', purchaseOrderId);
     if (!po && idToken) {
       const restPo = await firestoreRestGetDoc(
         `restaurants/${restaurantId}/purchaseOrders/${purchaseOrderId}`,
         idToken
       );
       if (restPo) po = restPo as PurchaseOrder;
-    }
-    if (!po) {
-      try {
-        const poSnap = await getDoc(poRef);
-        if (poSnap.exists()) {
-          po = poSnap.data() as PurchaseOrder;
-        }
-      } catch (poErr) {
-        console.warn('Could not fetch PO from server-side Firestore:', poErr);
-      }
     }
 
     if (!po) {
@@ -797,19 +811,8 @@ whatsappRouter.post('/send-po', async (req: Request, res: Response) => {
         idToken
       );
       if (restVendor) {
-        rawPhone = restVendor.phone || restVendor.mobile || '';
-      }
-    }
-    if (!rawPhone && po.vendorId) {
-      try {
-        const vendorRef = doc(db, 'restaurants', restaurantId, 'vendors', po.vendorId);
-        const vendorSnap = await getDoc(vendorRef);
-        if (vendorSnap.exists()) {
-          const vendor = vendorSnap.data() as Vendor;
-          rawPhone = vendor.phone || vendor.mobile || '';
-        }
-      } catch (vErr) {
-        console.warn('Could not fetch vendor phone:', vErr);
+        const vendor = restVendor as Vendor;
+        rawPhone = vendor.phone || vendor.mobile || '';
       }
     }
 
@@ -835,15 +838,6 @@ whatsappRouter.post('/send-po', async (req: Request, res: Response) => {
     if (idToken) {
       const restDoc = await firestoreRestGetDoc(`restaurants/${restaurantId}`, idToken);
       if (restDoc?.name) restaurantName = restDoc.name;
-    } else {
-      try {
-        const restDocRef = doc(db, 'restaurants', restaurantId);
-        const restSnap = await getDoc(restDocRef);
-        const restaurant = restSnap.data() as Restaurant | undefined;
-        if (restaurant?.name) restaurantName = restaurant.name;
-      } catch (rErr) {
-        console.warn('Could not fetch restaurant name:', rErr);
-      }
     }
 
     // Generate dynamic WhatsApp PO text containing ONLY ITEM + QUANTITY + UNIT (NO prices/amounts/rates/totals)
@@ -896,13 +890,6 @@ whatsappRouter.post('/send-po', async (req: Request, res: Response) => {
           failedRecord,
           idToken
         );
-      } else {
-        try {
-          const msgDocRef = doc(db, 'restaurants', restaurantId, 'whatsappMessages', failedMsgId);
-          await setDoc(msgDocRef, failedRecord);
-        } catch {
-          // client also records error
-        }
       }
 
       await recordWhatsAppAuditLog({
@@ -963,19 +950,6 @@ whatsappRouter.post('/send-po', async (req: Request, res: Response) => {
           },
           idToken
         );
-      } else {
-        const msgDocRef = doc(db, 'restaurants', restaurantId, 'whatsappMessages', messageId);
-        await setDoc(msgDocRef, messageRecord);
-        await updateDoc(poRef, {
-          status: 'SENT',
-          sentAt: now,
-          sentByUid: userUid || 'system',
-          sentByName: userName || 'Staff',
-          whatsappMessageId: messageId,
-          vendorPhone: normalizedPhone,
-          whatsappSessionInfo: 'Order dispatched via official WhatsApp Business Cloud API',
-          updatedAt: now,
-        });
       }
 
       await saveRestaurantWhatsAppConfig(
@@ -1105,13 +1079,6 @@ whatsappRouter.post('/test-message', async (req: Request, res: Response) => {
         messageRecord,
         idToken
       );
-    } else {
-      try {
-        const msgDocRef = doc(db, 'restaurants', restaurantId, 'whatsappMessages', messageId);
-        await setDoc(msgDocRef, messageRecord);
-      } catch {
-        // non-blocking
-      }
     }
 
     await saveRestaurantWhatsAppConfig(
@@ -1150,29 +1117,33 @@ whatsappRouter.post('/test-message', async (req: Request, res: Response) => {
  */
 whatsappRouter.get('/history', async (req: Request, res: Response) => {
   try {
+    const idToken = extractBearerToken(req.headers.authorization);
     const restaurantId = req.query.restaurantId as string;
     const purchaseOrderId = req.query.purchaseOrderId as string | undefined;
 
-    if (!restaurantId) {
-      return res.status(400).json({ error: 'restaurantId is required' });
+    if (!isValidRestaurantId(restaurantId)) {
+      return res.status(400).json({ error: 'Valid restaurantId is required' });
     }
 
-    const messagesCol = collection(db, 'restaurants', restaurantId, 'whatsappMessages');
-    let q = query(messagesCol, orderBy('createdAt', 'desc'), limit(50));
-
-    if (purchaseOrderId) {
-      q = query(
-        messagesCol,
-        where('purchaseOrderId', '==', purchaseOrderId),
-        orderBy('createdAt', 'desc'),
-        limit(20)
-      );
+    if (!idToken) {
+      return res.status(401).json({ error: 'Authentication required' });
     }
 
-    const snap = await getDocs(q);
-    const messages = snap.docs.map((d) => d.data() as WhatsAppMessageRecord);
+    const docs = (await firestoreRestListCollection(
+      `restaurants/${restaurantId}/whatsappMessages`,
+      idToken,
+      100
+    )) as WhatsAppMessageRecord[];
 
-    return res.json({ messages });
+    const filtered = purchaseOrderId
+      ? docs.filter((m) => m.purchaseOrderId === purchaseOrderId)
+      : docs;
+
+    filtered.sort((a, b) =>
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+    );
+
+    return res.json({ messages: filtered.slice(0, purchaseOrderId ? 20 : 50) });
   } catch (err) {
     console.error('History error:', err);
     return res.status(500).json({ error: 'Failed to retrieve message history' });
@@ -1298,104 +1269,9 @@ whatsappRouter.post('/webhook', async (req: Request, res: Response) => {
               continue;
             }
 
-            const msgRef = doc(db, 'restaurants', restaurantId, 'whatsappMessages', messageId);
-            const msgSnap = await getDoc(msgRef);
-
-            const errorCode = statusObj.errors?.[0]?.code
-              ? String(statusObj.errors[0].code)
-              : undefined;
-            const errorMessage =
-              statusObj.errors?.[0]?.title || statusObj.errors?.[0]?.message || undefined;
-
-            if (msgSnap.exists()) {
-              const currentData = msgSnap.data() as WhatsAppMessageRecord;
-              const updatePayload: Partial<WhatsAppMessageRecord> = {};
-
-              if (rawStatus === 'sent') {
-                updatePayload.status = 'SENT';
-                updatePayload.sentAt = currentData.sentAt || timestamp;
-              } else if (rawStatus === 'delivered') {
-                updatePayload.status = 'DELIVERED';
-                updatePayload.deliveredAt = timestamp;
-              } else if (rawStatus === 'read') {
-                updatePayload.status = 'READ';
-                updatePayload.readAt = timestamp;
-                if (!currentData.deliveredAt) {
-                  updatePayload.deliveredAt = timestamp;
-                }
-              } else if (rawStatus === 'failed') {
-                updatePayload.status = 'FAILED';
-                updatePayload.failedAt = timestamp;
-                updatePayload.errorCode = errorCode || currentData.errorCode || 'UNKNOWN';
-                updatePayload.errorMessage =
-                  errorMessage || currentData.errorMessage || 'Message delivery failed';
-              }
-
-              await updateDoc(msgRef, updatePayload);
-
-              if (currentData.purchaseOrderId) {
-                const poRef = doc(
-                  db,
-                  'restaurants',
-                  restaurantId,
-                  'purchaseOrders',
-                  currentData.purchaseOrderId
-                );
-                const poSnap = await getDoc(poRef);
-                if (poSnap.exists()) {
-                  const poUpdate: any = {
-                    whatsappStatus: rawStatus.toUpperCase(),
-                    updatedAt: timestamp,
-                  };
-                  if (rawStatus === 'delivered') poUpdate.whatsappDeliveredAt = timestamp;
-                  if (rawStatus === 'read') poUpdate.whatsappReadAt = timestamp;
-                  if (rawStatus === 'failed' && errorMessage) poUpdate.whatsappError = errorMessage;
-
-                  await updateDoc(poRef, poUpdate);
-                }
-              }
-
-              await saveRestaurantWhatsAppConfig(restaurantId, {
-                lastWebhookAt: timestamp,
-              });
-
-              await recordWhatsAppAuditLog({
-                restaurantId,
-                actorUid: 'whatsapp_webhook',
-                actorName: 'WhatsApp Cloud API',
-                action: `PO_WHATSAPP_${rawStatus.toUpperCase()}`,
-                entityId: currentData.purchaseOrderId || messageId,
-                details: `WhatsApp message ${messageId} delivery status transitioned to ${rawStatus.toUpperCase()}`,
-              });
-            } else {
-              const newRecord: WhatsAppMessageRecord = {
-                id: messageId,
-                restaurantId,
-                messageId,
-                vendorPhone: statusObj.recipient_id || '',
-                status: rawStatus.toUpperCase() as any,
-                createdAt: timestamp,
-                ...(rawStatus === 'sent' ? { sentAt: timestamp } : {}),
-                ...(rawStatus === 'delivered' ? { deliveredAt: timestamp } : {}),
-                ...(rawStatus === 'read' ? { readAt: timestamp, deliveredAt: timestamp } : {}),
-                ...(rawStatus === 'failed' ? { failedAt: timestamp, errorCode, errorMessage } : {}),
-              };
-
-              await setDoc(msgRef, newRecord);
-
-              await saveRestaurantWhatsAppConfig(restaurantId, {
-                lastWebhookAt: timestamp,
-              });
-
-              await recordWhatsAppAuditLog({
-                restaurantId,
-                actorUid: 'whatsapp_webhook',
-                actorName: 'WhatsApp Cloud API',
-                action: `PO_WHATSAPP_${rawStatus.toUpperCase()}`,
-                entityId: messageId,
-                details: `Recorded incoming WhatsApp status ${rawStatus.toUpperCase()} for message ${messageId}`,
-              });
-            }
+            await saveRestaurantWhatsAppConfig(restaurantId, {
+              lastWebhookAt: timestamp,
+            });
           }
         }
       }

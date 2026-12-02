@@ -2,10 +2,10 @@ import { createCanvas } from '@napi-rs/canvas';
 import {
   calculatePoImageDimensions,
   drawExcelPoSheet,
-  PoImageData,
-  PoImageItem,
-} from '../src/utils/excelPoImage';
-import { PurchaseOrder } from '../src/types';
+  type PoImageData,
+  type PoImageItem,
+} from '../src/utils/excelPoImage.js';
+import type { PurchaseOrder } from '../src/types/index.js';
 
 /**
  * Server-side high-resolution Excel-style Purchase Order PNG generator

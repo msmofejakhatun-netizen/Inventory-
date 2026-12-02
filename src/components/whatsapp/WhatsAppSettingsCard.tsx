@@ -86,14 +86,32 @@ export const WhatsAppSettingsCard: React.FC = () => {
     if (!activeRestaurantId) return;
     try {
       setIsCheckingHealth(true);
-      const [statusRes, cfgRes] = await Promise.all([
+      const [statusOutcome, cfgOutcome] = await Promise.allSettled([
         fetchWhatsAppStatus(activeRestaurantId),
         fetchEmbeddedSignupConfig(activeRestaurantId),
       ]);
-      setHealthInfo(statusRes);
-      setSignupConfig(cfgRes);
-    } catch (e) {
-      console.error('WhatsApp status/config check error:', e);
+      if (statusOutcome.status === 'fulfilled') {
+        setHealthInfo(statusOutcome.value);
+      } else {
+        console.error('WhatsApp status check error:', statusOutcome.reason);
+      }
+      if (cfgOutcome.status === 'fulfilled') {
+        setSignupConfig(cfgOutcome.value);
+        setConnectError((prev) =>
+          prev.startsWith('Failed to inspect Meta Embedded Signup configuration') ||
+          prev.startsWith('WhatsApp backend function crashed') ||
+          prev.startsWith('WhatsApp configuration endpoint returned')
+            ? ''
+            : prev
+        );
+      } else {
+        console.error('WhatsApp Embedded Signup config check error:', cfgOutcome.reason);
+        setConnectError(
+          cfgOutcome.reason instanceof Error
+            ? cfgOutcome.reason.message
+            : 'Failed to inspect Meta Embedded Signup configuration'
+        );
+      }
     } finally {
       setIsCheckingHealth(false);
     }

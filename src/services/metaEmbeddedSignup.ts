@@ -59,8 +59,16 @@ function loadFacebookSdk(appId: string, graphApiVersion = 'v25.0'): Promise<Face
   }
 
   sdkLoadPromise = new Promise<FacebookSDK>((resolve, reject) => {
+    const removeStaleScript = () => {
+      const stale = document.getElementById('facebook-jssdk');
+      if (stale && !window.FB) {
+        stale.remove();
+      }
+    };
+
     const timeout = window.setTimeout(() => {
       sdkLoadPromise = null;
+      removeStaleScript();
       reject(
         new Error(
           'Timed out loading the official Meta Facebook SDK (connect.facebook.net). Please disable strict script blockers and try again.'
@@ -72,6 +80,7 @@ function loadFacebookSdk(appId: string, graphApiVersion = 'v25.0'): Promise<Face
       window.clearTimeout(timeout);
       if (!window.FB) {
         sdkLoadPromise = null;
+        removeStaleScript();
         reject(new Error('Official Meta SDK loaded without window.FB instance.'));
         return;
       }
@@ -99,6 +108,7 @@ function loadFacebookSdk(appId: string, graphApiVersion = 'v25.0'): Promise<Face
     script.onerror = () => {
       window.clearTimeout(timeout);
       sdkLoadPromise = null;
+      removeStaleScript();
       reject(
         new Error(
           'Unable to load Meta SDK from connect.facebook.net. Check network connectivity or tracker blockers.'

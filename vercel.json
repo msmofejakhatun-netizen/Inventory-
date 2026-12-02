@@ -9,6 +9,9 @@
     "api/admin/[action].ts": {
       "includeFiles": "firebase-applet-config.json"
     },
+    "api/whatsapp/handler.ts": {
+      "includeFiles": "firebase-applet-config.json"
+    },
     "api/index.ts": {
       "includeFiles": "firebase-applet-config.json"
     }
@@ -20,7 +23,7 @@
     },
     {
       "source": "/api/whatsapp/(.*)",
-      "destination": "/api/index"
+      "destination": "/api/whatsapp/handler?__wa_path=$1"
     },
     {
       "source": "/privacy-policy",

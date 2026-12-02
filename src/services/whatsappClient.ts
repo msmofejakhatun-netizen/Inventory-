@@ -77,10 +77,27 @@ export async function fetchEmbeddedSignupConfig(
     : '';
   const res = await fetch(`/api/whatsapp/embedded-signup/config${query}`, {
     headers,
+    cache: 'no-store',
   });
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
   if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || 'Failed to inspect Meta Embedded Signup configuration');
+    if (contentType.includes('application/json')) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(
+        data.error ||
+          `Failed to inspect Meta Embedded Signup configuration (HTTP ${res.status})`
+      );
+    }
+    const text = await res.text().catch(() => '');
+    const hint = text.includes('FUNCTION_INVOCATION_FAILED')
+      ? 'WhatsApp backend endpoint failed to start on the server (HTTP 500).'
+      : `Unexpected response from WhatsApp configuration endpoint (HTTP ${res.status}).`;
+    throw new Error(`Failed to inspect Meta Embedded Signup configuration: ${hint}`);
+  }
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      'Failed to inspect Meta Embedded Signup configuration: backend endpoint returned a non-JSON response.'
+    );
   }
   return res.json();
 }

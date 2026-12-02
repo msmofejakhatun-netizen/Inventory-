@@ -1,25 +1,72 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
-import {
-  doc,
-  getDoc,
-  setDoc,
-  collection,
-  getDocs,
-} from 'firebase/firestore';
-import { db, firebaseConfig } from '../src/firebase/config';
-import {
+import { fileURLToPath } from 'url';
+import type {
   WhatsAppConfig,
   WhatsAppConnectionStatus,
   WhatsAppHealthStatus,
   WhatsAppVerificationChecks,
   WhatsAppWebhookStatus,
-} from './types';
-import { PurchaseOrder } from '../src/types';
+} from './types.js';
+import type { PurchaseOrder } from '../src/types/index.js';
 
 export const META_GRAPH_API_VERSION = 'v25.0';
-const VAULT_FILE_PATH = path.resolve(process.cwd(), '.stoqo-wa-vault.enc');
+
+interface FirebaseAppletConfig {
+  projectId: string;
+  apiKey: string;
+  firestoreDatabaseId?: string;
+}
+
+function loadFirebaseConfig(): FirebaseAppletConfig {
+  const candidates: string[] = [path.resolve(process.cwd(), 'firebase-applet-config.json')];
+  try {
+    const currentFile = fileURLToPath(import.meta.url);
+    candidates.push(path.resolve(path.dirname(currentFile), '..', 'firebase-applet-config.json'));
+  } catch {
+    // Ignore when import.meta.url is unavailable in bundled CJS
+  }
+
+  for (const configPath of candidates) {
+    try {
+      if (!fs.existsSync(configPath)) continue;
+      const raw = fs.readFileSync(configPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed?.projectId && parsed?.apiKey) {
+        return {
+          projectId: String(parsed.projectId),
+          apiKey: String(parsed.apiKey),
+          firestoreDatabaseId: parsed.firestoreDatabaseId || '(default)',
+        };
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return {
+    projectId: process.env.FIREBASE_PROJECT_ID || '',
+    apiKey: process.env.FIREBASE_API_KEY || '',
+    firestoreDatabaseId: process.env.FIRESTORE_DATABASE_ID || '(default)',
+  };
+}
+
+const firebaseConfig = loadFirebaseConfig();
+
+function resolveVaultFilePath(): string {
+  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
+    return path.join(os.tmpdir(), '.stoqo-wa-vault.enc');
+  }
+  return path.resolve(process.cwd(), '.stoqo-wa-vault.enc');
+}
+
+const VAULT_FILE_PATH = resolveVaultFilePath();
+
+export function isValidRestaurantId(id: unknown): id is string {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id.trim());
+}
 
 // In-memory server-side secret vault for restaurant tokens (isolated per tenant, never exposed to client)
 const tenantTokenVault = new Map<string, string>();
@@ -225,7 +272,7 @@ export async function firestoreRestGetDoc(
   documentPath: string,
   idToken?: string | null
 ): Promise<Record<string, any> | null> {
-  if (!idToken) return null;
+  if (!idToken || !firebaseConfig.projectId) return null;
   const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
   const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
     firebaseConfig.projectId
@@ -246,12 +293,44 @@ export async function firestoreRestGetDoc(
   }
 }
 
+export async function firestoreRestListCollection(
+  collectionPath: string,
+  idToken?: string | null,
+  pageSize = 50
+): Promise<Array<Record<string, any>>> {
+  if (!idToken || !firebaseConfig.projectId) return [];
+  const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    firebaseConfig.projectId
+  )}/databases/${encodeURIComponent(dbId)}/documents/${collectionPath}?pageSize=${Math.min(
+    Math.max(1, pageSize),
+    100
+  )}`;
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const docs = Array.isArray(data?.documents) ? data.documents : [];
+    return docs
+      .map((docJson: any) => decodeFirestoreDocument(docJson))
+      .filter((item: Record<string, any> | null): item is Record<string, any> => Boolean(item));
+  } catch {
+    return [];
+  }
+}
+
 export async function firestoreRestPatchDoc(
   documentPath: string,
   payload: Record<string, any>,
   idToken?: string | null
 ): Promise<boolean> {
-  if (!idToken) return false;
+  if (!idToken || !firebaseConfig.projectId) return false;
   const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
   const cleanPayload: Record<string, any> = {};
   const fieldPaths: string[] = [];
@@ -293,57 +372,49 @@ export async function verifyRestaurantOwnerAccess(params: {
   fallbackUid?: string;
   fallbackRole?: string;
 }): Promise<{ authorized: boolean; uid: string; reason?: string }> {
-  const { restaurantId, idToken, fallbackUid, fallbackRole } = params;
+  const { restaurantId, idToken } = params;
 
-  if (idToken) {
-    const verifiedUser = await verifyFirebaseIdToken(idToken);
-    if (!verifiedUser) {
-      return {
-        authorized: false,
-        uid: '',
-        reason: 'Invalid or expired Firebase authentication session. Please sign in again.',
-      };
-    }
-
-    const restData = await firestoreRestGetDoc(`restaurants/${restaurantId}`, idToken);
-    if (restData?.ownerUid === verifiedUser.uid) {
-      return { authorized: true, uid: verifiedUser.uid };
-    }
-
-    const memberData = await firestoreRestGetDoc(
-      `restaurants/${restaurantId}/users/${verifiedUser.uid}`,
-      idToken
-    );
-    if (memberData?.role === 'OWNER') {
-      return { authorized: true, uid: verifiedUser.uid };
-    }
-
-    // If Firestore doc couldn't be read because the user is not a member or not owner
+  if (!isValidRestaurantId(restaurantId)) {
     return {
       authorized: false,
-      uid: verifiedUser.uid,
-      reason: 'Forbidden: Only the restaurant Owner is authorized to connect or manage WhatsApp Business.',
+      uid: '',
+      reason: 'Invalid restaurantId format.',
     };
   }
 
-  // Fallback check if called in trusted server-only context without Authorization header
-  try {
-    const restSnap = await getDoc(doc(db, 'restaurants', restaurantId));
-    const restData = restSnap.data() as { ownerUid?: string } | undefined;
-    if (restData && fallbackUid && restData.ownerUid === fallbackUid) {
-      return { authorized: true, uid: fallbackUid };
-    }
-  } catch {
-    // Firestore client SDK may be unauthenticated under strict rules
+  if (!idToken) {
+    return {
+      authorized: false,
+      uid: '',
+      reason: 'Authentication required. Please sign in as the restaurant Owner.',
+    };
   }
 
-  if (fallbackRole === 'OWNER' && fallbackUid) {
-    return { authorized: true, uid: fallbackUid };
+  const verifiedUser = await verifyFirebaseIdToken(idToken);
+  if (!verifiedUser) {
+    return {
+      authorized: false,
+      uid: '',
+      reason: 'Invalid or expired Firebase authentication session. Please sign in again.',
+    };
+  }
+
+  const restData = await firestoreRestGetDoc(`restaurants/${restaurantId}`, idToken);
+  if (restData?.ownerUid === verifiedUser.uid) {
+    return { authorized: true, uid: verifiedUser.uid };
+  }
+
+  const memberData = await firestoreRestGetDoc(
+    `restaurants/${restaurantId}/users/${verifiedUser.uid}`,
+    idToken
+  );
+  if (memberData?.role === 'OWNER') {
+    return { authorized: true, uid: verifiedUser.uid };
   }
 
   return {
     authorized: false,
-    uid: fallbackUid || '',
+    uid: verifiedUser.uid,
     reason: 'Forbidden: Only the restaurant Owner is authorized to connect or manage WhatsApp Business.',
   };
 }
@@ -386,48 +457,6 @@ export async function resolveRestaurantForMetaEvent(params: {
     ) {
       return restId;
     }
-  }
-
-  // Query Firestore restaurants settings fallback
-  try {
-    const restaurantsCol = collection(db, 'restaurants');
-    const restSnap = await getDocs(restaurantsCol);
-
-    for (const rDoc of restSnap.docs) {
-      const restId = rDoc.id;
-      const settingsRef = doc(db, 'restaurants', restId, 'settings', 'whatsapp');
-      const settingsSnap = await getDoc(settingsRef);
-
-      if (settingsSnap.exists()) {
-        const data = settingsSnap.data() as WhatsAppConfig;
-        if (data.phoneNumberId) {
-          phoneNumberToRestaurantMap.set(data.phoneNumberId.trim(), restId);
-        }
-        if (data.businessAccountId) {
-          businessAccountToRestaurantMap.set(data.businessAccountId.trim(), restId);
-        }
-
-        if (
-          (phoneNumberId && data.phoneNumberId === phoneNumberId.trim()) ||
-          (businessAccountId && data.businessAccountId === businessAccountId.trim())
-        ) {
-          return restId;
-        }
-      }
-    }
-
-    if (messageId) {
-      for (const rDoc of restSnap.docs) {
-        const restId = rDoc.id;
-        const msgRef = doc(db, 'restaurants', restId, 'whatsappMessages', messageId);
-        const msgSnap = await getDoc(msgRef);
-        if (msgSnap.exists()) {
-          return restId;
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('Webhook restaurant resolution note:', err instanceof Error ? err.message : err);
   }
 
   return null;
@@ -504,7 +533,7 @@ export interface MetaEmbeddedSignupConfigStatus {
 }
 
 export function getMetaAppCredentials() {
-  if (!process.env.META_APP_ID && !process.env.VITE_META_APP_ID) {
+  if (!process.env.VERCEL && !process.env.META_APP_ID && !process.env.VITE_META_APP_ID) {
     try {
       const candidatePids: string[] = [];
       if (fs.existsSync('/app/.dev.pid')) {
@@ -1419,16 +1448,12 @@ export async function recordWhatsAppAuditLog(params: {
 
   try {
     if (params.idToken) {
-      const ok = await firestoreRestPatchDoc(
+      await firestoreRestPatchDoc(
         `restaurants/${params.restaurantId}/auditLogs/${logId}`,
         logPayload,
         params.idToken
       );
-      if (ok) return;
     }
-
-    const logRef = doc(db, 'restaurants', params.restaurantId, 'auditLogs', logId);
-    await setDoc(logRef, logPayload);
   } catch (err) {
     console.warn('WhatsApp audit log write skipped:', err instanceof Error ? err.message : err);
   }
@@ -1449,19 +1474,6 @@ export async function getRestaurantWhatsAppConfig(
       registerRestaurantWhatsAppMapping(restaurantId, cfg.phoneNumberId, cfg.businessAccountId);
       return cfg;
     }
-  }
-
-  try {
-    const settingsDocRef = doc(db, 'restaurants', restaurantId, 'settings', 'whatsapp');
-    const snap = await getDoc(settingsDocRef);
-    if (snap.exists()) {
-      const cfg = snap.data() as WhatsAppConfig;
-      restaurantConfigCache.set(restaurantId, cfg);
-      registerRestaurantWhatsAppMapping(restaurantId, cfg.phoneNumberId, cfg.businessAccountId);
-      return cfg;
-    }
-  } catch {
-    // Client SDK on server is unauthenticated when rules require membership
   }
 
   return restaurantConfigCache.get(restaurantId) || null;
@@ -1487,21 +1499,10 @@ export async function saveRestaurantWhatsAppConfig(
   delete safePayload.appSecret;
 
   if (idToken) {
-    const restOk = await firestoreRestPatchDoc(
+    await firestoreRestPatchDoc(
       `restaurants/${restaurantId}/settings/whatsapp`,
       safePayload,
       idToken
-    );
-    if (restOk) return;
-  }
-
-  try {
-    const settingsDocRef = doc(db, 'restaurants', restaurantId, 'settings', 'whatsapp');
-    await setDoc(settingsDocRef, safePayload, { merge: true });
-  } catch (err) {
-    console.warn(
-      'Server Firestore write note for settings/whatsapp:',
-      err instanceof Error ? err.message : err
     );
   }
 }
