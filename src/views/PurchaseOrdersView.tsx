@@ -52,7 +52,10 @@ import {
 import { exportPurchaseOrderPdf } from '../services/exportService';
 import { sendPoViaWhatsAppApi, fetchWhatsAppStatus } from '../services/whatsappClient';
 import { WhatsAppPoHistory } from '../components/whatsapp/WhatsAppPoHistory';
-import { SmartSupplierPoWorkspace } from '../components/purchaseOrders/SmartSupplierPoWorkspace';
+import {
+  SmartSupplierPoWorkspace,
+  type CreatedPurchaseOrderSummary,
+} from '../components/purchaseOrders/SmartSupplierPoWorkspace';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 
@@ -129,6 +132,10 @@ export const PurchaseOrdersView: React.FC = () => {
 
   // Full-Screen Smart Supplier-Wise PO Workspace state
   const [isCreateOpen, setIsCreateOpen] = useState(false);
+  const [poSuccessNotice, setPoSuccessNotice] = useState<{
+    title: string;
+    detail: string;
+  } | null>(null);
 
   // Edit Draft Purchase Order Modal state (tax-free: Qty x Rate = Amount, Grand Total = Sum)
   const [editPoModal, setEditPoModal] = useState<{
@@ -225,14 +232,14 @@ export const PurchaseOrdersView: React.FC = () => {
     const unsubVendors = onSnapshot(
       collection(db, 'restaurants', activeRestaurantId, 'vendors'),
       (snap) => {
-        setVendors(snap.docs.map((d) => d.data() as Vendor));
+        setVendors(snap.docs.map((d) => ({ ...d.data(), id: d.id }) as Vendor));
       }
     );
 
     const unsubItems = onSnapshot(
       collection(db, 'restaurants', activeRestaurantId, 'items'),
       (snap) => {
-        setItems(snap.docs.map((d) => d.data() as Item));
+        setItems(snap.docs.map((d) => ({ ...d.data(), id: d.id }) as Item));
       }
     );
 
@@ -269,6 +276,7 @@ export const PurchaseOrdersView: React.FC = () => {
   // CREATE PO WORKFLOW (FULL-SCREEN SMART SUPPLIER-WISE WORKSPACE)
   // -------------------------------------------------------------------------
   const openCreateModal = () => {
+    setPoSuccessNotice(null);
     setIsCreateOpen(true);
   };
 
@@ -889,6 +897,31 @@ Please confirm receipt and delivery schedule.`;
         </div>
       </div>
 
+      {/* Success Confirmation Banner after Placing PO(s) */}
+      {poSuccessNotice && (
+        <div
+          id="po-created-success-banner"
+          role="status"
+          className="rounded-xl bg-emerald-50 border border-emerald-200 p-4 flex items-start justify-between gap-3 text-xs text-emerald-950 shadow-2xs"
+        >
+          <div className="flex items-start gap-2.5">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="font-bold text-emerald-950">{poSuccessNotice.title}</p>
+              <p className="text-emerald-800 leading-relaxed">{poSuccessNotice.detail}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPoSuccessNotice(null)}
+            className="p-1.5 rounded-lg hover:bg-emerald-100 text-emerald-700 shrink-0"
+            aria-label="Dismiss success notice"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Filter Toolbar */}
       <div className="bg-white rounded-xl border border-stone-200 p-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
@@ -1240,6 +1273,29 @@ Please confirm receipt and delivery schedule.`;
           onOrderSentOrUpdated={() => {
             if (statusFilter === 'DRAFT') {
               setStatusFilter('ALL');
+            }
+          }}
+          onOrdersCreated={(createdOrders: CreatedPurchaseOrderSummary[]) => {
+            setIsCreateOpen(false);
+            if (statusFilter !== 'ALL' && statusFilter !== 'DRAFT') {
+              setStatusFilter('ALL');
+            }
+            if (createdOrders.length === 1) {
+              const po = createdOrders[0];
+              setPoSuccessNotice({
+                title: `Purchase Order ${po.poNumber} created successfully`,
+                detail: `Created for ${po.vendorName} (${po.itemCount} ${
+                  po.itemCount === 1 ? 'item' : 'items'
+                }). You can review, edit, print/PDF, or send it via WhatsApp from the list below.`,
+              });
+            } else if (createdOrders.length > 1) {
+              const summaryList = createdOrders
+                .map((p) => `${p.poNumber} (${p.vendorName})`)
+                .join(', ');
+              setPoSuccessNotice({
+                title: `${createdOrders.length} Supplier Purchase Orders created successfully`,
+                detail: `${summaryList}. Each vendor order is ready below to review, print/PDF, or send via WhatsApp.`,
+              });
             }
           }}
         />

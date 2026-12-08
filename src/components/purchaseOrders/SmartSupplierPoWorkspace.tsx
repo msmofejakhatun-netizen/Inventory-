@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Search,
   X,
@@ -15,6 +16,9 @@ import {
   ArrowLeft,
   MessageSquare,
   ExternalLink,
+  Check,
+  ShoppingBag,
+  User,
 } from 'lucide-react';
 import { doc, updateDoc } from 'firebase/firestore';
 import { db } from '../../firebase/config';
@@ -29,6 +33,7 @@ import { sendPoViaWhatsAppApi } from '../../services/whatsappClient';
 export interface SelectedPoDraftItem {
   item: Item;
   qtyInput: string; // Strictly empty string "" initially — manual entry only
+  vendorOverrideId?: string; // Optional per-item manual vendor override for this PO
 }
 
 export interface ResolvedVendorInfo {
@@ -36,6 +41,7 @@ export interface ResolvedVendorInfo {
   vendorId: string;
   vendorName: string;
   vendorPhone: string;
+  source: 'override' | 'primary' | 'selected' | 'none';
 }
 
 export interface SupplierOrderGroup {
@@ -67,6 +73,14 @@ export interface VendorDispatchRecord {
   errorMessage?: string;
 }
 
+export interface CreatedPurchaseOrderSummary {
+  poId: string;
+  poNumber: string;
+  vendorId: string;
+  vendorName: string;
+  itemCount: number;
+}
+
 interface SmartSupplierPoWorkspaceProps {
   isOpen: boolean;
   onClose: () => void;
@@ -80,6 +94,7 @@ interface SmartSupplierPoWorkspaceProps {
   userRole: UserRole | null;
   whatsAppConnected: boolean;
   onOrderSentOrUpdated?: () => void;
+  onOrdersCreated?: (createdOrders: CreatedPurchaseOrderSummary[]) => void;
 }
 
 /**
@@ -96,7 +111,8 @@ export function formatSupplierWhatsAppOrderMessage(params: {
   const rows = items
     .map((it) => {
       const cleanName = (it.itemName || 'Item').trim();
-      const paddedName = cleanName.length > 20 ? `${cleanName.slice(0, 19)} ` : cleanName.padEnd(20, ' ');
+      const paddedName =
+        cleanName.length > 20 ? `${cleanName.slice(0, 19)} ` : cleanName.padEnd(20, ' ');
       const paddedQty = String(it.orderedQty).padEnd(9, ' ');
       const cleanUnit = (it.unit || '').trim();
       return `${paddedName} ${paddedQty} ${cleanUnit}`;
@@ -115,6 +131,15 @@ ${rows}
 Please confirm availability and delivery time.`;
 }
 
+function getVendorContactLine(vendor: Vendor): string {
+  const parts: string[] = [];
+  const phone = (vendor.phone || vendor.mobile || '').trim();
+  if (phone) parts.push(phone);
+  if (vendor.contactPerson?.trim()) parts.push(vendor.contactPerson.trim());
+  if (vendor.email?.trim()) parts.push(vendor.email.trim());
+  return parts.length > 0 ? parts.join(' · ') : 'No contact details saved';
+}
+
 export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> = ({
   isOpen,
   onClose,
@@ -126,12 +151,23 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
   userName,
   userRole,
   onOrderSentOrUpdated,
+  onOrdersCreated,
 }) => {
+  // Top-level searchable Select Vendor state
+  const [selectedVendorId, setSelectedVendorId] = useState<string>('');
+  const [isVendorDropdownOpen, setIsVendorDropdownOpen] = useState(false);
+  const [vendorSearchQuery, setVendorSearchQuery] = useState('');
+
+  // Item search & selected items state
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [selectedItems, setSelectedItems] = useState<SelectedPoDraftItem[]>([]);
   const [step, setStep] = useState<'BUILD' | 'PREVIEW' | 'DISPATCH'>('BUILD');
   const [validationError, setValidationError] = useState<string | null>(null);
+
+  // Direct PO placement state (creates DRAFT POs without sending WhatsApp automatically)
+  const [isPlacingOrder, setIsPlacingOrder] = useState(false);
+  const placeOrderLockRef = useRef(false);
 
   // Expandable supplier groups in Preview & Dispatch steps
   const [expandedVendorIds, setExpandedVendorIds] = useState<Record<string, boolean>>({});
@@ -144,31 +180,49 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
   const [editingVendorPhone, setEditingVendorPhone] = useState<Record<string, string>>({});
   const [savingVendorPhoneId, setSavingVendorPhoneId] = useState<string | null>(null);
 
-  // Optional inline Primary Vendor assignment for items missing a Primary Vendor
-  const [assigningVendorForItem, setAssigningVendorForItem] = useState<Record<string, string>>({});
+  // Optional save-as-primary-vendor action for items missing a Primary Vendor in Item Master
   const [savingItemVendorId, setSavingItemVendorId] = useState<string | null>(null);
 
+  const vendorDropdownRef = useRef<HTMLDivElement>(null);
+  const vendorSearchInputRef = useRef<HTMLInputElement>(null);
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const qtyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const mobileQtyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const workspaceBodyRef = useRef<HTMLDivElement>(null);
+
+  // Lock background page scroll while full-screen workspace is open (prevents Android scroll bleed)
+  useEffect(() => {
+    if (!isOpen || typeof document === 'undefined') return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isOpen]);
 
   // Reset workspace state when opened
   useEffect(() => {
     if (isOpen) {
+      setSelectedVendorId('');
+      setIsVendorDropdownOpen(false);
+      setVendorSearchQuery('');
       setSearchQuery('');
       setIsSearchFocused(false);
       setSelectedItems([]);
       setStep('BUILD');
       setValidationError(null);
+      setIsPlacingOrder(false);
+      placeOrderLockRef.current = false;
       setExpandedVendorIds({});
       setDispatchRecords({});
       setIsDispatchingAll(false);
       setEditingVendorPhone({});
-      setAssigningVendorForItem({});
+      setSavingItemVendorId(null);
     }
   }, [isOpen]);
 
-  // Close autocomplete dropdown only when clicking outside the search box
+  // Close item search autocomplete dropdown when clicking outside
   useEffect(() => {
     if (!isSearchFocused) return;
     const handleOutsideClick = (e: MouseEvent) => {
@@ -183,14 +237,53 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
     return () => document.removeEventListener('mousedown', handleOutsideClick);
   }, [isSearchFocused]);
 
+  // Close vendor selector dropdown when clicking outside
+  useEffect(() => {
+    if (!isVendorDropdownOpen) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (
+        vendorDropdownRef.current &&
+        !vendorDropdownRef.current.contains(e.target as Node)
+      ) {
+        setIsVendorDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, [isVendorDropdownOpen]);
+
+  // Sorted vendors list from Firestore
+  const sortedVendors = useMemo(
+    () => [...vendors].sort((a, b) => (a.name || '').localeCompare(b.name || '')),
+    [vendors]
+  );
+
+  // Filtered vendors for searchable vendor dropdown
+  const filteredVendors = useMemo(() => {
+    const q = vendorSearchQuery.trim().toLowerCase();
+    if (!q) return sortedVendors;
+    return sortedVendors.filter(
+      (v) =>
+        (v.name || '').toLowerCase().includes(q) ||
+        (v.phone || '').toLowerCase().includes(q) ||
+        (v.mobile || '').toLowerCase().includes(q) ||
+        (v.contactPerson || '').toLowerCase().includes(q)
+    );
+  }, [sortedVendors, vendorSearchQuery]);
+
+  const selectedVendorObj = useMemo(
+    () => vendors.find((v) => v.id === selectedVendorId) || null,
+    [vendors, selectedVendorId]
+  );
+
   // Active (non-archived) inventory items
   const activeInventoryItems = useMemo(
     () => items.filter((i) => i.status !== 'inactive'),
     [items]
   );
 
-  // Resolve an item's assigned Primary Vendor from live Item Master + Vendors list
-  const resolveItemVendor = (item: Item): ResolvedVendorInfo => {
+  // Resolve an item's raw Primary Vendor from Item Master
+  const resolvePrimaryVendor = (item: Item): ResolvedVendorInfo => {
     const rawVendorId = (item.primaryVendorId || '').trim();
     const rawVendorName = (item.primaryVendorName || '').trim();
 
@@ -202,6 +295,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
           vendorId: byId.id,
           vendorName: byId.name,
           vendorPhone: byId.phone || byId.mobile || '',
+          source: 'primary',
         };
       }
     }
@@ -216,6 +310,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
           vendorId: byName.id,
           vendorName: byName.name,
           vendorPhone: byName.phone || byName.mobile || '',
+          source: 'primary',
         };
       }
       if (rawVendorId) {
@@ -224,6 +319,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
           vendorId: rawVendorId,
           vendorName: rawVendorName,
           vendorPhone: '',
+          source: 'primary',
         };
       }
     }
@@ -233,6 +329,52 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
       vendorId: '',
       vendorName: '',
       vendorPhone: '',
+      source: 'none',
+    };
+  };
+
+  // Resolve effective vendor for a selected item:
+  // 1) Explicit per-item override (from row/group selector)
+  // 2) Item's Primary Vendor (preserves multi-vendor automatic grouping)
+  // 3) Top-selected default Vendor (for items without a Primary Vendor)
+  const resolveEffectiveVendor = (
+    item: Item,
+    vendorOverrideId?: string
+  ): ResolvedVendorInfo => {
+    if (vendorOverrideId) {
+      const overrideVendor = vendors.find((v) => v.id === vendorOverrideId);
+      if (overrideVendor) {
+        return {
+          hasValidVendor: true,
+          vendorId: overrideVendor.id,
+          vendorName: overrideVendor.name,
+          vendorPhone: overrideVendor.phone || overrideVendor.mobile || '',
+          source: 'override',
+        };
+      }
+    }
+
+    const primary = resolvePrimaryVendor(item);
+    if (primary.hasValidVendor) {
+      return primary;
+    }
+
+    if (selectedVendorObj) {
+      return {
+        hasValidVendor: true,
+        vendorId: selectedVendorObj.id,
+        vendorName: selectedVendorObj.name,
+        vendorPhone: selectedVendorObj.phone || selectedVendorObj.mobile || '',
+        source: 'selected',
+      };
+    }
+
+    return {
+      hasValidVendor: false,
+      vendorId: '',
+      vendorName: '',
+      vendorPhone: '',
+      source: 'none',
     };
   };
 
@@ -247,7 +389,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
     return Math.max(0, Number(item.lastPurchaseRate || item.averageStockRate || 0));
   };
 
-  // Keep selected items synced with live Firestore item updates (e.g. if primaryVendorId was just assigned)
+  // Keep selected items synced with live Firestore item updates
   const syncedSelectedItems = useMemo(() => {
     return selectedItems.map((entry) => {
       const latestItem = items.find((i) => i.id === entry.item.id) || entry.item;
@@ -262,6 +404,18 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
     () => new Set(syncedSelectedItems.map((s) => s.item.id)),
     [syncedSelectedItems]
   );
+
+  // Suggested Primary Vendor(s) inferred from currently selected items
+  const suggestedPrimaryVendors = useMemo(() => {
+    const seen = new Map<string, { id: string; name: string; phone: string }>();
+    for (const entry of syncedSelectedItems) {
+      const p = resolvePrimaryVendor(entry.item);
+      if (p.hasValidVendor && !seen.has(p.vendorId)) {
+        seen.set(p.vendorId, { id: p.vendorId, name: p.vendorName, phone: p.vendorPhone });
+      }
+    }
+    return Array.from(seen.values());
+  }, [syncedSelectedItems, vendors]);
 
   // Search autocomplete suggestions (matches by item name or category)
   const searchResults = useMemo(() => {
@@ -279,15 +433,24 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
       .slice(0, 30);
   }, [activeInventoryItems, searchQuery]);
 
+  const focusItemQtyInput = (itemId: string) => {
+    setTimeout(() => {
+      const desktopEl = qtyInputRefs.current[itemId];
+      const mobileEl = mobileQtyInputRefs.current[itemId];
+      if (desktopEl && desktopEl.offsetParent !== null) {
+        desktopEl.focus();
+      } else if (mobileEl && mobileEl.offsetParent !== null) {
+        mobileEl.focus();
+      }
+    }, 60);
+  };
+
   // Select an item from search results (prevents duplicates, sets quantity to EMPTY "")
   const handleSelectItemFromSearch = (item: Item) => {
     setValidationError(null);
     if (selectedItemIdsSet.has(item.id)) {
-      // Already selected — focus its quantity input without duplicating
       setIsSearchFocused(false);
-      setTimeout(() => {
-        qtyInputRefs.current[item.id]?.focus();
-      }, 40);
+      focusItemQtyInput(item.id);
       return;
     }
 
@@ -300,11 +463,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
     ]);
     setSearchQuery('');
     setIsSearchFocused(false);
-
-    // Focus the newly added item's manual quantity field
-    setTimeout(() => {
-      qtyInputRefs.current[item.id]?.focus();
-    }, 60);
+    focusItemQtyInput(item.id);
   };
 
   const handleQtyChange = (itemId: string, rawValue: string) => {
@@ -316,16 +475,51 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
     );
   };
 
+  const handleItemVendorChange = (itemId: string, newVendorId: string) => {
+    if (validationError) setValidationError(null);
+    setSelectedItems((prev) =>
+      prev.map((entry) =>
+        entry.item.id === itemId
+          ? { ...entry, vendorOverrideId: newVendorId || undefined }
+          : entry
+      )
+    );
+  };
+
+  const handleGroupVendorChange = (fromVendorId: string, toVendorId: string) => {
+    if (!toVendorId || fromVendorId === toVendorId) return;
+    if (validationError) setValidationError(null);
+    setSelectedItems((prev) =>
+      prev.map((entry) => {
+        const currentResolved = resolveEffectiveVendor(entry.item, entry.vendorOverrideId);
+        if (currentResolved.vendorId === fromVendorId) {
+          return { ...entry, vendorOverrideId: toVendorId };
+        }
+        return entry;
+      })
+    );
+  };
+
+  const handleApplyTopVendorToAllItems = () => {
+    if (!selectedVendorId) return;
+    if (validationError) setValidationError(null);
+    setSelectedItems((prev) =>
+      prev.map((entry) => ({
+        ...entry,
+        vendorOverrideId: selectedVendorId,
+      }))
+    );
+  };
+
   const handleRemoveItem = (itemId: string) => {
     if (validationError) setValidationError(null);
     setSelectedItems((prev) => prev.filter((entry) => entry.item.id !== itemId));
   };
 
-  // Optional inline fix if an item has no Primary Vendor assigned
-  const handleAssignPrimaryVendorToItem = async (itemId: string) => {
-    const chosenVendorId = assigningVendorForItem[itemId];
-    if (!restaurantId || !chosenVendorId) return;
-    const vendorObj = vendors.find((v) => v.id === chosenVendorId);
+  // Optional convenience button to also save a chosen vendor as the item's Primary Vendor in Item Master
+  const handleSaveAsPrimaryVendor = async (itemId: string, vendorId: string) => {
+    if (!restaurantId || !vendorId) return;
+    const vendorObj = vendors.find((v) => v.id === vendorId);
     if (!vendorObj) return;
 
     try {
@@ -339,19 +533,19 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
       setValidationError(null);
     } catch (err: any) {
       setValidationError(
-        err?.message || 'Unable to assign Primary Vendor to this item.'
+        err?.message || 'Unable to save Primary Vendor to Item Master.'
       );
     } finally {
       setSavingItemVendorId(null);
     }
   };
 
-  // Identify items missing Primary Vendor
+  // Identify items missing ANY resolved vendor (neither override, Primary Vendor, nor top-selected Vendor)
   const itemsMissingVendor = useMemo(() => {
     return syncedSelectedItems.filter(
-      (entry) => !resolveItemVendor(entry.item).hasValidVendor
+      (entry) => !resolveEffectiveVendor(entry.item, entry.vendorOverrideId).hasValidVendor
     );
-  }, [syncedSelectedItems, vendors]);
+  }, [syncedSelectedItems, vendors, selectedVendorObj]);
 
   // Identify items with empty or invalid quantity
   const itemsWithInvalidQty = useMemo(() => {
@@ -363,12 +557,12 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
     });
   }, [syncedSelectedItems]);
 
-  // Automatic Supplier-Wise Grouping
+  // Automatic Supplier-Wise Grouping (respects Primary Vendor + per-item overrides + top-selected default)
   const supplierGroups = useMemo<SupplierOrderGroup[]>(() => {
     const groupMap = new Map<string, SupplierOrderGroup>();
 
     for (const entry of syncedSelectedItems) {
-      const vInfo = resolveItemVendor(entry.item);
+      const vInfo = resolveEffectiveVendor(entry.item, entry.vendorOverrideId);
       if (!vInfo.hasValidVendor) continue;
 
       const parsedQty = Number(entry.qtyInput.trim());
@@ -395,35 +589,131 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
     }
 
     return Array.from(groupMap.values());
-  }, [syncedSelectedItems, vendors]);
+  }, [syncedSelectedItems, vendors, selectedVendorObj]);
 
-  // Proceed from BUILD step to PREVIEW step after strict validation
-  const handleProceedToPreview = () => {
+  // Check if any selected item is currently routed to a different vendor than the top-selected vendor
+  const itemsAssignedToOtherVendorsCount = useMemo(() => {
+    if (!selectedVendorId) return 0;
+    return syncedSelectedItems.filter((entry) => {
+      const vInfo = resolveEffectiveVendor(entry.item, entry.vendorOverrideId);
+      return vInfo.vendorId !== selectedVendorId;
+    }).length;
+  }, [syncedSelectedItems, selectedVendorId, vendors, selectedVendorObj]);
+
+  // Common validation before placing or previewing POs
+  const validateBeforeSubmit = (): boolean => {
     setValidationError(null);
 
     if (syncedSelectedItems.length === 0) {
-      setValidationError('Please search and select at least one inventory item to order.');
-      return;
+      setValidationError('Please search and add at least one inventory item to order.');
+      workspaceBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+      return false;
     }
 
     if (itemsMissingVendor.length > 0) {
       const names = itemsMissingVendor.map((e) => e.item.name).join(', ');
       setValidationError(
-        `Primary Vendor not assigned for this item (${names}). Please assign a Primary Vendor or remove the item before continuing.`
+        `Please select a vendor for: ${names}. Choose a vendor in "Select Vendor" at the top or pick a vendor on each item row.`
       );
-      return;
+      workspaceBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+      return false;
     }
 
     if (itemsWithInvalidQty.length > 0) {
       const firstInvalid = itemsWithInvalidQty[0];
       setValidationError(
-        `Please enter a valid manual quantity greater than 0 for "${firstInvalid.item.name}".`
+        `Please enter a valid quantity greater than 0 for "${firstInvalid.item.name}".`
       );
-      qtyInputRefs.current[firstInvalid.item.id]?.focus();
-      return;
+      focusItemQtyInput(firstInvalid.item.id);
+      return false;
     }
 
-    // Expand all supplier groups by default in the preview screen
+    if (supplierGroups.length === 0) {
+      setValidationError('No valid supplier order groups found. Please select a vendor and items.');
+      return false;
+    }
+
+    return true;
+  };
+
+  // PRIMARY ACTION: Place Purchase Order(s) directly in Firestore without auto-sending WhatsApp
+  const handlePlacePurchaseOrders = async () => {
+    if (placeOrderLockRef.current || isPlacingOrder || isDispatchingAll) return;
+    if (!validateBeforeSubmit()) return;
+
+    placeOrderLockRef.current = true;
+    setIsPlacingOrder(true);
+    setValidationError(null);
+
+    try {
+      const createdSummaries: CreatedPurchaseOrderSummary[] = [];
+      const baseTimestamp = Date.now();
+
+      for (let i = 0; i < supplierGroups.length; i++) {
+        const group = supplierGroups[i];
+        const liveVendor = vendors.find((v) => v.id === group.vendorId);
+        const phoneToUse = (
+          editingVendorPhone[group.vendorId] ??
+          liveVendor?.phone ??
+          liveVendor?.mobile ??
+          group.vendorPhone ??
+          ''
+        ).trim();
+
+        const uniqueSuffix = String((baseTimestamp + i * 7) % 1000000).padStart(6, '0');
+        const poNumber = `PO-${uniqueSuffix}`;
+
+        const poItemsPayload = group.items.map((it) => ({
+          itemId: it.item.id,
+          itemName: it.item.name,
+          unit: it.unit,
+          orderedQty: it.orderedQty,
+          estimatedRate: it.estimatedRate,
+          estimatedAmount: it.estimatedAmount,
+          reason: 'Supplier PO replenishment',
+        }));
+
+        const createdPoId = await createPurchaseOrder(restaurantId, {
+          poNumber,
+          vendorId: group.vendorId,
+          vendorName: group.vendorName,
+          vendorPhone: phoneToUse,
+          items: poItemsPayload,
+          actorUid: userUid,
+          actorName: userName,
+        });
+
+        createdSummaries.push({
+          poId: createdPoId,
+          poNumber,
+          vendorId: group.vendorId,
+          vendorName: group.vendorName,
+          itemCount: poItemsPayload.length,
+        });
+      }
+
+      onOrderSentOrUpdated?.();
+      if (onOrdersCreated) {
+        onOrdersCreated(createdSummaries);
+      } else {
+        onClose();
+      }
+    } catch (err: any) {
+      console.error('Failed to place purchase order(s):', err);
+      setValidationError(
+        err?.message || 'Failed to create Purchase Order in Firestore. Please try again.'
+      );
+      workspaceBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    } finally {
+      placeOrderLockRef.current = false;
+      setIsPlacingOrder(false);
+    }
+  };
+
+  // Optional secondary action: Proceed to WhatsApp Preview & Dispatch step
+  const handleProceedToPreview = () => {
+    if (!validateBeforeSubmit()) return;
+
     const initialExpanded: Record<string, boolean> = {};
     const initialPhoneMap: Record<string, string> = {};
     supplierGroups.forEach((g) => {
@@ -544,7 +834,6 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
         userRole: userRole || 'STOREKEEPER',
       });
 
-      // Only mark SENT after official WhatsApp API accepts the message
       await updatePurchaseOrderStatus(
         restaurantId,
         createdPoId,
@@ -567,13 +856,16 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
         items: group.items,
         createdPoId,
         poNumber,
-        poObject: { ...poObject, status: 'SENT', vendorPhone: sendRes.recipientPhone || phoneToUse },
+        poObject: {
+          ...poObject,
+          status: 'SENT',
+          vendorPhone: sendRes.recipientPhone || phoneToUse,
+        },
         messageBody,
         status: 'SENT',
         whatsappMessageId: sendRes.messageId,
       };
     } catch (sendErr: any) {
-      // Do NOT mark failed orders as SENT — PO remains DRAFT in Firestore so it can be retried
       return {
         vendorId: group.vendorId,
         vendorName: group.vendorName,
@@ -591,25 +883,14 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
     }
   };
 
-  // Confirm & Send All Orders handler
+  // Confirm & Send All Orders via WhatsApp handler (only when explicitly confirmed in Preview step)
   const handleConfirmAndSendAllOrders = async () => {
-    if (isDispatchingAll) return;
-    setValidationError(null);
-
-    if (itemsMissingVendor.length > 0) {
-      setValidationError('Primary Vendor not assigned for this item.');
-      return;
-    }
-
-    if (itemsWithInvalidQty.length > 0 || supplierGroups.length === 0) {
-      setValidationError('All selected items must have a valid quantity greater than zero.');
-      return;
-    }
+    if (isDispatchingAll || isPlacingOrder) return;
+    if (!validateBeforeSubmit()) return;
 
     setStep('DISPATCH');
     setIsDispatchingAll(true);
 
-    // Initialize all supplier groups to SENDING
     const initialRecords: Record<string, VendorDispatchRecord> = {};
     supplierGroups.forEach((group) => {
       const existing = dispatchRecords[group.vendorId];
@@ -627,7 +908,6 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
     });
     setDispatchRecords(initialRecords);
 
-    // Process each supplier order independently so one failure never blocks or loses others
     for (let i = 0; i < supplierGroups.length; i++) {
       const group = supplierGroups[i];
       const existing = initialRecords[group.vendorId];
@@ -694,7 +974,10 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
   };
 
   // Save updated vendor phone number and optionally retry
-  const handleSaveVendorPhoneInline = async (vendorId: string, autoRetryAfterSave = false) => {
+  const handleSaveVendorPhoneInline = async (
+    vendorId: string,
+    autoRetryAfterSave = false
+  ) => {
     const rawPhone = (editingVendorPhone[vendorId] || '').trim();
     const digits = rawPhone.replace(/\D/g, '');
     if (digits.length < 10) {
@@ -727,8 +1010,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
     if (!record.createdPoId || !record.messageBody) return;
     const rawPhone = (editingVendorPhone[record.vendorId] ?? record.vendorPhone ?? '').trim();
     const cleanDigits = rawPhone.replace(/\D/g, '');
-    const normalizedDigits =
-      cleanDigits.length === 10 ? `91${cleanDigits}` : cleanDigits;
+    const normalizedDigits = cleanDigits.length === 10 ? `91${cleanDigits}` : cleanDigits;
     const encoded = encodeURIComponent(record.messageBody);
     const waUrl = normalizedDigits
       ? `https://wa.me/${normalizedDigits}?text=${encoded}`
@@ -769,88 +1051,111 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
   const sentOrdersCount = dispatchRecordsList.filter((r) => r.status === 'SENT').length;
   const failedOrdersCount = dispatchRecordsList.filter((r) => r.status === 'FAILED').length;
 
-  return (
+  const placeOrderButtonLabel = isPlacingOrder
+    ? 'Creating Order...'
+    : supplierGroups.length > 1
+      ? `Place ${supplierGroups.length} Purchase Orders`
+      : 'Place Purchase Order';
+
+  const workspaceContent = (
     <div
       id="smart-supplier-po-workspace"
-      className="fixed inset-0 z-50 w-full h-screen h-[100dvh] bg-stone-50 flex flex-col overflow-hidden select-none sm:select-auto"
+      className="fixed inset-0 z-[80] max-h-dvh w-full bg-stone-50 flex flex-col overflow-hidden"
       role="dialog"
       aria-modal="true"
       aria-labelledby="smart-po-workspace-title"
     >
       {/* ================================================================= */}
-      {/* STICKY TOP WORKSPACE HEADER                                       */}
+      {/* STICKY TOP WORKSPACE HEADER (SAFE-AREA AWARE)                     */}
       {/* ================================================================= */}
-      <header className="shrink-0 bg-white border-b border-stone-200 px-4 sm:px-6 py-3 flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3 min-w-0">
-          {step === 'PREVIEW' && (
-            <button
-              type="button"
-              onClick={() => setStep('BUILD')}
-              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg border border-stone-200 text-stone-700 hover:bg-stone-100 transition-colors shrink-0"
-              aria-label="Back to item selection"
-            >
-              <ArrowLeft className="w-4 h-4" />
-            </button>
-          )}
-          <div className="min-w-0">
-            <h2
-              id="smart-po-workspace-title"
-              className="text-sm sm:text-base font-bold text-stone-900 truncate"
-            >
-              {step === 'BUILD'
-                ? 'Create Supplier Purchase Order'
-                : step === 'PREVIEW'
-                ? `${supplierGroups.length} ${
-                    supplierGroups.length === 1 ? 'SUPPLIER ORDER' : 'SUPPLIER ORDERS'
-                  } READY`
-                : 'Supplier Purchase Order Dispatch Status'}
-            </h2>
-            <p className="text-[11px] text-stone-500 truncate">
-              {step === 'BUILD'
-                ? 'Search inventory items, enter manual quantities, and group automatically by Primary Vendor'
-                : step === 'PREVIEW'
-                ? 'Review automatic supplier-wise order grouping before sending via WhatsApp'
-                : 'Real-time Purchase Order creation and WhatsApp dispatch status per supplier'}
-            </p>
+      <header className="shrink-0 bg-white border-b border-stone-200 pt-[env(safe-area-inset-top)] shadow-2xs">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 py-3 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+            {step === 'PREVIEW' ? (
+              <button
+                type="button"
+                disabled={isDispatchingAll || isPlacingOrder}
+                onClick={() => setStep('BUILD')}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg border border-stone-200 text-stone-700 hover:bg-stone-100 transition-colors shrink-0 disabled:opacity-50"
+                aria-label="Back to item selection"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={isDispatchingAll || isPlacingOrder}
+                onClick={onClose}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg border border-stone-200 text-stone-700 hover:bg-stone-100 transition-colors shrink-0 disabled:opacity-50"
+                aria-label="Back to Purchase Orders"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+            )}
+            <div className="min-w-0">
+              <h2
+                id="smart-po-workspace-title"
+                className="text-sm sm:text-base font-bold text-stone-900 truncate"
+              >
+                {step === 'BUILD'
+                  ? 'Create Supplier Purchase Order'
+                  : step === 'PREVIEW'
+                    ? `${supplierGroups.length} ${
+                        supplierGroups.length === 1 ? 'Supplier Order' : 'Supplier Orders'
+                      } Ready`
+                    : 'Supplier Order Dispatch Status'}
+              </h2>
+              <p className="text-[11px] text-stone-500 truncate">
+                {step === 'BUILD'
+                  ? 'Select vendor, add inventory items with quantities, and place supplier POs'
+                  : step === 'PREVIEW'
+                    ? 'Review supplier-wise orders and optional WhatsApp message preview'
+                    : 'Purchase Order creation and WhatsApp dispatch status per supplier'}
+              </p>
+            </div>
           </div>
-        </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            id="close-smart-po-workspace-btn"
-            type="button"
-            disabled={isDispatchingAll}
-            onClick={onClose}
-            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-stone-200 hover:bg-stone-100 text-stone-700 text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
-          >
-            <X className="w-4 h-4" />
-            <span>{step === 'DISPATCH' ? 'Done' : 'Cancel'}</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              id="close-smart-po-workspace-btn"
+              type="button"
+              disabled={isDispatchingAll || isPlacingOrder}
+              onClick={onClose}
+              className="min-h-[40px] px-3 py-1.5 rounded-lg border border-stone-200 hover:bg-stone-100 text-stone-700 text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
+            >
+              <X className="w-4 h-4" />
+              <span>{step === 'DISPATCH' ? 'Done' : 'Close'}</span>
+            </button>
+          </div>
         </div>
       </header>
 
       {/* ================================================================= */}
-      {/* SCROLLABLE MAIN WORKSPACE BODY                                    */}
+      {/* SCROLLABLE MAIN WORKSPACE BODY (min-h-0 CRITICAL FOR MOBILE FLEX) */}
       {/* ================================================================= */}
-      <div className="flex-1 overflow-y-auto overflow-x-hidden overscroll-contain">
-        <div className="max-w-7xl mx-auto w-full p-4 sm:p-6 space-y-5">
-          {/* Validation / Missing Vendor Banner */}
+      <div
+        ref={workspaceBodyRef}
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain"
+      >
+        <div className="max-w-7xl mx-auto w-full px-3 sm:px-6 pt-4 pb-8 sm:py-6 space-y-4 sm:space-y-5">
+          {/* Validation / Error Banner */}
           {validationError && (
             <div
               id="po-workspace-validation-error"
-              className="rounded-xl bg-rose-50 border border-rose-200 p-4 flex items-start justify-between gap-3 text-xs text-rose-900"
+              role="alert"
+              className="rounded-xl bg-rose-50 border border-rose-200 p-3.5 sm:p-4 flex items-start justify-between gap-3 text-xs text-rose-900"
             >
               <div className="flex items-start gap-2.5">
                 <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                 <div className="space-y-1">
-                  <p className="font-bold">Cannot Proceed with Purchase Order</p>
+                  <p className="font-bold">Action Required</p>
                   <p className="text-rose-800 leading-relaxed">{validationError}</p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setValidationError(null)}
-                className="p-1 rounded hover:bg-rose-100 text-rose-700 shrink-0"
+                className="p-1.5 rounded-lg hover:bg-rose-100 text-rose-700 shrink-0"
                 aria-label="Dismiss error"
               >
                 <X className="w-4 h-4" />
@@ -859,20 +1164,281 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
           )}
 
           {/* ============================================================= */}
-          {/* STEP 1: BUILD — SEARCH ITEMS, MANUAL QTY & AUTO VENDOR GROUP  */}
+          {/* STEP 1: BUILD — VENDOR SELECTION, ITEM SEARCH & GROUPING      */}
           {/* ============================================================= */}
           {step === 'BUILD' && (
             <>
-              {/* Prominent Search Field at Top */}
-              <div
+              {/* 1. PROMINENT SEARCHABLE SELECT VENDOR CONTROL */}
+              <section
+                ref={vendorDropdownRef}
+                aria-label="Select Vendor"
+                className="bg-white rounded-xl border border-stone-200 p-4 sm:p-5 space-y-3 relative"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                  <div>
+                    <label
+                      htmlFor="po-vendor-select-trigger"
+                      className="block text-xs sm:text-sm font-bold text-stone-900"
+                    >
+                      Select Vendor
+                    </label>
+                    <p className="text-[11px] text-stone-500">
+                      Choose a supplier manually or let items use their Primary Vendor for multi-vendor grouping.
+                    </p>
+                  </div>
+
+                  {selectedVendorObj && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedVendorId('');
+                        setVendorSearchQuery('');
+                      }}
+                      className="self-start sm:self-auto text-xs font-semibold text-stone-500 hover:text-stone-900 underline underline-offset-2 whitespace-nowrap"
+                    >
+                      Reset to Auto
+                    </button>
+                  )}
+                </div>
+
+                {/* Dropdown Trigger Button */}
+                <button
+                  id="po-vendor-select-trigger"
+                  type="button"
+                  onClick={() => {
+                    setIsVendorDropdownOpen((open) => {
+                      const next = !open;
+                      if (next) {
+                        setTimeout(() => vendorSearchInputRef.current?.focus(), 40);
+                      }
+                      return next;
+                    });
+                  }}
+                  aria-expanded={isVendorDropdownOpen}
+                  aria-haspopup="listbox"
+                  className={`w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border text-left flex items-center justify-between gap-3 transition-colors ${
+                    isVendorDropdownOpen
+                      ? 'border-amber-600 bg-white ring-2 ring-amber-500/15'
+                      : 'border-stone-300 bg-stone-50/70 hover:bg-white'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <Building2
+                      className={`w-4 h-4 shrink-0 ${
+                        selectedVendorObj ? 'text-amber-700' : 'text-stone-400'
+                      }`}
+                    />
+                    <div className="min-w-0 flex-1">
+                      {selectedVendorObj ? (
+                        <>
+                          <p className="text-sm font-bold text-stone-900 truncate">
+                            {selectedVendorObj.name}
+                          </p>
+                          <p className="text-[11px] text-stone-500 truncate">
+                            {getVendorContactLine(selectedVendorObj)}
+                          </p>
+                        </>
+                      ) : suggestedPrimaryVendors.length === 1 ? (
+                        <>
+                          <p className="text-sm font-semibold text-stone-800 truncate">
+                            Suggested: {suggestedPrimaryVendors[0].name}
+                          </p>
+                          <p className="text-[11px] text-stone-500 truncate">
+                            Auto-selected from item Primary Vendor · Tap to choose a different vendor
+                          </p>
+                        </>
+                      ) : suggestedPrimaryVendors.length > 1 ? (
+                        <>
+                          <p className="text-sm font-semibold text-stone-800 truncate">
+                            Auto-Grouped ({suggestedPrimaryVendors.length} Primary Vendors)
+                          </p>
+                          <p className="text-[11px] text-stone-500 truncate">
+                            {suggestedPrimaryVendors.map((v) => v.name).join(', ')} · Tap to select a default vendor
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <p className="text-sm font-medium text-stone-600 truncate">
+                            Select Vendor (or use Item Primary Vendor)
+                          </p>
+                          <p className="text-[11px] text-stone-400 truncate">
+                            {sortedVendors.length}{' '}
+                            {sortedVendors.length === 1 ? 'supplier' : 'suppliers'} available in your database
+                          </p>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <ChevronDown
+                    className={`w-4 h-4 text-stone-500 shrink-0 transition-transform ${
+                      isVendorDropdownOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {/* Searchable Vendor Dropdown Panel */}
+                {isVendorDropdownOpen && (
+                  <div
+                    id="po-vendor-dropdown-list"
+                    role="listbox"
+                    className="mt-1 bg-white rounded-xl border border-stone-200 shadow-lg overflow-hidden z-30"
+                  >
+                    <div className="p-2.5 border-b border-stone-100 bg-stone-50/70">
+                      <div className="relative">
+                        <Search className="w-4 h-4 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          ref={vendorSearchInputRef}
+                          id="po-vendor-search-input"
+                          type="text"
+                          autoComplete="off"
+                          placeholder="Search vendors by name or phone..."
+                          value={vendorSearchQuery}
+                          onChange={(e) => setVendorSearchQuery(e.target.value)}
+                          className="w-full min-h-[42px] pl-9 pr-9 py-2 text-sm border border-stone-300 rounded-lg bg-white text-stone-900 placeholder:text-stone-400 focus:outline-none focus:border-amber-600"
+                        />
+                        {vendorSearchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVendorSearchQuery('');
+                              vendorSearchInputRef.current?.focus();
+                            }}
+                            className="min-h-[36px] min-w-[36px] flex items-center justify-center absolute right-1 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700"
+                            aria-label="Clear vendor search"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="max-h-64 overflow-y-auto divide-y divide-stone-100">
+                      {/* Auto / Primary Vendor mode option */}
+                      {!vendorSearchQuery.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedVendorId('');
+                            setIsVendorDropdownOpen(false);
+                          }}
+                          className={`w-full text-left px-3.5 py-3 flex items-center justify-between gap-3 min-h-[48px] transition-colors ${
+                            !selectedVendorId ? 'bg-amber-50/70' : 'hover:bg-stone-50'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs sm:text-sm font-semibold text-stone-800">
+                              Auto — Use each item&apos;s Primary Vendor
+                            </p>
+                            <p className="text-[11px] text-stone-500">
+                              Best for multi-vendor orders with automatic supplier-wise grouping
+                            </p>
+                          </div>
+                          {!selectedVendorId && (
+                            <Check className="w-4 h-4 text-amber-700 shrink-0" />
+                          )}
+                        </button>
+                      )}
+
+                      {filteredVendors.length === 0 ? (
+                        <div className="p-5 text-center text-xs text-stone-500">
+                          {sortedVendors.length === 0
+                            ? 'No vendors found in your database. Add a vendor in the Vendors section first.'
+                            : `No vendors matching "${vendorSearchQuery}".`}
+                        </div>
+                      ) : (
+                        filteredVendors.map((vendor) => {
+                          const isSelected = selectedVendorId === vendor.id;
+                          const isSuggestedPrimary = suggestedPrimaryVendors.some(
+                            (sv) => sv.id === vendor.id
+                          );
+                          const phone = (vendor.phone || vendor.mobile || '').trim();
+                          return (
+                            <button
+                              key={vendor.id}
+                              id={`po-vendor-option-${vendor.id}`}
+                              type="button"
+                              onClick={() => {
+                                setSelectedVendorId(vendor.id);
+                                setIsVendorDropdownOpen(false);
+                                setValidationError(null);
+                              }}
+                              className={`w-full text-left px-3.5 py-3 flex items-center justify-between gap-3 min-h-[52px] transition-colors ${
+                                isSelected ? 'bg-amber-50/70' : 'hover:bg-stone-50'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="text-xs sm:text-sm font-bold text-stone-900 truncate">
+                                    {vendor.name}
+                                  </span>
+                                  {isSuggestedPrimary && (
+                                    <span className="text-[11px] font-semibold text-amber-700">
+                                      · Primary Vendor
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 mt-0.5 text-[11px] text-stone-500 flex-wrap">
+                                  {phone ? (
+                                    <span className="inline-flex items-center gap-1 font-mono tabular-nums text-stone-600">
+                                      <Phone className="w-3 h-3 text-stone-400" />
+                                      {phone}
+                                    </span>
+                                  ) : (
+                                    <span>No phone saved</span>
+                                  )}
+                                  {vendor.contactPerson?.trim() && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="inline-flex items-center gap-1">
+                                        <User className="w-3 h-3 text-stone-400" />
+                                        {vendor.contactPerson}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+
+                              {isSelected && (
+                                <Check className="w-4 h-4 text-amber-700 shrink-0" />
+                              )}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Contextual helper when a top vendor is selected AND some items belong to other primary vendors */}
+                {selectedVendorObj && itemsAssignedToOtherVendorsCount > 0 && (
+                  <div className="rounded-lg bg-stone-50 border border-stone-200 px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                    <p className="text-stone-700 leading-relaxed">
+                      <strong>{selectedVendorObj.name}</strong> is set as default for items without a Primary Vendor.{' '}
+                      {itemsAssignedToOtherVendorsCount}{' '}
+                      {itemsAssignedToOtherVendorsCount === 1 ? 'item uses' : 'items use'} another Primary Vendor.
+                    </p>
+                    <button
+                      id="po-apply-vendor-all-btn"
+                      type="button"
+                      onClick={handleApplyTopVendorToAllItems}
+                      className="min-h-[38px] px-3 py-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                    >
+                      Apply {selectedVendorObj.name} to All Items
+                    </button>
+                  </div>
+                )}
+              </section>
+
+              {/* 2. SEARCH & ADD INVENTORY ITEMS */}
+              <section
                 ref={searchContainerRef}
                 className="bg-white rounded-xl border border-stone-200 p-4 sm:p-5 relative"
               >
                 <label
                   htmlFor="po-item-search-input"
-                  className="block text-xs font-bold text-stone-800 mb-2"
+                  className="block text-xs sm:text-sm font-bold text-stone-900 mb-2"
                 >
-                  Search & Add Inventory Items
+                  Search &amp; Add Inventory Items
                 </label>
 
                 <div className="relative">
@@ -882,14 +1448,14 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                     id="po-item-search-input"
                     type="text"
                     autoComplete="off"
-                    placeholder="Search Inventory Items..."
+                    placeholder="Search Inventory Items (e.g. Rice, Oil, Onion)..."
                     value={searchQuery}
                     onFocus={() => setIsSearchFocused(true)}
                     onChange={(e) => {
                       setSearchQuery(e.target.value);
                       setIsSearchFocused(true);
                     }}
-                    className="w-full min-h-[44px] pl-10 pr-10 py-2.5 text-sm border border-stone-300 rounded-xl bg-stone-50/60 focus:bg-white focus:outline-none focus:border-amber-600 text-stone-900 placeholder:text-stone-400 transition-colors"
+                    className="w-full min-h-[46px] pl-10 pr-10 py-2.5 text-sm border border-stone-300 rounded-xl bg-stone-50/60 focus:bg-white focus:outline-none focus:border-amber-600 text-stone-900 placeholder:text-stone-400 transition-colors"
                   />
                   {searchQuery && (
                     <button
@@ -914,26 +1480,26 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                   >
                     {searchResults.length === 0 ? (
                       <div className="p-4 text-center text-xs text-stone-400">
-                        No matching inventory items found for "{searchQuery}".
+                        No matching inventory items found for &ldquo;{searchQuery}&rdquo;.
                       </div>
                     ) : (
                       searchResults.map((item) => {
                         const isAlreadySelected = selectedItemIdsSet.has(item.id);
-                        const vInfo = resolveItemVendor(item);
+                        const vInfo = resolveEffectiveVendor(item);
                         return (
                           <button
                             key={item.id}
                             id={`po-search-option-${item.id}`}
                             type="button"
                             onClick={() => handleSelectItemFromSearch(item)}
-                            className={`w-full text-left px-4 py-3 flex items-center justify-between gap-3 transition-colors min-h-[52px] ${
+                            className={`w-full text-left px-3.5 sm:px-4 py-3 flex items-center justify-between gap-3 transition-colors min-h-[54px] ${
                               isAlreadySelected
                                 ? 'bg-amber-50/50 hover:bg-amber-50'
                                 : 'hover:bg-stone-50'
                             }`}
                           >
                             <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2 flex-wrap">
+                              <div className="flex items-center gap-1.5 flex-wrap">
                                 <span className="text-xs sm:text-sm font-bold text-stone-900 truncate">
                                   {item.name}
                                 </span>
@@ -944,15 +1510,16 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                                 {vInfo.hasValidVendor ? (
                                   <span>
                                     Vendor: <strong className="text-stone-700">{vInfo.vendorName}</strong>
+                                    {vInfo.source === 'selected' ? ' (Selected)' : ''}
                                   </span>
                                 ) : (
-                                  <span className="text-rose-600 font-semibold">
-                                    Primary Vendor not assigned for this item.
+                                  <span className="text-amber-700 font-semibold">
+                                    No Primary Vendor — assign after adding
                                   </span>
                                 )}
                                 <span aria-hidden="true">·</span>
                                 <span className="font-mono tabular-nums">
-                                  Available Stock: {item.currentStock} {item.unit}
+                                  Stock: {item.currentStock} {item.unit}
                                 </span>
                               </div>
                             </div>
@@ -960,11 +1527,11 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                             <div className="shrink-0">
                               {isAlreadySelected ? (
                                 <span className="text-xs font-semibold text-amber-700 whitespace-nowrap">
-                                  Added (Edit Qty)
+                                  Added
                                 </span>
                               ) : (
-                                <span className="text-xs font-semibold text-stone-900 underline-offset-2 hover:underline whitespace-nowrap">
-                                  + Select Item
+                                <span className="text-xs font-semibold text-stone-900 whitespace-nowrap">
+                                  + Add
                                 </span>
                               )}
                             </div>
@@ -974,102 +1541,24 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                     )}
                   </div>
                 )}
-              </div>
+              </section>
 
-              {/* Missing Vendor Alert Block if any selected item lacks a Primary Vendor */}
-              {itemsMissingVendor.length > 0 && (
-                <div
-                  id="missing-vendor-warning-box"
-                  className="bg-amber-50 border border-amber-300 rounded-xl p-4 space-y-3 text-xs text-amber-950"
-                >
-                  <div className="flex items-start gap-2.5">
-                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                    <div className="space-y-1">
-                      <p className="font-bold text-amber-950">
-                        Primary Vendor not assigned for this item.
-                      </p>
-                      <p className="text-amber-900 leading-relaxed">
-                        Every ordered item must have an assigned Primary Vendor so STOQO can group supplier orders accurately. Resolve or remove the affected item(s) below before proceeding:
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="space-y-2 pl-6">
-                    {itemsMissingVendor.map(({ item }) => (
-                      <div
-                        key={item.id}
-                        className="bg-white rounded-lg border border-amber-200 p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                      >
-                        <div>
-                          <span className="font-bold text-stone-900">{item.name}</span>
-                          <span className="text-rose-600 font-semibold ml-2">
-                            — Primary Vendor not assigned for this item.
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-2 flex-wrap">
-                          {vendors.length > 0 && (
-                            <>
-                              <select
-                                value={assigningVendorForItem[item.id] || ''}
-                                onChange={(e) =>
-                                  setAssigningVendorForItem((prev) => ({
-                                    ...prev,
-                                    [item.id]: e.target.value,
-                                  }))
-                                }
-                                className="min-h-[38px] px-2.5 py-1 text-xs border border-stone-300 rounded-lg bg-white text-stone-800"
-                              >
-                                <option value="">Assign Primary Vendor...</option>
-                                {vendors.map((v) => (
-                                  <option key={v.id} value={v.id}>
-                                    {v.name}
-                                  </option>
-                                ))}
-                              </select>
-                              <button
-                                type="button"
-                                disabled={
-                                  !assigningVendorForItem[item.id] ||
-                                  savingItemVendorId === item.id
-                                }
-                                onClick={() => handleAssignPrimaryVendorToItem(item.id)}
-                                className="min-h-[38px] px-3 py-1 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-semibold disabled:opacity-40 whitespace-nowrap"
-                              >
-                                {savingItemVendorId === item.id ? 'Saving...' : 'Save Vendor'}
-                              </button>
-                            </>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveItem(item.id)}
-                            className="min-h-[38px] px-3 py-1 border border-rose-200 hover:bg-rose-50 text-rose-700 rounded-lg text-xs font-semibold whitespace-nowrap"
-                          >
-                            Remove Item
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Clean Selected Items List (Desktop Table & Mobile Cards) */}
-              <div className="bg-white rounded-xl border border-stone-200 overflow-hidden">
+              {/* 3. SELECTED ORDER ITEMS (WITH PER-ITEM VENDOR OVERRIDE & QTY) */}
+              <section className="bg-white rounded-xl border border-stone-200 overflow-hidden">
                 <div className="px-4 sm:px-5 py-3.5 border-b border-stone-200 flex items-center justify-between gap-2">
                   <div>
                     <h3 className="text-xs sm:text-sm font-bold text-stone-900">
                       Selected Order Items ({syncedSelectedItems.length})
                     </h3>
                     <p className="text-[11px] text-stone-500">
-                      Enter order quantity manually for each item. Items are automatically grouped by their Primary Vendor.
+                      Enter quantities manually. You can change the vendor for any item below.
                     </p>
                   </div>
                   {syncedSelectedItems.length > 0 && (
                     <button
                       type="button"
                       onClick={() => setSelectedItems([])}
-                      className="text-xs font-semibold text-stone-500 hover:text-rose-600 transition-colors whitespace-nowrap"
+                      className="min-h-[36px] px-2.5 text-xs font-semibold text-stone-500 hover:text-rose-600 transition-colors whitespace-nowrap"
                     >
                       Clear All
                     </button>
@@ -1077,53 +1566,83 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                 </div>
 
                 {syncedSelectedItems.length === 0 ? (
-                  <div className="p-10 sm:p-14 text-center space-y-2">
+                  <div className="p-8 sm:p-12 text-center space-y-2">
                     <Package className="w-8 h-8 text-stone-300 mx-auto" />
                     <p className="text-sm font-semibold text-stone-700">
-                      No inventory items selected yet
+                      No inventory items added yet
                     </p>
                     <p className="text-xs text-stone-500 max-w-md mx-auto">
-                      Use the search bar above to find items (e.g. Rice, Oil, Tomato, Sugar), select them, and enter the exact quantity to order.
+                      Select a vendor above (optional) and search inventory items to build one or more supplier Purchase Orders.
                     </p>
                   </div>
                 ) : (
                   <>
-                    {/* Desktop & Tablet Clean Table: ITEM | VENDOR | QTY | UNIT | ACTION */}
+                    {/* Desktop & Tablet Table */}
                     <div className="hidden md:block overflow-x-auto">
                       <table className="w-full text-left text-xs text-stone-700">
                         <thead className="bg-stone-50 border-b border-stone-200 text-[11px] font-bold text-stone-600 uppercase tracking-wider">
                           <tr>
-                            <th className="py-3 px-5">ITEM</th>
-                            <th className="py-3 px-4">VENDOR</th>
-                            <th className="py-3 px-4 w-48">QTY</th>
-                            <th className="py-3 px-4 w-24">UNIT</th>
-                            <th className="py-3 px-5 text-right w-28">ACTION</th>
+                            <th className="py-3 px-5">Item</th>
+                            <th className="py-3 px-4 w-64">Vendor</th>
+                            <th className="py-3 px-4 w-44">Order Qty</th>
+                            <th className="py-3 px-4 w-20">Unit</th>
+                            <th className="py-3 px-5 text-right w-24">Action</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-stone-100">
-                          {syncedSelectedItems.map(({ item, qtyInput }) => {
-                            const vInfo = resolveItemVendor(item);
+                          {syncedSelectedItems.map(({ item, qtyInput, vendorOverrideId }) => {
+                            const primaryVendor = resolvePrimaryVendor(item);
+                            const effectiveVendor = resolveEffectiveVendor(item, vendorOverrideId);
+                            const missingMasterPrimary = !primaryVendor.hasValidVendor;
+
                             return (
                               <tr key={item.id} className="hover:bg-stone-50/70 transition-colors">
                                 <td className="py-3.5 px-5">
                                   <p className="font-bold text-stone-900 text-sm">{item.name}</p>
-                                  <p className="text-[11px] text-stone-500 mt-0.5">
-                                    Vendor: {vInfo.hasValidVendor ? vInfo.vendorName : 'Unassigned'} · Available Stock:{' '}
-                                    <span className="font-mono tabular-nums font-semibold text-stone-700">
-                                      {item.currentStock} {item.unit}
-                                    </span>
+                                  <p className="text-[11px] text-stone-500 mt-0.5 font-mono tabular-nums">
+                                    Available Stock: {item.currentStock} {item.unit}
                                   </p>
                                 </td>
                                 <td className="py-3.5 px-4">
-                                  {vInfo.hasValidVendor ? (
-                                    <span className="font-semibold text-stone-800">
-                                      {vInfo.vendorName}
-                                    </span>
-                                  ) : (
-                                    <span className="text-rose-600 font-semibold">
-                                      Primary Vendor not assigned for this item.
-                                    </span>
-                                  )}
+                                  <div className="space-y-1">
+                                    <select
+                                      id={`po-item-vendor-select-${item.id}`}
+                                      aria-label={`Vendor for ${item.name}`}
+                                      value={effectiveVendor.vendorId}
+                                      onChange={(e) =>
+                                        handleItemVendorChange(item.id, e.target.value)
+                                      }
+                                      className={`w-full min-h-[40px] px-2.5 py-1.5 text-xs font-semibold rounded-lg border bg-white focus:outline-none focus:border-amber-600 ${
+                                        effectiveVendor.hasValidVendor
+                                          ? 'border-stone-300 text-stone-900'
+                                          : 'border-rose-300 bg-rose-50/50 text-rose-700'
+                                      }`}
+                                    >
+                                      {!effectiveVendor.hasValidVendor && (
+                                        <option value="">Select Vendor...</option>
+                                      )}
+                                      {sortedVendors.map((v) => (
+                                        <option key={v.id} value={v.id}>
+                                          {v.name}
+                                          {primaryVendor.vendorId === v.id ? ' (Primary)' : ''}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {missingMasterPrimary && effectiveVendor.hasValidVendor && (
+                                      <button
+                                        type="button"
+                                        disabled={savingItemVendorId === item.id}
+                                        onClick={() =>
+                                          handleSaveAsPrimaryVendor(item.id, effectiveVendor.vendorId)
+                                        }
+                                        className="text-[11px] font-medium text-amber-700 hover:text-amber-900 underline underline-offset-2 disabled:opacity-50"
+                                      >
+                                        {savingItemVendorId === item.id
+                                          ? 'Saving...'
+                                          : 'Save as item Primary Vendor'}
+                                      </button>
+                                    )}
+                                  </div>
                                 </td>
                                 <td className="py-3.5 px-4">
                                   <input
@@ -1135,10 +1654,10 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                                     inputMode="decimal"
                                     min="0.01"
                                     step="any"
-                                    placeholder="Enter quantity"
+                                    placeholder="Enter qty"
                                     value={qtyInput}
                                     onChange={(e) => handleQtyChange(item.id, e.target.value)}
-                                    className="w-40 min-h-[40px] px-3 py-1.5 text-sm font-mono tabular-nums font-bold text-stone-900 border border-stone-300 rounded-lg bg-white focus:outline-none focus:border-amber-600 placeholder:font-sans placeholder:font-normal placeholder:text-stone-400"
+                                    className="w-36 min-h-[40px] px-3 py-1.5 text-sm font-mono tabular-nums font-bold text-stone-900 border border-stone-300 rounded-lg bg-white focus:outline-none focus:border-amber-600 placeholder:font-sans placeholder:font-normal placeholder:text-stone-400"
                                   />
                                 </td>
                                 <td className="py-3.5 px-4 font-semibold text-stone-700">
@@ -1149,7 +1668,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                                     id={`po-remove-item-${item.id}`}
                                     type="button"
                                     onClick={() => handleRemoveItem(item.id)}
-                                    className="min-h-[38px] px-3 py-1.5 rounded-lg text-rose-600 hover:bg-rose-50 font-semibold inline-flex items-center gap-1 transition-colors"
+                                    className="min-h-[38px] px-2.5 py-1.5 rounded-lg text-rose-600 hover:bg-rose-50 font-semibold inline-flex items-center gap-1 transition-colors"
                                   >
                                     <Trash2 className="w-3.5 h-3.5" />
                                     <span>Remove</span>
@@ -1164,23 +1683,16 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
 
                     {/* Mobile Touch-Friendly Stacked Item Cards */}
                     <div className="md:hidden divide-y divide-stone-200">
-                      {syncedSelectedItems.map(({ item, qtyInput }) => {
-                        const vInfo = resolveItemVendor(item);
+                      {syncedSelectedItems.map(({ item, qtyInput, vendorOverrideId }) => {
+                        const primaryVendor = resolvePrimaryVendor(item);
+                        const effectiveVendor = resolveEffectiveVendor(item, vendorOverrideId);
+                        const missingMasterPrimary = !primaryVendor.hasValidVendor;
+
                         return (
                           <div key={item.id} className="p-4 space-y-3">
                             <div className="flex items-start justify-between gap-2">
                               <div className="min-w-0">
                                 <h4 className="text-sm font-bold text-stone-900">{item.name}</h4>
-                                <p className="text-xs text-stone-600 mt-0.5">
-                                  Vendor:{' '}
-                                  {vInfo.hasValidVendor ? (
-                                    <strong className="text-stone-900">{vInfo.vendorName}</strong>
-                                  ) : (
-                                    <span className="text-rose-600 font-semibold">
-                                      Primary Vendor not assigned for this item.
-                                    </span>
-                                  )}
-                                </p>
                                 <p className="text-xs text-stone-500 font-mono tabular-nums mt-0.5">
                                   Available Stock: {item.currentStock} {item.unit}
                                 </p>
@@ -1196,12 +1708,63 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                               </button>
                             </div>
 
+                            {/* Per-item Vendor Selector on Mobile */}
+                            <div className="space-y-1">
+                              <label
+                                htmlFor={`mobile-po-item-vendor-${item.id}`}
+                                className="block text-[11px] font-semibold text-stone-600"
+                              >
+                                Supplier / Vendor
+                              </label>
+                              <select
+                                id={`mobile-po-item-vendor-${item.id}`}
+                                value={effectiveVendor.vendorId}
+                                onChange={(e) => handleItemVendorChange(item.id, e.target.value)}
+                                className={`w-full min-h-[44px] px-3 py-2 text-sm font-semibold rounded-xl border bg-white focus:outline-none focus:border-amber-600 ${
+                                  effectiveVendor.hasValidVendor
+                                    ? 'border-stone-300 text-stone-900'
+                                    : 'border-rose-300 bg-rose-50/50 text-rose-700'
+                                }`}
+                              >
+                                {!effectiveVendor.hasValidVendor && (
+                                  <option value="">Select Vendor...</option>
+                                )}
+                                {sortedVendors.map((v) => (
+                                  <option key={v.id} value={v.id}>
+                                    {v.name}
+                                    {primaryVendor.vendorId === v.id ? ' (Primary)' : ''}
+                                  </option>
+                                ))}
+                              </select>
+                              {missingMasterPrimary && effectiveVendor.hasValidVendor && (
+                                <button
+                                  type="button"
+                                  disabled={savingItemVendorId === item.id}
+                                  onClick={() =>
+                                    handleSaveAsPrimaryVendor(item.id, effectiveVendor.vendorId)
+                                  }
+                                  className="text-[11px] font-medium text-amber-700 underline underline-offset-2 disabled:opacity-50"
+                                >
+                                  {savingItemVendorId === item.id
+                                    ? 'Saving...'
+                                    : 'Save as default Primary Vendor'}
+                                </button>
+                              )}
+                            </div>
+
+                            {/* Quantity Input on Mobile */}
                             <div>
-                              <label className="block text-[11px] font-semibold text-stone-600 mb-1">
+                              <label
+                                htmlFor={`mobile-po-qty-input-${item.id}`}
+                                className="block text-[11px] font-semibold text-stone-600 mb-1"
+                              >
                                 Order Quantity ({item.unit})
                               </label>
                               <div className="flex items-center gap-2">
                                 <input
+                                  ref={(el) => {
+                                    mobileQtyInputRefs.current[item.id] = el;
+                                  }}
                                   id={`mobile-po-qty-input-${item.id}`}
                                   type="number"
                                   inputMode="decimal"
@@ -1223,46 +1786,86 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                     </div>
                   </>
                 )}
-              </div>
+              </section>
 
-              {/* Live Automatic Supplier Grouping Summary */}
+              {/* 4. AUTOMATIC SUPPLIER-WISE GROUPING (WITH GROUP VENDOR REASSIGNMENT) */}
               {supplierGroups.length > 0 && (
-                <div className="bg-white rounded-xl border border-stone-200 p-4 sm:p-5 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <h4 className="text-xs sm:text-sm font-bold text-stone-900">
-                        Automatic Supplier-Wise Grouping ({supplierGroups.length}{' '}
-                        {supplierGroups.length === 1 ? 'Supplier Order' : 'Supplier Orders'})
-                      </h4>
-                      <p className="text-[11px] text-stone-500">
-                        STOQO will create a separate Purchase Order for each supplier below.
-                      </p>
-                    </div>
+                <section
+                  id="po-supplier-grouping-section"
+                  className="bg-white rounded-xl border border-stone-200 p-4 sm:p-5 space-y-3.5"
+                >
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-bold text-stone-900">
+                      Automatic Supplier-Wise Grouping ({supplierGroups.length}{' '}
+                      {supplierGroups.length === 1 ? 'Supplier Order' : 'Supplier Orders'})
+                    </h4>
+                    <p className="text-[11px] text-stone-500 mt-0.5">
+                      STOQO creates one separate Purchase Order per vendor below. You can change a group&apos;s vendor before placing the order.
+                    </p>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
                     {supplierGroups.map((group, idx) => (
                       <div
                         key={group.vendorId}
-                        className="rounded-xl border border-stone-200 p-3.5 bg-stone-50/60 space-y-2"
+                        id={`po-group-card-${group.vendorId}`}
+                        className="rounded-xl border border-stone-200 p-3.5 bg-stone-50/70 space-y-3"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-stone-900 truncate">
-                            PO {idx + 1} — {group.vendorName}
-                          </span>
-                          <span className="text-[11px] text-stone-500 font-medium shrink-0">
-                            {group.items.length} {group.items.length === 1 ? 'Item' : 'Items'}
-                          </span>
+                        <div className="space-y-2 pb-2.5 border-b border-stone-200/80">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-stone-900 truncate">
+                                PO {idx + 1} — {group.vendorName}
+                              </p>
+                              <p className="text-[11px] text-stone-500 mt-0.5 font-mono tabular-nums truncate">
+                                {group.vendorPhone || 'No phone saved'} · {group.items.length}{' '}
+                                {group.items.length === 1 ? 'item' : 'items'}
+                              </p>
+                            </div>
+                          </div>
+
+                          {/* Group-level Vendor Switcher */}
+                          {sortedVendors.length > 1 && (
+                            <div className="flex items-center gap-2">
+                              <label
+                                htmlFor={`po-group-vendor-select-${group.vendorId}`}
+                                className="text-[11px] font-medium text-stone-500 shrink-0"
+                              >
+                                Vendor:
+                              </label>
+                              <select
+                                id={`po-group-vendor-select-${group.vendorId}`}
+                                value={group.vendorId}
+                                onChange={(e) =>
+                                  handleGroupVendorChange(group.vendorId, e.target.value)
+                                }
+                                className="flex-1 min-h-[36px] px-2.5 py-1 text-xs font-semibold border border-stone-300 rounded-lg bg-white text-stone-800 focus:outline-none focus:border-amber-600"
+                              >
+                                {sortedVendors.map((v) => (
+                                  <option key={v.id} value={v.id}>
+                                    {v.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
                         </div>
-                        <ul className="space-y-1 text-xs text-stone-700">
+
+                        <ul className="space-y-1.5 text-xs text-stone-700">
                           {group.items.map((it) => (
                             <li
                               key={it.item.id}
                               className="flex items-center justify-between gap-2 font-mono tabular-nums"
                             >
-                              <span className="font-sans truncate">{it.item.name}</span>
-                              <span className="font-semibold text-stone-900 shrink-0">
-                                {it.orderedQty > 0 ? `${it.orderedQty} ${it.unit}` : `— ${it.unit}`}
+                              <span className="font-sans text-stone-800 truncate">
+                                {it.item.name}
+                              </span>
+                              <span
+                                className={`font-semibold shrink-0 ${
+                                  it.orderedQty > 0 ? 'text-stone-900' : 'text-amber-700'
+                                }`}
+                              >
+                                {it.orderedQty > 0 ? `${it.orderedQty} ${it.unit}` : `Qty needed`}
                               </span>
                             </li>
                           ))}
@@ -1270,13 +1873,13 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                       </div>
                     ))}
                   </div>
-                </div>
+                </section>
               )}
             </>
           )}
 
           {/* ============================================================= */}
-          {/* STEP 2: ORDER PREVIEW BEFORE SENDING                          */}
+          {/* STEP 2: OPTIONAL WHATSAPP ORDER PREVIEW BEFORE SENDING        */}
           {/* ============================================================= */}
           {step === 'PREVIEW' && (
             <div className="space-y-4">
@@ -1284,13 +1887,13 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                 <div>
                   <h3 className="text-base font-bold text-stone-900">
                     {supplierGroups.length}{' '}
-                    {supplierGroups.length === 1 ? 'SUPPLIER ORDER' : 'SUPPLIER ORDERS'} READY
+                    {supplierGroups.length === 1 ? 'Supplier Order' : 'Supplier Orders'} Ready
                   </h3>
                   <p className="text-xs text-stone-500 mt-0.5">
-                    Expand each supplier below to verify items, manual quantities, and WhatsApp message preview before sending.
+                    Review each vendor order below. Tap <strong>Place Purchase Order</strong> to save without sending WhatsApp, or <strong>Confirm &amp; Send via WhatsApp</strong> to dispatch immediately.
                   </p>
                 </div>
-                <span className="text-xs font-semibold text-stone-600">
+                <span className="text-xs font-semibold text-stone-600 tabular-nums shrink-0">
                   Total Items: {syncedSelectedItems.length}
                 </span>
               </div>
@@ -1344,14 +1947,13 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
 
                       {isExpanded && (
                         <div className="px-4 sm:px-5 pb-4 pt-2 border-t border-stone-100 space-y-4">
-                          {/* Supplier Items & Quantities */}
                           <div className="overflow-x-auto">
                             <table className="w-full text-left text-xs text-stone-700">
                               <thead className="text-[11px] font-bold text-stone-500 uppercase border-b border-stone-200">
                                 <tr>
-                                  <th className="py-2 pr-4">ITEM</th>
-                                  <th className="py-2 px-4 text-right">QTY</th>
-                                  <th className="py-2 pl-4">UNIT</th>
+                                  <th className="py-2 pr-4">Item</th>
+                                  <th className="py-2 px-4 text-right">Qty</th>
+                                  <th className="py-2 pl-4">Unit</th>
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-stone-100">
@@ -1370,7 +1972,6 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                             </table>
                           </div>
 
-                          {/* Vendor WhatsApp Number check / edit */}
                           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-stone-100 text-xs">
                             <div className="flex items-center gap-2 text-stone-600">
                               <Phone className="w-3.5 h-3.5 text-stone-400" />
@@ -1387,7 +1988,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                                     [group.vendorId]: e.target.value,
                                   }))
                                 }
-                                className="min-h-[38px] px-3 py-1 text-xs font-mono border border-stone-300 rounded-lg bg-white text-stone-900 w-48"
+                                className="min-h-[40px] px-3 py-1 text-xs font-mono border border-stone-300 rounded-lg bg-white text-stone-900 w-48"
                               />
                               {(editingVendorPhone[group.vendorId] ?? '') !==
                                 (group.vendorPhone ?? '') && (
@@ -1395,7 +1996,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                                   type="button"
                                   disabled={savingVendorPhoneId === group.vendorId}
                                   onClick={() => handleSaveVendorPhoneInline(group.vendorId, false)}
-                                  className="min-h-[38px] px-3 py-1 bg-stone-900 text-white rounded-lg text-xs font-semibold"
+                                  className="min-h-[40px] px-3 py-1 bg-stone-900 text-white rounded-lg text-xs font-semibold"
                                 >
                                   {savingVendorPhoneId === group.vendorId ? 'Saving...' : 'Save'}
                                 </button>
@@ -1403,7 +2004,6 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                             </div>
                           </div>
 
-                          {/* No-Price WhatsApp Message Preview */}
                           <div className="bg-stone-900 text-emerald-400 rounded-xl p-3.5 font-mono text-[11px] whitespace-pre overflow-x-auto leading-relaxed">
                             {previewMessage}
                           </div>
@@ -1417,7 +2017,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
           )}
 
           {/* ============================================================= */}
-          {/* STEP 3: PER-VENDOR SENDING STATUS & RETRY                     */}
+          {/* STEP 3: PER-VENDOR WHATSAPP SENDING STATUS & RETRY            */}
           {/* ============================================================= */}
           {step === 'DISPATCH' && (
             <div className="space-y-4">
@@ -1430,7 +2030,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                     Each supplier Purchase Order is created separately and sent only its own items via WhatsApp.
                   </p>
                 </div>
-                <div className="flex items-center gap-3 text-xs font-semibold">
+                <div className="flex items-center gap-3 text-xs font-semibold tabular-nums">
                   <span className="text-emerald-700">Sent: {sentOrdersCount}</span>
                   <span aria-hidden="true">·</span>
                   <span className="text-rose-700">Failed: {failedOrdersCount}</span>
@@ -1458,8 +2058,8 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                                   status === 'SENT'
                                     ? 'text-emerald-700'
                                     : status === 'FAILED'
-                                    ? 'text-rose-600'
-                                    : 'text-amber-700'
+                                      ? 'text-rose-600'
+                                      : 'text-amber-700'
                                 }
                               >
                                 {status}
@@ -1518,13 +2118,13 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                                     [group.vendorId]: e.target.value,
                                   }))
                                 }
-                                className="min-h-[38px] px-3 py-1 text-xs font-mono border border-rose-300 rounded-lg bg-white text-stone-900 w-48"
+                                className="min-h-[40px] px-3 py-1 text-xs font-mono border border-rose-300 rounded-lg bg-white text-stone-900 w-48"
                               />
                               <button
                                 type="button"
                                 disabled={savingVendorPhoneId === group.vendorId}
                                 onClick={() => handleSaveVendorPhoneInline(group.vendorId, true)}
-                                className="min-h-[38px] px-3 py-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 text-white font-semibold"
+                                className="min-h-[40px] px-3 py-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 text-white font-semibold"
                               >
                                 {savingVendorPhoneId === group.vendorId
                                   ? 'Saving...'
@@ -1537,7 +2137,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                                 <button
                                   type="button"
                                   onClick={() => handleOpenManualWhatsAppForVendor(rec)}
-                                  className="min-h-[38px] px-3 py-1.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-stone-700 font-semibold inline-flex items-center gap-1.5"
+                                  className="min-h-[40px] px-3 py-1.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-stone-700 font-semibold inline-flex items-center gap-1.5"
                                 >
                                   <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
                                   <span>Open in WhatsApp</span>
@@ -1548,7 +2148,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                                 id={`retry-vendor-po-${group.vendorId}`}
                                 type="button"
                                 onClick={() => handleRetryVendorOrder(group.vendorId)}
-                                className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold inline-flex items-center gap-1.5"
+                                className="min-h-[40px] px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold inline-flex items-center gap-1.5"
                               >
                                 <RefreshCw className="w-3.5 h-3.5" />
                                 <span>Retry WhatsApp Send</span>
@@ -1567,38 +2167,69 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
       </div>
 
       {/* ================================================================= */}
-      {/* STICKY BOTTOM PRIMARY ACTION BAR                                  */}
+      {/* PINNED MOBILE-SAFE BOTTOM ACTION BAR                              */}
       {/* ================================================================= */}
-      <footer className="shrink-0 bg-white border-t border-stone-200 px-4 sm:px-6 py-3">
-        <div className="max-w-7xl mx-auto w-full flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-          <div className="text-xs text-stone-600 flex items-center gap-2 flex-wrap">
-            <span>
-              Selected Items: <strong className="text-stone-900">{syncedSelectedItems.length}</strong>
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              Supplier Orders: <strong className="text-stone-900">{supplierGroups.length}</strong>
-            </span>
+      <footer
+        id="po-workspace-bottom-bar"
+        className="shrink-0 relative z-20 bg-white border-t border-stone-200 px-3 sm:px-6 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))] shadow-[0_-4px_16px_rgba(13,33,73,0.08)]"
+      >
+        <div className="max-w-7xl mx-auto w-full flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 sm:gap-3">
+          {/* Compact Order Counter Summary */}
+          <div
+            id="po-bottom-summary"
+            className="text-xs text-stone-600 flex items-center justify-between sm:justify-start gap-2 tabular-nums"
+          >
+            <div className="flex items-center gap-2 flex-wrap">
+              <span>
+                Items: <strong className="text-stone-900">{syncedSelectedItems.length}</strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Supplier POs:{' '}
+                <strong className="text-stone-900">{supplierGroups.length}</strong>
+              </span>
+            </div>
+            {itemsMissingVendor.length > 0 && (
+              <span className="text-[11px] font-semibold text-rose-600">
+                {itemsMissingVendor.length} missing vendor
+              </span>
+            )}
           </div>
 
-          <div className="flex items-center justify-end gap-2.5">
+          {/* Primary & Secondary Action Buttons */}
+          <div className="flex items-center justify-end gap-2">
             {step === 'BUILD' && (
               <>
                 <button
-                  type="button"
-                  onClick={onClose}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-stone-200 hover:bg-stone-100 text-stone-700 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap"
-                >
-                  Cancel
-                </button>
-                <button
                   id="po-review-supplier-orders-btn"
                   type="button"
-                  disabled={syncedSelectedItems.length === 0}
+                  disabled={syncedSelectedItems.length === 0 || isPlacingOrder}
                   onClick={handleProceedToPreview}
-                  className="min-h-[44px] px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs sm:text-sm font-bold transition-colors disabled:opacity-40 whitespace-nowrap"
+                  className="min-h-[44px] px-3 sm:px-4 py-2 rounded-xl border border-stone-300 bg-white hover:bg-stone-50 text-stone-800 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-40 whitespace-nowrap shrink-0"
                 >
-                  Review Supplier Orders ({supplierGroups.length})
+                  <MessageSquare className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span className="hidden sm:inline">Preview &amp; WhatsApp</span>
+                  <span className="sm:hidden">WhatsApp</span>
+                </button>
+
+                <button
+                  id="po-place-order-btn"
+                  type="button"
+                  disabled={syncedSelectedItems.length === 0 || isPlacingOrder}
+                  onClick={() => void handlePlacePurchaseOrders()}
+                  className="flex-1 sm:flex-none min-h-[44px] px-4 sm:px-6 py-2 rounded-xl bg-[#FF5A1F] hover:bg-[#e24c16] text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 shadow-xs transition-colors disabled:opacity-45 whitespace-nowrap"
+                >
+                  {isPlacingOrder ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+                      <span>Creating Order...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ShoppingBag className="w-4 h-4 shrink-0" />
+                      <span>{placeOrderButtonLabel}</span>
+                    </>
+                  )}
                 </button>
               </>
             )}
@@ -1606,23 +2237,24 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
             {step === 'PREVIEW' && (
               <>
                 <button
-                  id="po-preview-cancel-btn"
+                  id="po-preview-place-only-btn"
                   type="button"
-                  disabled={isDispatchingAll}
-                  onClick={() => setStep('BUILD')}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-stone-200 hover:bg-stone-100 text-stone-700 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap"
+                  disabled={isDispatchingAll || isPlacingOrder || supplierGroups.length === 0}
+                  onClick={() => void handlePlacePurchaseOrders()}
+                  className="min-h-[44px] px-3.5 sm:px-4 py-2 rounded-xl border border-stone-300 bg-white hover:bg-stone-50 text-stone-800 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-40 whitespace-nowrap shrink-0"
                 >
-                  Cancel
+                  <ShoppingBag className="w-4 h-4 shrink-0" />
+                  <span>{isPlacingOrder ? 'Creating...' : 'Save PO Only'}</span>
                 </button>
                 <button
                   id="po-confirm-send-all-btn"
                   type="button"
-                  disabled={isDispatchingAll || supplierGroups.length === 0}
+                  disabled={isDispatchingAll || isPlacingOrder || supplierGroups.length === 0}
                   onClick={handleConfirmAndSendAllOrders}
-                  className="min-h-[44px] px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-40 whitespace-nowrap"
+                  className="flex-1 sm:flex-none min-h-[44px] px-4 sm:px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-40 whitespace-nowrap"
                 >
-                  <Send className="w-4 h-4" />
-                  <span>Confirm & Send All Orders</span>
+                  <Send className="w-4 h-4 shrink-0" />
+                  <span>Confirm &amp; Send WhatsApp</span>
                 </button>
               </>
             )}
@@ -1633,7 +2265,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                 type="button"
                 disabled={isDispatchingAll}
                 onClick={onClose}
-                className="min-h-[44px] px-6 py-2 rounded-xl bg-stone-900 hover:bg-stone-800 text-white text-xs sm:text-sm font-bold transition-colors disabled:opacity-40 whitespace-nowrap"
+                className="flex-1 sm:flex-none min-h-[44px] px-6 py-2 rounded-xl bg-stone-900 hover:bg-stone-800 text-white text-xs sm:text-sm font-bold transition-colors disabled:opacity-40 whitespace-nowrap"
               >
                 {isDispatchingAll ? 'Sending Orders...' : 'Close & View Purchase Orders'}
               </button>
@@ -1643,4 +2275,10 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
       </footer>
     </div>
   );
+
+  if (typeof document !== 'undefined') {
+    return createPortal(workspaceContent, document.body);
+  }
+
+  return workspaceContent;
 };
