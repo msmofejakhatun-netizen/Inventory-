@@ -782,7 +782,7 @@ export function exportPurchaseOrderPdf(
 }
 
 // ============================================================================
-// INWARD PURCHASE BILL PDF (Standardized A4 Portrait — Tax-Free)
+// PURCHASE BILL PDF (Standardized A4 Portrait — Supports Stock/Non-Stock & Legacy Tax)
 // ============================================================================
 
 export function buildInwardPurchaseBillPdf(
@@ -800,14 +800,16 @@ export function buildInwardPurchaseBillPdf(
   const contentWidth = pageWidth - marginX * 2;
   const usableBottomY = pageHeight - A4_LAYOUT.footerReservedHeight;
 
-  const receivedDateLabel = purchase.createdAt
-    ? formatPdfDateTime(new Date(purchase.createdAt), timezone)
+  const entryTimestamp = purchase.receivedAt || purchase.createdAt;
+  const receivedDateLabel = entryTimestamp
+    ? formatPdfDateTime(new Date(entryTimestamp), timezone)
     : purchase.billDate;
+  const isPoBill = purchase.source === 'PURCHASE_ORDER' || Boolean(purchase.poId || purchase.poNumber);
 
   const headerOptions: PdfHeaderOptions = {
     restaurantName: restaurantName || 'Restaurant',
     restaurantAddress,
-    reportTitle: 'Inward Purchase Receipt',
+    reportTitle: isPoBill ? 'Purchase Order Receipt Bill' : 'Purchase Inward Bill Record',
     dateRangeLabel: `Invoice Date: ${purchase.billDate}`,
     generatedAt,
     timezone,
@@ -840,7 +842,9 @@ export function buildInwardPurchaseBillPdf(
 
   drawPdfText(
     doc,
-    `PO Reference: ${purchase.poNumber || 'Direct Inward Purchase'}`,
+    isPoBill
+      ? `Source: Purchase Order (${purchase.poNumber || purchase.poId || 'PO'})`
+      : 'Source: Purchase Inward (Direct)',
     leftColX,
     cursorY + 19.0,
     { color: STOQO_PDF_COLORS.slate600 }
@@ -851,7 +855,7 @@ export function buildInwardPurchaseBillPdf(
   drawPdfText(doc, `Invoice Date: ${purchase.billDate || '—'}`, rightColX, cursorY + 6.5, {
     color: STOQO_PDF_COLORS.slate900,
   });
-  drawPdfText(doc, `Received Date: ${receivedDateLabel}`, rightColX, cursorY + 12.8, {
+  drawPdfText(doc, `Entry Date: ${receivedDateLabel}`, rightColX, cursorY + 12.8, {
     color: STOQO_PDF_COLORS.slate700,
   });
   drawPdfText(
@@ -864,14 +868,20 @@ export function buildInwardPurchaseBillPdf(
 
   cursorY += cardHeight + 5;
 
-  // Strictly tax-free line items: Received Qty x Actual Rate = Line Amount
+  const hasNonStockRows = (purchase.items || []).some((it) => it.stockTreatment === 'BILL_RECORD_ONLY');
+  const historicalTaxAmount = Math.max(0, Number(purchase.taxAmount) || 0);
+  const hasItemTax = (purchase.items || []).some((it) => (Number(it.taxPercent) || 0) > 0);
+  const showTax = historicalTaxAmount > 0 || hasItemTax;
+
   const columns: PdfTableColumn[] = [
-    { header: '#', weight: 0.45, align: 'center' },
-    { header: 'Item', weight: 3.05, align: 'left', isBold: true },
-    { header: 'Received\nQty', weight: 1.0, align: 'right', isBold: true },
-    { header: 'UOM', weight: 0.7, align: 'center' },
-    { header: 'Actual\nRate', weight: 1.15, align: 'right' },
-    { header: 'Line\nAmount', weight: 1.35, align: 'right', isBold: true },
+    { header: '#', weight: 0.4, align: 'center' },
+    { header: 'Item', weight: hasNonStockRows ? 2.45 : 2.95, align: 'left', isBold: true },
+    ...(hasNonStockRows ? [{ header: 'Treatment', weight: 1.0, align: 'center' as const }] : []),
+    { header: 'Qty', weight: 0.85, align: 'right', isBold: true },
+    { header: 'UOM', weight: 0.65, align: 'center' },
+    { header: 'Rate', weight: 1.05, align: 'right' },
+    ...(showTax ? [{ header: 'GST %', weight: 0.7, align: 'right' as const }] : []),
+    { header: 'Amount', weight: 1.25, align: 'right', isBold: true },
   ];
 
   let subtotal = 0;
@@ -883,26 +893,39 @@ export function buildInwardPurchaseBillPdf(
     subtotal = Number((subtotal + lineAmount).toFixed(2));
     totalQty = Number((totalQty + qty).toFixed(2));
 
-    return [
+    const row: (string | number)[] = [
       idx + 1,
-      item.itemName || 'Item',
-      formatQuantityClean(qty),
-      item.unit || '',
-      formatInrAmount(rate, currencySymbol),
-      formatInrAmount(lineAmount, currencySymbol),
+      item.isCustomItem ? `${item.itemName || 'Item'} (Custom)` : item.itemName || 'Item',
     ];
+    if (hasNonStockRows) {
+      row.push(item.stockTreatment === 'BILL_RECORD_ONLY' ? 'Bill Only' : 'Stock');
+    }
+    row.push(formatQuantityClean(qty), item.unit || '', formatInrAmount(rate, currencySymbol));
+    if (showTax) {
+      row.push(`${Number(item.taxPercent) || 0}%`);
+    }
+    row.push(formatInrAmount(lineAmount, currencySymbol));
+    return row;
   });
 
-  // Fallback for legacy bills without itemized lines
-  const grandTotal = rows.length > 0 ? subtotal : Number(purchase.totalAmount || purchase.netAmount || 0);
+  const displaySubtotal =
+    rows.length > 0 ? subtotal : Number(purchase.subtotalAmount ?? purchase.totalAmount ?? purchase.netAmount ?? 0);
+  const grandTotal =
+    Number(purchase.netAmount) > 0
+      ? Number(purchase.netAmount)
+      : Number(purchase.totalAmount) > 0
+      ? Number(purchase.totalAmount)
+      : Number((displaySubtotal + historicalTaxAmount).toFixed(2));
 
   const totalsRow: (string | number)[] = [
     '',
     `TOTAL (${rows.length} ${rows.length === 1 ? 'Item' : 'Items'})`,
+    ...(hasNonStockRows ? [''] : []),
     formatQuantityClean(totalQty),
     '',
-    'Grand Total:',
-    formatInrAmount(grandTotal, currencySymbol),
+    'Subtotal:',
+    ...(showTax ? [''] : []),
+    formatInrAmount(displaySubtotal, currencySymbol),
   ];
 
   cursorY = renderA4Table(doc, {
@@ -911,19 +934,19 @@ export function buildInwardPurchaseBillPdf(
     totalsRow: rows.length > 0 ? totalsRow : undefined,
     startY: cursorY,
     headerOptions,
-    emptyMessage: 'No line items recorded on this inward purchase bill.',
+    emptyMessage: 'No line items recorded on this purchase bill.',
   });
 
-  // Summary Block (Subtotal & Grand Total — NO tax breakdown)
-  const summaryBlockH = 34;
+  // Summary Block
+  const summaryBlockH = showTax ? 42 : 34;
   if (cursorY + summaryBlockH > usableBottomY) {
     doc.addPage('a4', 'portrait');
     cursorY = drawStoqoContinuationHeader(doc, headerOptions, `Bill #${purchase.billNumber} — Summary`);
   }
 
-  const totalsBoxW = 80;
+  const totalsBoxW = 84;
   const totalsBoxX = pageWidth - marginX - totalsBoxW;
-  const totalsBoxH = 16.5;
+  const totalsBoxH = showTax ? 23 : 16.5;
 
   doc.setFillColor(...STOQO_PDF_COLORS.lightBg);
   doc.setDrawColor(...STOQO_PDF_COLORS.border);
@@ -934,21 +957,34 @@ export function buildInwardPurchaseBillPdf(
   drawPdfText(doc, 'Subtotal:', totalsBoxX + 3, cursorY + 5.5, {
     color: STOQO_PDF_COLORS.slate600,
   });
-  drawPdfText(doc, formatInrAmount(grandTotal, currencySymbol), totalsBoxX + totalsBoxW - 3, cursorY + 5.5, {
+  drawPdfText(doc, formatInrAmount(displaySubtotal, currencySymbol), totalsBoxX + totalsBoxW - 3, cursorY + 5.5, {
     align: 'right',
     color: STOQO_PDF_COLORS.slate900,
   });
 
+  if (showTax) {
+    drawPdfText(doc, 'GST / Tax (Historical):', totalsBoxX + 3, cursorY + 10.8, {
+      color: STOQO_PDF_COLORS.slate600,
+    });
+    drawPdfText(doc, formatInrAmount(historicalTaxAmount, currencySymbol), totalsBoxX + totalsBoxW - 3, cursorY + 10.8, {
+      align: 'right',
+      color: STOQO_PDF_COLORS.slate900,
+    });
+  }
+
+  const lineY = showTax ? cursorY + 14.0 : cursorY + 8.3;
+  const grandY = showTax ? cursorY + 19.4 : cursorY + 13.4;
+
   doc.setDrawColor(...STOQO_PDF_COLORS.border);
   doc.setLineWidth(0.25);
-  doc.line(totalsBoxX + 3, cursorY + 8.3, totalsBoxX + totalsBoxW - 3, cursorY + 8.3);
+  doc.line(totalsBoxX + 3, lineY, totalsBoxX + totalsBoxW - 3, lineY);
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8.8);
-  drawPdfText(doc, 'Grand Total:', totalsBoxX + 3, cursorY + 13.4, {
+  drawPdfText(doc, 'Grand Total:', totalsBoxX + 3, grandY, {
     color: STOQO_PDF_COLORS.navy,
   });
-  drawPdfText(doc, formatInrAmount(grandTotal, currencySymbol), totalsBoxX + totalsBoxW - 3, cursorY + 13.4, {
+  drawPdfText(doc, formatInrAmount(grandTotal, currencySymbol), totalsBoxX + totalsBoxW - 3, grandY, {
     align: 'right',
     color: STOQO_PDF_COLORS.navy,
   });

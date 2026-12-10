@@ -139,6 +139,10 @@ export interface Vendor {
   createdAt: string;
 }
 
+export type PurchaseStockTreatment = 'ADD_TO_INVENTORY' | 'BILL_RECORD_ONLY';
+
+export type PurchaseBillSource = 'PURCHASE_ORDER' | 'PURCHASE_INWARD';
+
 export interface PurchaseItemRow {
   itemId: string;
   itemName: string;
@@ -147,10 +151,13 @@ export interface PurchaseItemRow {
   quantity: number;
   rate: number;
   purchaseRate?: number;
-  /** @deprecated Tax system removed from purchases; retained optional only for historical record compatibility. */
+  /** @deprecated Tax system removed from new purchases; retained optional for historical record compatibility. */
   taxPercent?: number;
+  taxAmount?: number;
   total: number;
   amount?: number;
+  stockTreatment?: PurchaseStockTreatment;
+  isCustomItem?: boolean;
   previousRate: number;
   priceHikeAbsolute: number;
   priceHikePercent: number;
@@ -169,18 +176,25 @@ export interface Purchase {
   vendorId: string;
   vendorName: string;
   totalAmount: number;
-  /** @deprecated Tax system removed from purchases; retained optional only for historical record compatibility. */
+  subtotalAmount?: number;
+  /** @deprecated Tax system removed from new purchases; retained optional for historical record compatibility. */
   taxAmount?: number;
   netAmount: number;
   paidAmount?: number;
   remainingAmount?: number;
   paymentStatus: PurchasePaymentStatus;
+  source?: PurchaseBillSource;
+  stockPurchaseSubtotal?: number;
+  nonStockPurchaseSubtotal?: number;
+  customItemsCount?: number;
   isOverride: boolean;
   overrideReason?: string;
   itemsCount: number;
   items: PurchaseItemRow[];
   poId?: string;
   poNumber?: string;
+  receiveSubmissionId?: string;
+  receivedAt?: string;
   invoiceImageUrl?: string;
   invoiceImagePath?: string;
   recordedByUid: string;
@@ -433,6 +447,7 @@ export interface PurchaseOrder {
   invoiceTotal?: number;
   calculatedInvoiceTotal?: number;
   totalDifference?: number;
+  lastReceiveSubmissionId?: string;
   restaurantId: string;
   createdAt: string;
   updatedAt?: string;

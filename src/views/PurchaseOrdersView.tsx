@@ -58,6 +58,7 @@ import {
 } from '../components/purchaseOrders/SmartSupplierPoWorkspace';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
+import { getLocalDateKey } from '../utils/issueManagement';
 
 export function normalizePurchaseOrderStatus(rawStatus: any): PurchaseOrderStatus {
   if (!rawStatus) return 'DRAFT';
@@ -201,6 +202,8 @@ export const PurchaseOrdersView: React.FC = () => {
   });
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const receiveSubmitLockRef = useRef(false);
+  const receiveSubmissionIdRef = useRef<string>('');
 
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
   const priceHikeThreshold = activeRestaurant?.priceHikeThresholdPercent ?? 2.0;
@@ -592,10 +595,22 @@ Please confirm receipt and delivery schedule.`;
   // RECEIVE ORDER WORKFLOW
   // -------------------------------------------------------------------------
   const openReceiveModal = (po: PurchaseOrder) => {
+    const normalizedStatus = normalizePurchaseOrderStatus(
+      po.status ?? (po as any).poStatus ?? (po as any).orderStatus
+    );
+    const isReadOnlyReceived = normalizedStatus === 'RECEIVED';
+
+    receiveSubmitLockRef.current = false;
+    receiveSubmissionIdRef.current = isReadOnlyReceived
+      ? ''
+      : `rec_${po.id}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
     const modalItems = po.items.map((item) => {
       const ordered = item.orderedQty || item.recommendedQuantity || 0;
       const prevRecv = item.previouslyReceivedQty || item.receivedQty || 0;
-      const remainingNeeded = Math.max(0, ordered - prevRecv);
+      const remainingNeeded = isReadOnlyReceived
+        ? Number(item.receivedQty || prevRecv || 0)
+        : Math.max(0, ordered - prevRecv);
       const estRate = item.estimatedRate || 0;
       const actualRate = item.actualRate || estRate;
 
@@ -605,7 +620,7 @@ Please confirm receipt and delivery schedule.`;
         unit: item.unit,
         orderedQty: ordered,
         previouslyReceivedQty: prevRecv,
-        newlyReceivedQty: remainingNeeded, // default to remaining
+        newlyReceivedQty: remainingNeeded,
         estimatedRate: estRate,
         actualRate: actualRate,
       };
@@ -616,15 +631,22 @@ Please confirm receipt and delivery schedule.`;
       0
     );
 
+    const todayLocal = getLocalDateKey(new Date(), activeRestaurant?.timezone);
+
     setReceiveModal({
       isOpen: true,
       po,
-      billNumber: '',
-      billDate: new Date().toISOString().slice(0, 10),
-      vendorInvoiceTotal: Number(initialSum.toFixed(2)),
+      billNumber: isReadOnlyReceived ? po.billNumber || '' : '',
+      billDate:
+        isReadOnlyReceived && po.receivedAt
+          ? getLocalDateKey(po.receivedAt, activeRestaurant?.timezone)
+          : todayLocal,
+      vendorInvoiceTotal: isReadOnlyReceived
+        ? Number(po.invoiceTotal ?? po.calculatedInvoiceTotal ?? initialSum)
+        : Number(initialSum.toFixed(2)),
       items: modalItems,
       invoiceImageFile: null,
-      invoiceImagePreview: null,
+      invoiceImagePreview: isReadOnlyReceived && po.invoiceImageUrl ? po.invoiceImageUrl : null,
       isOverride: false,
       overrideReason: '',
       confirmDifference: false,
@@ -714,6 +736,16 @@ Please confirm receipt and delivery schedule.`;
   const handleConfirmReceiveOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeRestaurantId || !receiveModal.po) return;
+    if (receiveSubmitLockRef.current || receiveModal.isSubmitting) return;
+
+    const currentStatus = normalizePurchaseOrderStatus(
+      receiveModal.po.status ??
+        (receiveModal.po as any).poStatus ??
+        (receiveModal.po as any).orderStatus
+    );
+    if (currentStatus === 'RECEIVED' || currentStatus === 'CANCELLED') {
+      return;
+    }
 
     if (!receiveModal.billNumber.trim()) {
       alert('Please enter the Vendor Invoice / Bill Number.');
@@ -748,6 +780,7 @@ Please confirm receipt and delivery schedule.`;
     }
 
     try {
+      receiveSubmitLockRef.current = true;
       setReceiveModal((prev) => ({ ...prev, isSubmitting: true }));
 
       // Upload invoice image if provided
@@ -807,6 +840,7 @@ Please confirm receipt and delivery schedule.`;
         recordedByUid: user?.uid || 'system',
         recordedByName: userProfile?.name || 'Authorized User',
         priceHikeThresholdPercent: priceHikeThreshold,
+        receiveSubmissionId: receiveSubmissionIdRef.current || undefined,
       });
 
       setReceiveModal((prev) => ({ ...prev, isOpen: false, isSubmitting: false }));
@@ -814,6 +848,8 @@ Please confirm receipt and delivery schedule.`;
       console.error('Failed to receive purchase order:', err);
       alert(err?.message || 'Failed to complete goods inward transaction. Please try again.');
       setReceiveModal((prev) => ({ ...prev, isSubmitting: false }));
+    } finally {
+      receiveSubmitLockRef.current = false;
     }
   };
 
@@ -1482,318 +1518,372 @@ Please confirm receipt and delivery schedule.`;
       {/* ------------------------------------------------------------------- */}
       {/* MODAL 4: RECEIVE ORDER & INVOICE VERIFICATION                       */}
       {/* ------------------------------------------------------------------- */}
-      <Modal
-        isOpen={receiveModal.isOpen}
-        onClose={() => setReceiveModal((prev) => ({ ...prev, isOpen: false }))}
-        title="Receive Order & Inward Invoice"
-        subtitle={`Verify goods delivery for ${receiveModal.po?.poNumber} (${receiveModal.po?.vendorName})`}
-        maxWidth="3xl"
-      >
-        <form onSubmit={handleConfirmReceiveOrder} className="space-y-4">
-          {/* Bill Info Grid */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 bg-stone-50 rounded-xl border border-stone-200">
-            <div>
-              <label className="block text-[11px] font-bold text-stone-700 uppercase tracking-wider mb-1">
-                Vendor Bill / Invoice # *
-              </label>
-              <input
-                type="text"
-                required
-                placeholder="e.g. INV-45821"
-                value={receiveModal.billNumber}
-                onChange={(e) => setReceiveModal((prev) => ({ ...prev, billNumber: e.target.value }))}
-                className="w-full px-3 py-1.5 text-xs border border-stone-300 rounded-lg bg-white font-mono font-bold focus:outline-none focus:border-teal-500"
-              />
-            </div>
+      {(() => {
+        const isReadOnlyReceived =
+          normalizePurchaseOrderStatus(
+            receiveModal.po?.status ??
+              (receiveModal.po as any)?.poStatus ??
+              (receiveModal.po as any)?.orderStatus
+          ) === 'RECEIVED';
 
-            <div>
-              <label className="block text-[11px] font-bold text-stone-700 uppercase tracking-wider mb-1">
-                Bill Date *
-              </label>
-              <input
-                type="date"
-                required
-                value={receiveModal.billDate}
-                onChange={(e) => setReceiveModal((prev) => ({ ...prev, billDate: e.target.value }))}
-                className="w-full px-3 py-1.5 text-xs border border-stone-300 rounded-lg bg-white focus:outline-none focus:border-teal-500"
-              />
-            </div>
-
-            <div>
-              <label className="block text-[11px] font-bold text-stone-700 uppercase tracking-wider mb-1">
-                Vendor Bill Total ({currencySymbol}) *
-              </label>
-              <input
-                type="number"
-                step="0.01"
-                required
-                placeholder="Printed invoice total"
-                value={receiveModal.vendorInvoiceTotal || ''}
-                onChange={(e) =>
-                  setReceiveModal((prev) => ({
-                    ...prev,
-                    vendorInvoiceTotal: Number(e.target.value) || 0,
-                  }))
-                }
-                className="w-full px-3 py-1.5 text-xs border border-stone-300 rounded-lg bg-white font-mono font-bold text-right focus:outline-none focus:border-teal-500"
-              />
-            </div>
-          </div>
-
-          {/* Upload Bill / Invoice Photo */}
-          <div className="p-3 border border-stone-200 rounded-xl space-y-2">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-bold text-stone-700 uppercase tracking-wider flex items-center gap-1.5">
-                <Camera className="w-3.5 h-3.5 text-stone-500" />
-                Upload Bill / Invoice Photo (Camera or File)
-              </label>
-              {receiveModal.invoiceImagePreview && (
-                <button
-                  type="button"
-                  onClick={handleRemoveImage}
-                  className="text-xs text-rose-600 hover:underline flex items-center gap-1"
-                >
-                  <X className="w-3 h-3" /> Remove Photo
-                </button>
-              )}
-            </div>
-
-            <div className="flex flex-col sm:flex-row items-center gap-3">
-              <input
-                type="file"
-                ref={fileInputRef}
-                accept="image/*"
-                capture="environment"
-                onChange={handleImageSelect}
-                className="text-xs text-stone-500 file:mr-2 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-stone-100 file:text-stone-700 hover:file:bg-stone-200 cursor-pointer"
-              />
-              {receiveModal.invoiceImagePreview && (
-                <div className="flex items-center gap-2">
-                  <img
-                    src={receiveModal.invoiceImagePreview}
-                    alt="Invoice Preview"
-                    className="w-12 h-12 object-cover rounded-lg border border-stone-300"
-                  />
-                  <span className="text-[11px] text-emerald-700 font-medium">
-                    Photo attached
+        return (
+          <Modal
+            isOpen={receiveModal.isOpen}
+            onClose={() => setReceiveModal((prev) => ({ ...prev, isOpen: false }))}
+            title={
+              isReadOnlyReceived
+                ? `Received Order Details — ${receiveModal.po?.poNumber || ''}`
+                : 'Receive Order & Inward Invoice'
+            }
+            subtitle={
+              isReadOnlyReceived
+                ? `Completed delivery from ${receiveModal.po?.vendorName || ''} (view-only — stock & bill already recorded)`
+                : `Verify goods delivery for ${receiveModal.po?.poNumber} (${receiveModal.po?.vendorName})`
+            }
+            maxWidth="3xl"
+          >
+            <form onSubmit={handleConfirmReceiveOrder} className="space-y-4">
+              {isReadOnlyReceived && (
+                <div className="p-3 bg-teal-50 border border-teal-200 rounded-xl flex items-center gap-2 text-xs text-teal-900">
+                  <CheckCircle2 className="w-4 h-4 text-teal-600 shrink-0" />
+                  <span>
+                    This Purchase Order has already been received and recorded in <strong>Bill Records</strong>
+                    {receiveModal.po?.billNumber ? ` (Bill #${receiveModal.po.billNumber})` : ''}. Reopening this screen does not duplicate the bill or alter stock.
                   </span>
                 </div>
               )}
-            </div>
-          </div>
 
-          {/* Items Inward Verification Table */}
-          <div className="border border-stone-200 rounded-xl overflow-hidden">
-            <div className="p-2.5 bg-stone-50 border-b border-stone-200 flex justify-between items-center text-xs">
-              <span className="font-bold text-stone-800 uppercase tracking-wider">
-                Delivered Items & Rates
-              </span>
-              <span className="text-stone-500 text-[11px]">
-                Enter received quantities and actual invoice rates
-              </span>
-            </div>
+              {/* Bill Info Grid */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 bg-stone-50 rounded-xl border border-stone-200">
+                <div>
+                  <label className="block text-[11px] font-bold text-stone-700 uppercase tracking-wider mb-1">
+                    Vendor Bill / Invoice # *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    disabled={isReadOnlyReceived}
+                    placeholder="e.g. INV-45821"
+                    value={receiveModal.billNumber}
+                    onChange={(e) => setReceiveModal((prev) => ({ ...prev, billNumber: e.target.value }))}
+                    className="w-full px-3 py-1.5 text-xs border border-stone-300 rounded-lg bg-white font-mono font-bold focus:outline-none focus:border-teal-500 disabled:bg-stone-100 disabled:text-stone-600"
+                  />
+                </div>
 
-            <div className="overflow-x-auto max-h-72 overflow-y-auto">
-              <table className="w-full text-left text-xs text-stone-600">
-                <thead className="bg-stone-100/70 border-b border-stone-200 text-[10px] uppercase text-stone-500 sticky top-0">
-                  <tr>
-                    <th className="py-2 px-3">Item</th>
-                    <th className="py-2 px-2 text-right">Ordered</th>
-                    <th className="py-2 px-2 text-right text-teal-800">Recv Qty</th>
-                    <th className="py-2 px-2 text-right text-amber-800">Missing</th>
-                    <th className="py-2 px-2 text-right">Est. Rate</th>
-                    <th className="py-2 px-2 text-right text-teal-800">Invoice Rate</th>
-                    <th className="py-2 px-2 text-right">Line Total</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-stone-100">
-                  {receiveModal.items.map((it, idx) => {
-                    const missing = Math.max(
-                      0,
-                      it.orderedQty - (it.previouslyReceivedQty + it.newlyReceivedQty)
-                    );
-                    const lineTotal = Number((it.newlyReceivedQty * it.actualRate).toFixed(2));
-                    const priceDiff = it.actualRate - it.estimatedRate;
-                    const priceDiffPct =
-                      it.estimatedRate > 0 ? (priceDiff / it.estimatedRate) * 100 : 0;
-                    const isHiked = priceDiffPct >= priceHikeThreshold;
+                <div>
+                  <label className="block text-[11px] font-bold text-stone-700 uppercase tracking-wider mb-1">
+                    Invoice Date *
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    disabled={isReadOnlyReceived}
+                    value={receiveModal.billDate}
+                    onChange={(e) => setReceiveModal((prev) => ({ ...prev, billDate: e.target.value }))}
+                    className="w-full px-3 py-1.5 text-xs border border-stone-300 rounded-lg bg-white focus:outline-none focus:border-teal-500 disabled:bg-stone-100 disabled:text-stone-600"
+                  />
+                </div>
 
-                    return (
-                      <tr key={it.itemId} className="hover:bg-stone-50">
-                        <td className="py-2.5 px-3 font-medium text-stone-900">
-                          <div>
-                            <span>{it.itemName}</span>
-                            {it.previouslyReceivedQty > 0 && (
-                              <span className="block text-[10px] text-stone-400">
-                                Prev received: {it.previouslyReceivedQty} {it.unit}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-
-                        <td className="py-2.5 px-2 text-right font-semibold text-stone-700">
-                          {it.orderedQty} {it.unit}
-                        </td>
-
-                        <td className="py-2.5 px-2 text-right">
-                          <input
-                            type="number"
-                            min={0}
-                            step="any"
-                            value={it.newlyReceivedQty}
-                            onChange={(e) =>
-                              updateReceiveItemField(idx, 'newlyReceivedQty', Number(e.target.value))
-                            }
-                            className="w-20 px-2 py-1 text-xs border border-stone-300 rounded text-right font-bold text-teal-800 focus:outline-none focus:border-teal-500"
-                          />
-                        </td>
-
-                        <td className="py-2.5 px-2 text-right font-bold text-amber-700">
-                          {missing > 0 ? `${missing} ${it.unit}` : '0'}
-                        </td>
-
-                        <td className="py-2.5 px-2 text-right text-stone-500 font-mono">
-                          {currencySymbol}
-                          {it.estimatedRate.toFixed(2)}
-                        </td>
-
-                        <td className="py-2.5 px-2 text-right">
-                          <div className="flex flex-col items-end">
-                            <input
-                              type="number"
-                              min={0.01}
-                              step="0.01"
-                              value={it.actualRate}
-                              onChange={(e) =>
-                                updateReceiveItemField(idx, 'actualRate', Number(e.target.value))
-                              }
-                              className={`w-20 px-2 py-1 text-xs border rounded text-right font-mono font-bold focus:outline-none ${
-                                isHiked
-                                  ? 'border-amber-400 bg-amber-50 text-amber-900'
-                                  : 'border-stone-300 text-stone-900 focus:border-teal-500'
-                              }`}
-                            />
-                            {priceDiff !== 0 && (
-                              <span
-                                className={`text-[10px] font-mono mt-0.5 ${
-                                  priceDiff > 0 ? 'text-rose-600' : 'text-emerald-600'
-                                }`}
-                              >
-                                {priceDiff > 0 ? '+' : ''}
-                                {currencySymbol}
-                                {priceDiff.toFixed(2)} ({priceDiffPct.toFixed(1)}%)
-                              </span>
-                            )}
-                          </div>
-                        </td>
-
-                        <td className="py-2.5 px-2 text-right font-bold text-stone-900 font-mono">
-                          {currencySymbol}
-                          {lineTotal.toFixed(2)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            {/* Total Comparison Row */}
-            <div className="p-3 bg-stone-50 border-t border-stone-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
-              <div>
-                <span className="text-stone-500">Calculated Items Total: </span>
-                <span className="font-bold text-stone-900 font-mono text-sm">
-                  {currencySymbol}
-                  {calculatedInvoiceTotal.toFixed(2)}
-                </span>
+                <div>
+                  <label className="block text-[11px] font-bold text-stone-700 uppercase tracking-wider mb-1">
+                    Vendor Bill Total ({currencySymbol}) *
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    required
+                    disabled={isReadOnlyReceived}
+                    placeholder="Printed invoice total"
+                    value={receiveModal.vendorInvoiceTotal || ''}
+                    onChange={(e) =>
+                      setReceiveModal((prev) => ({
+                        ...prev,
+                        vendorInvoiceTotal: Number(e.target.value) || 0,
+                      }))
+                    }
+                    className="w-full px-3 py-1.5 text-xs border border-stone-300 rounded-lg bg-white font-mono font-bold text-right focus:outline-none focus:border-teal-500 disabled:bg-stone-100 disabled:text-stone-600"
+                  />
+                </div>
               </div>
 
-              {/* Match / Mismatch Badge */}
-              <div>
-                {!hasInvoiceTotalMismatch ? (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-100 text-emerald-800 font-semibold text-[11px] border border-emerald-200">
-                    <CheckCircle2 className="w-3.5 h-3.5" /> Invoice Total Verified
+              {/* Upload Bill / Invoice Photo */}
+              {!isReadOnlyReceived ? (
+                <div className="p-3 border border-stone-200 rounded-xl space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-bold text-stone-700 uppercase tracking-wider flex items-center gap-1.5">
+                      <Camera className="w-3.5 h-3.5 text-stone-500" />
+                      Upload Bill / Invoice Photo (Camera or File)
+                    </label>
+                    {receiveModal.invoiceImagePreview && (
+                      <button
+                        type="button"
+                        onClick={handleRemoveImage}
+                        className="text-xs text-rose-600 hover:underline flex items-center gap-1"
+                      >
+                        <X className="w-3 h-3" /> Remove Photo
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row items-center gap-3">
+                    <input
+                      type="file"
+                      ref={fileInputRef}
+                      accept="image/*"
+                      capture="environment"
+                      onChange={handleImageSelect}
+                      className="text-xs text-stone-500 file:mr-2 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-stone-100 file:text-stone-700 hover:file:bg-stone-200 cursor-pointer"
+                    />
+                    {receiveModal.invoiceImagePreview && (
+                      <div className="flex items-center gap-2">
+                        <img
+                          src={receiveModal.invoiceImagePreview}
+                          alt="Invoice Preview"
+                          className="w-12 h-12 object-cover rounded-lg border border-stone-300"
+                        />
+                        <span className="text-[11px] text-emerald-700 font-medium">
+                          Photo attached
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : receiveModal.invoiceImagePreview ? (
+                <div className="p-3 border border-stone-200 rounded-xl flex items-center justify-between text-xs">
+                  <span className="font-semibold text-stone-700">Uploaded Invoice Image</span>
+                  <a
+                    href={receiveModal.invoiceImagePreview}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-teal-700 hover:underline font-semibold"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" /> Open Bill Photo
+                  </a>
+                </div>
+              ) : null}
+
+              {/* Items Inward Verification Table */}
+              <div className="border border-stone-200 rounded-xl overflow-hidden">
+                <div className="p-2.5 bg-stone-50 border-b border-stone-200 flex justify-between items-center text-xs">
+                  <span className="font-bold text-stone-800 uppercase tracking-wider">
+                    Delivered Items &amp; Rates
                   </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-100 text-amber-800 font-semibold text-[11px] border border-amber-200">
-                    <AlertTriangle className="w-3.5 h-3.5" /> Total Mismatch: Difference{' '}
-                    {currencySymbol}
-                    {invoiceDifference.toFixed(2)}
+                  <span className="text-stone-500 text-[11px]">
+                    {isReadOnlyReceived
+                      ? 'Recorded quantities and rates'
+                      : 'Enter received quantities and actual invoice rates'}
                   </span>
+                </div>
+
+                <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                  <table className="w-full text-left text-xs text-stone-600">
+                    <thead className="bg-stone-100/70 border-b border-stone-200 text-[10px] uppercase text-stone-500 sticky top-0">
+                      <tr>
+                        <th className="py-2 px-3">Item</th>
+                        <th className="py-2 px-2 text-right">Ordered</th>
+                        <th className="py-2 px-2 text-right text-teal-800">Recv Qty</th>
+                        <th className="py-2 px-2 text-right text-amber-800">Missing</th>
+                        <th className="py-2 px-2 text-right">Est. Rate</th>
+                        <th className="py-2 px-2 text-right text-teal-800">Invoice Rate</th>
+                        <th className="py-2 px-2 text-right">Line Total</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100">
+                      {receiveModal.items.map((it, idx) => {
+                        const missing = isReadOnlyReceived
+                          ? Math.max(0, it.orderedQty - it.newlyReceivedQty)
+                          : Math.max(
+                              0,
+                              it.orderedQty - (it.previouslyReceivedQty + it.newlyReceivedQty)
+                            );
+                        const lineTotal = Number((it.newlyReceivedQty * it.actualRate).toFixed(2));
+                        const priceDiff = it.actualRate - it.estimatedRate;
+                        const priceDiffPct =
+                          it.estimatedRate > 0 ? (priceDiff / it.estimatedRate) * 100 : 0;
+                        const isHiked = priceDiffPct >= priceHikeThreshold;
+
+                        return (
+                          <tr key={it.itemId} className="hover:bg-stone-50">
+                            <td className="py-2.5 px-3 font-medium text-stone-900">
+                              <div>
+                                <span>{it.itemName}</span>
+                                {!isReadOnlyReceived && it.previouslyReceivedQty > 0 && (
+                                  <span className="block text-[10px] text-stone-400">
+                                    Prev received: {it.previouslyReceivedQty} {it.unit}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td className="py-2.5 px-2 text-right font-semibold text-stone-700">
+                              {it.orderedQty} {it.unit}
+                            </td>
+
+                            <td className="py-2.5 px-2 text-right">
+                              <input
+                                type="number"
+                                min={0}
+                                step="any"
+                                disabled={isReadOnlyReceived}
+                                value={it.newlyReceivedQty}
+                                onChange={(e) =>
+                                  updateReceiveItemField(idx, 'newlyReceivedQty', Number(e.target.value))
+                                }
+                                className="w-20 px-2 py-1 text-xs border border-stone-300 rounded text-right font-bold text-teal-800 focus:outline-none focus:border-teal-500 disabled:bg-stone-100"
+                              />
+                            </td>
+
+                            <td className="py-2.5 px-2 text-right font-bold text-amber-700">
+                              {missing > 0 ? `${missing} ${it.unit}` : '0'}
+                            </td>
+
+                            <td className="py-2.5 px-2 text-right text-stone-500 font-mono">
+                              {currencySymbol}
+                              {it.estimatedRate.toFixed(2)}
+                            </td>
+
+                            <td className="py-2.5 px-2 text-right">
+                              <div className="flex flex-col items-end">
+                                <input
+                                  type="number"
+                                  min={0.01}
+                                  step="0.01"
+                                  disabled={isReadOnlyReceived}
+                                  value={it.actualRate}
+                                  onChange={(e) =>
+                                    updateReceiveItemField(idx, 'actualRate', Number(e.target.value))
+                                  }
+                                  className={`w-20 px-2 py-1 text-xs border rounded text-right font-mono font-bold focus:outline-none disabled:bg-stone-100 ${
+                                    isHiked
+                                      ? 'border-amber-400 bg-amber-50 text-amber-900'
+                                      : 'border-stone-300 text-stone-900 focus:border-teal-500'
+                                  }`}
+                                />
+                                {priceDiff !== 0 && (
+                                  <span
+                                    className={`text-[10px] font-mono mt-0.5 ${
+                                      priceDiff > 0 ? 'text-rose-600' : 'text-emerald-600'
+                                    }`}
+                                  >
+                                    {priceDiff > 0 ? '+' : ''}
+                                    {currencySymbol}
+                                    {priceDiff.toFixed(2)} ({priceDiffPct.toFixed(1)}%)
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td className="py-2.5 px-2 text-right font-bold text-stone-900 font-mono">
+                              {currencySymbol}
+                              {lineTotal.toFixed(2)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Total Comparison Row */}
+                <div className="p-3 bg-stone-50 border-t border-stone-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+                  <div>
+                    <span className="text-stone-500">Calculated Items Total: </span>
+                    <span className="font-bold text-stone-900 font-mono text-sm">
+                      {currencySymbol}
+                      {calculatedInvoiceTotal.toFixed(2)}
+                    </span>
+                  </div>
+
+                  <div>
+                    {!hasInvoiceTotalMismatch ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-100 text-emerald-800 font-semibold text-[11px] border border-emerald-200">
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Invoice Total Verified
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-100 text-amber-800 font-semibold text-[11px] border border-amber-200">
+                        <AlertTriangle className="w-3.5 h-3.5" /> Total Mismatch: Difference{' '}
+                        {currencySymbol}
+                        {invoiceDifference.toFixed(2)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Warning & Override section for Price Hike */}
+              {!isReadOnlyReceived && hasPriceHike && (
+                <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 space-y-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
+                    <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>Safeguard Protection: Vendor Price Hike Exceeds {priceHikeThreshold}%</span>
+                  </div>
+                  <p className="text-[11px] text-amber-800">
+                    The actual invoice rate on{' '}
+                    {priceHikedItems.map((h) => h.itemName).join(', ')} is higher than previous purchase / estimated rate. Manager override is required.
+                  </p>
+                  <textarea
+                    required
+                    rows={2}
+                    placeholder="Enter mandatory reason for approving price hike..."
+                    value={receiveModal.overrideReason}
+                    onChange={(e) =>
+                      setReceiveModal((prev) => ({ ...prev, overrideReason: e.target.value }))
+                    }
+                    className="w-full p-2 text-xs border border-amber-300 rounded-lg bg-white focus:outline-none focus:border-amber-600"
+                  />
+                </div>
+              )}
+
+              {/* Mismatch confirmation checkbox */}
+              {!isReadOnlyReceived && hasInvoiceTotalMismatch && (
+                <div className="p-3 bg-rose-50 rounded-xl border border-rose-200 space-y-1 text-xs">
+                  <label className="flex items-center gap-2 cursor-pointer font-semibold text-rose-900">
+                    <input
+                      type="checkbox"
+                      checked={receiveModal.confirmDifference}
+                      onChange={(e) =>
+                        setReceiveModal((prev) => ({
+                          ...prev,
+                          confirmDifference: e.target.checked,
+                        }))
+                      }
+                      className="rounded text-rose-600 focus:ring-rose-500"
+                    />
+                    Confirm Invoice Discrepancy of {currencySymbol}
+                    {invoiceDifference.toFixed(2)} (Bill {currencySymbol}
+                    {receiveModal.vendorInvoiceTotal.toFixed(2)} vs Items {currencySymbol}
+                    {calculatedInvoiceTotal.toFixed(2)})
+                  </label>
+                  <p className="text-[10px] text-rose-700 pl-5">
+                    Authorized override will be logged in the immutable audit trail.
+                  </p>
+                </div>
+              )}
+
+              {/* Footer Actions */}
+              <div className="pt-3 flex justify-end gap-2 border-t border-stone-100">
+                <button
+                  type="button"
+                  onClick={() => setReceiveModal((prev) => ({ ...prev, isOpen: false }))}
+                  className="px-4 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 rounded-lg"
+                >
+                  {isReadOnlyReceived ? 'Close' : 'Cancel'}
+                </button>
+                {!isReadOnlyReceived && (
+                  <button
+                    type="submit"
+                    disabled={receiveModal.isSubmitting}
+                    className="px-5 py-2 bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold rounded-lg shadow-xs disabled:opacity-50 transition-colors flex items-center gap-1.5"
+                  >
+                    <PackageCheck className="w-4 h-4" />
+                    {receiveModal.isSubmitting ? 'Updating Inventory...' : 'Receive Order & Update Stock'}
+                  </button>
                 )}
               </div>
-            </div>
-          </div>
-
-          {/* Warning & Override section for Price Hike */}
-          {hasPriceHike && (
-            <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 space-y-2">
-              <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
-                <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
-                <span>Safeguard Protection: Vendor Price Hike Exceeds {priceHikeThreshold}%</span>
-              </div>
-              <p className="text-[11px] text-amber-800">
-                The actual invoice rate on{' '}
-                {priceHikedItems.map((h) => h.itemName).join(', ')} is higher than previous purchase / estimated rate. Manager override is required.
-              </p>
-              <textarea
-                required
-                rows={2}
-                placeholder="Enter mandatory reason for approving price hike..."
-                value={receiveModal.overrideReason}
-                onChange={(e) =>
-                  setReceiveModal((prev) => ({ ...prev, overrideReason: e.target.value }))
-                }
-                className="w-full p-2 text-xs border border-amber-300 rounded-lg bg-white focus:outline-none focus:border-amber-600"
-              />
-            </div>
-          )}
-
-          {/* Mismatch confirmation checkbox */}
-          {hasInvoiceTotalMismatch && (
-            <div className="p-3 bg-rose-50 rounded-xl border border-rose-200 space-y-1 text-xs">
-              <label className="flex items-center gap-2 cursor-pointer font-semibold text-rose-900">
-                <input
-                  type="checkbox"
-                  checked={receiveModal.confirmDifference}
-                  onChange={(e) =>
-                    setReceiveModal((prev) => ({
-                      ...prev,
-                      confirmDifference: e.target.checked,
-                    }))
-                  }
-                  className="rounded text-rose-600 focus:ring-rose-500"
-                />
-                Confirm Invoice Discrepancy of {currencySymbol}
-                {invoiceDifference.toFixed(2)} (Bill ₹{receiveModal.vendorInvoiceTotal.toFixed(2)} vs
-                Items ₹{calculatedInvoiceTotal.toFixed(2)})
-              </label>
-              <p className="text-[10px] text-rose-700 pl-5">
-                Authorized override will be logged in the immutable audit trail.
-              </p>
-            </div>
-          )}
-
-          {/* Footer Actions */}
-          <div className="pt-3 flex justify-end gap-2 border-t border-stone-100">
-            <button
-              type="button"
-              onClick={() => setReceiveModal((prev) => ({ ...prev, isOpen: false }))}
-              className="px-4 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 rounded-lg"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={receiveModal.isSubmitting}
-              className="px-5 py-2 bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold rounded-lg shadow-xs disabled:opacity-50 transition-colors flex items-center gap-1.5"
-            >
-              <PackageCheck className="w-4 h-4" />
-              {receiveModal.isSubmitting ? 'Updating Inventory...' : 'Receive Order & Update Stock'}
-            </button>
-          </div>
-        </form>
-      </Modal>
+            </form>
+          </Modal>
+        );
+      })()}
 
       {/* ------------------------------------------------------------------- */}
       {/* MODAL 5: EDIT DRAFT PURCHASE ORDER (TAX-FREE: QTY x RATE = AMOUNT)  */}

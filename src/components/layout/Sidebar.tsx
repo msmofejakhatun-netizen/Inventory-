@@ -20,6 +20,7 @@ import {
   ShieldCheck,
   History,
   Sparkles,
+  Receipt,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { UserRole } from '../../types';
@@ -32,6 +33,7 @@ export type NavTab =
   | 'stock'
   | 'purchases'
   | 'purchase_orders'
+  | 'bill_records'
   | 'issues'
   | 'emergency_issues'
   | 'smart_preshift'
@@ -87,6 +89,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       items: [
         { id: 'purchases', label: 'Purchases (Inward)', icon: ShoppingCart, allowedRoles: ['OWNER', 'MANAGER', 'STOREKEEPER'] },
         { id: 'purchase_orders', label: 'Purchase Orders (PO)', icon: FileSpreadsheet, allowedRoles: ['OWNER', 'MANAGER', 'STOREKEEPER'] },
+        { id: 'bill_records', label: 'Bill Records', icon: Receipt, allowedRoles: ['OWNER', 'MANAGER', 'STOREKEEPER'] },
         { id: 'vendors', label: 'Vendors Master', icon: Building2, allowedRoles: ['OWNER', 'MANAGER'] },
         { id: 'vendor_payments', label: 'Vendor Payments', icon: CreditCard, allowedRoles: ['OWNER', 'MANAGER'] },
       ],

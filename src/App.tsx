@@ -15,6 +15,7 @@ import { StockView } from './views/StockView';
 import { WhereDidMoneyGoView } from './views/WhereDidMoneyGoView';
 import { PurchasesView } from './views/PurchasesView';
 import { PurchaseOrdersView } from './views/PurchaseOrdersView';
+import { BillRecordsView } from './views/BillRecordsView';
 import { IssuesView } from './views/IssuesView';
 import { EmergencyIssuesView } from './views/EmergencyIssuesView';
 import { SmartPreShiftView } from './views/SmartPreShiftView';
@@ -61,6 +62,7 @@ const ALLOWED_NAV_TABS: ReadonlySet<NavTab> = new Set<NavTab>([
   'where_money_went',
   'purchases',
   'purchase_orders',
+  'bill_records',
   'issues',
   'emergency_issues',
   'smart_preshift',
@@ -271,6 +273,7 @@ const AppContent: React.FC = () => {
             {activeTab === 'where_money_went' && <WhereDidMoneyGoView />}
             {activeTab === 'purchases' && <PurchasesView />}
             {activeTab === 'purchase_orders' && <PurchaseOrdersView />}
+            {activeTab === 'bill_records' && <BillRecordsView />}
             {activeTab === 'issues' && <IssuesView />}
             {activeTab === 'emergency_issues' && <EmergencyIssuesView />}
             {activeTab === 'smart_preshift' && <SmartPreShiftView />}

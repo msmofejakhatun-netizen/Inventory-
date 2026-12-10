@@ -45,6 +45,7 @@ import {
   Vendor,
   Purchase,
   PurchaseItemRow,
+  PurchaseStockTreatment,
   StockTransaction,
   Issue,
   EmergencyIssue,
@@ -235,15 +236,26 @@ export async function logAuditEvent(
 
 // INVENTORY & PURCHASE TRANSACTIONS
 
+export interface PurchaseTransactionLineInput extends PurchaseItemRow {
+  createNewInventoryItem?: boolean;
+  newItemMeta?: {
+    category?: string;
+    departmentId?: string;
+    departmentName?: string;
+    minimumStock?: number;
+    maximumStock?: number;
+    targetStockDays?: number;
+  };
+}
+
 /**
  * Executes a purchase atomically:
- * - Updates item current stock
- * - Recalculates weighted average cost
- * - Updates lastPurchaseRate
- * - Updates vendor totalPurchases and currentDue
- * - Creates Purchase document
- * - Creates StockTransaction for each item
- * - Checks price hikes against previous rates and emits Notification
+ * - Supports per-item stockTreatment ('ADD_TO_INVENTORY' vs 'BILL_RECORD_ONLY')
+ * - For 'ADD_TO_INVENTORY': updates item stock, recalculates WAC, updates lastPurchaseRate,
+ *   creates StockTransaction, checks price hikes, and optionally creates confirmed new Item
+ * - For 'BILL_RECORD_ONLY': stores item on the bill & updates vendor/bill totals WITHOUT touching inventory stock or WAC
+ * - Updates vendor totalPurchases and currentDue for the full bill amount
+ * - Preserves separate Invoice Date (`billDate`) and Entry Timestamp (`createdAt`)
  */
 export async function executePurchaseTransaction(
   restaurantId: string,
@@ -258,7 +270,7 @@ export async function executePurchaseTransaction(
     paymentStatus: 'unpaid' | 'partially_paid' | 'paid' | 'UNPAID' | 'PARTIALLY_PAID' | 'PAID';
     isOverride: boolean;
     overrideReason?: string;
-    items: PurchaseItemRow[];
+    items: PurchaseTransactionLineInput[];
     recordedByUid: string;
     recordedByName: string;
   },
@@ -268,28 +280,109 @@ export async function executePurchaseTransaction(
   const purchaseId = purchaseRef.id;
   const now = new Date().toISOString();
 
+  // Pre-generate new item refs and validate no silent duplicate names when creating new inventory items
+  const newItemsRequested = purchaseData.items.filter(
+    (row) =>
+      row.stockTreatment !== 'BILL_RECORD_ONLY' &&
+      Boolean(row.createNewInventoryItem)
+  );
+
+  if (newItemsRequested.length > 0) {
+    const existingItemsSnap = await getDocs(getTenantCol(restaurantId, 'items'));
+    const existingByNormalizedName = new Map<string, Item>();
+    existingItemsSnap.forEach((d) => {
+      const data = d.data() as Item;
+      const key = String(data.name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (key && !existingByNormalizedName.has(key)) {
+        existingByNormalizedName.set(key, { ...data, id: d.id });
+      }
+    });
+
+    const seenNewNames = new Set<string>();
+    for (const reqRow of newItemsRequested) {
+      const normalized = String(reqRow.itemName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (!normalized) {
+        throw new Error('Custom item name is required when adding a new item to inventory.');
+      }
+      if (seenNewNames.has(normalized)) {
+        throw new Error(`Duplicate new inventory item "${reqRow.itemName}" in the same bill.`);
+      }
+      seenNewNames.add(normalized);
+      const duplicate = existingByNormalizedName.get(normalized);
+      if (duplicate) {
+        throw new Error(
+          `Inventory item "${duplicate.name}" already exists. Please select it from Current Stock Inventory instead of creating a duplicate.`
+        );
+      }
+    }
+  }
+
   // Enforce tax-free line calculation: Line Amount = Received Quantity x Actual Purchase Rate
-  const normalizedItems: PurchaseItemRow[] = purchaseData.items.map((itemRow) => {
+  const normalizedRowsWithMeta = purchaseData.items.map((itemRow, idx) => {
     const qty = Number(itemRow.quantity) || 0;
     const rate = Number(itemRow.rate) || 0;
     const lineAmount = Number((qty * rate).toFixed(2));
-    return {
-      ...itemRow,
+    const stockTreatment: PurchaseStockTreatment =
+      itemRow.stockTreatment === 'BILL_RECORD_ONLY' ? 'BILL_RECORD_ONLY' : 'ADD_TO_INVENTORY';
+    const isCustomItem = Boolean(itemRow.isCustomItem);
+    const shouldCreateInventoryItem =
+      stockTreatment === 'ADD_TO_INVENTORY' && Boolean(itemRow.createNewInventoryItem);
+    const newItemRef = shouldCreateInventoryItem ? doc(getTenantCol(restaurantId, 'items')) : null;
+
+    const resolvedItemId = newItemRef
+      ? newItemRef.id
+      : (itemRow.itemId || '').trim() || (isCustomItem ? `custom_${purchaseId}_${idx + 1}` : '');
+
+    const cleanRow: PurchaseItemRow = {
+      itemId: resolvedItemId,
+      itemName: String(itemRow.itemName || '').trim(),
+      category: String(itemRow.category || 'General').trim() || 'General',
+      unit: String(itemRow.unit || 'Unit').trim() || 'Unit',
       quantity: qty,
       rate,
       purchaseRate: rate,
       taxPercent: 0,
       total: lineAmount,
       amount: lineAmount,
+      stockTreatment,
+      ...(isCustomItem ? { isCustomItem: true } : {}),
+      previousRate: stockTreatment === 'BILL_RECORD_ONLY' ? 0 : Number(itemRow.previousRate) || 0,
+      priceHikeAbsolute: stockTreatment === 'BILL_RECORD_ONLY' ? 0 : Number(itemRow.priceHikeAbsolute) || 0,
+      priceHikePercent: stockTreatment === 'BILL_RECORD_ONLY' ? 0 : Number(itemRow.priceHikePercent) || 0,
+      isPriceHike: stockTreatment === 'BILL_RECORD_ONLY' ? false : Boolean(itemRow.isPriceHike),
+      currentStock: Number(itemRow.currentStock) || 0,
+      targetStockDays: Number(itemRow.targetStockDays) || 5,
+      isAboveTarget: stockTreatment === 'BILL_RECORD_ONLY' ? false : Boolean(itemRow.isAboveTarget),
+    };
+
+    return {
+      cleanRow,
+      shouldCreateInventoryItem,
+      newItemRef,
+      newItemMeta: itemRow.newItemMeta,
     };
   });
-  const grandTotal = Number(
-    normalizedItems.reduce((sum, itemRow) => sum + itemRow.total, 0).toFixed(2)
+
+  const normalizedItems: PurchaseItemRow[] = normalizedRowsWithMeta.map((entry) => entry.cleanRow);
+
+  const stockPurchaseSubtotal = Number(
+    normalizedItems
+      .filter((r) => r.stockTreatment !== 'BILL_RECORD_ONLY')
+      .reduce((sum, r) => sum + r.total, 0)
+      .toFixed(2)
   );
+  const nonStockPurchaseSubtotal = Number(
+    normalizedItems
+      .filter((r) => r.stockTreatment === 'BILL_RECORD_ONLY')
+      .reduce((sum, r) => sum + r.total, 0)
+      .toFixed(2)
+  );
+  const grandTotal = Number((stockPurchaseSubtotal + nonStockPurchaseSubtotal).toFixed(2));
+  const customItemsCount = normalizedItems.filter((r) => Boolean(r.isCustomItem)).length;
 
   try {
     await runTransaction(db, async (transaction) => {
-      // 1. Fetch vendor
+      // 1. READ PHASE (all reads before any writes)
       const vendorRef = getTenantDoc(restaurantId, 'vendors', purchaseData.vendorId);
       const vendorSnap = await transaction.get(vendorRef);
       if (!vendorSnap.exists()) {
@@ -297,68 +390,134 @@ export async function executePurchaseTransaction(
       }
       const vendorData = vendorSnap.data() as Vendor;
 
-      // 2. Fetch and prepare updates for all items
-      const itemUpdates: {
-        ref: ReturnType<typeof getTenantDoc>;
-        newItem: Partial<Item>;
-        prevRate: number;
-        newRate: number;
-        itemName: string;
-        hikePct: number;
-      }[] = [];
-
-      for (const itemRow of normalizedItems) {
-        const itemRef = getTenantDoc(restaurantId, 'items', itemRow.itemId);
-        const itemSnap = await transaction.get(itemRef);
-        if (!itemSnap.exists()) {
-          throw new Error(`Item with ID ${itemRow.itemId} not found`);
+      const existingItemSnaps = new Map<string, { ref: ReturnType<typeof getTenantDoc>; data: Item }>();
+      for (const entry of normalizedRowsWithMeta) {
+        const { cleanRow, shouldCreateInventoryItem } = entry;
+        if (cleanRow.stockTreatment !== 'ADD_TO_INVENTORY' || shouldCreateInventoryItem) {
+          continue;
         }
-        const currentItem = itemSnap.data() as Item;
+        if (!cleanRow.itemId) {
+          throw new Error(`Item "${cleanRow.itemName || 'Unknown'}" is missing an inventory ID.`);
+        }
+        if (!existingItemSnaps.has(cleanRow.itemId)) {
+          const itemRef = getTenantDoc(restaurantId, 'items', cleanRow.itemId);
+          const itemSnap = await transaction.get(itemRef);
+          if (!itemSnap.exists()) {
+            throw new Error(`Item with ID ${cleanRow.itemId} not found`);
+          }
+          existingItemSnaps.set(cleanRow.itemId, {
+            ref: itemRef,
+            data: itemSnap.data() as Item,
+          });
+        }
+      }
 
+      // 2. WRITE PHASE — Inventory items, StockTransactions, and Price Hike notifications (ADD_TO_INVENTORY only)
+      const createdInventoryAuditNames: string[] = [];
+
+      for (const entry of normalizedRowsWithMeta) {
+        const { cleanRow, shouldCreateInventoryItem, newItemRef, newItemMeta } = entry;
+        if (cleanRow.stockTreatment !== 'ADD_TO_INVENTORY') {
+          // Bill Record Only: strictly skip inventory mutation, WAC update, stock ledger & price alerts
+          continue;
+        }
+
+        if (shouldCreateInventoryItem && newItemRef) {
+          const minStock = Math.max(0, Number(newItemMeta?.minimumStock) || 0);
+          const maxStock = Math.max(0, Number(newItemMeta?.maximumStock) || 0);
+          const targetDays = Math.max(1, Number(newItemMeta?.targetStockDays) || 5);
+          const createdItem: Item = {
+            id: newItemRef.id,
+            name: cleanRow.itemName,
+            category: newItemMeta?.category?.trim() || cleanRow.category || 'General',
+            unit: cleanRow.unit,
+            currentStock: Number(cleanRow.quantity.toFixed(2)),
+            averageStockRate: Number(cleanRow.rate.toFixed(2)),
+            lastPurchaseRate: Number(cleanRow.rate.toFixed(2)),
+            currentItemRate: Number(cleanRow.rate.toFixed(2)),
+            departmentId: newItemMeta?.departmentId || '',
+            departmentName: newItemMeta?.departmentName || '',
+            primaryVendorId: purchaseData.vendorId,
+            primaryVendorName: purchaseData.vendorName,
+            minimumStock: minStock,
+            maximumStock: maxStock,
+            targetStockDays: targetDays,
+            taxPercent: 0,
+            reorderLevel: minStock,
+            status: 'active',
+            restaurantId,
+            updatedAt: now,
+          };
+          transaction.set(newItemRef, createdItem);
+          createdInventoryAuditNames.push(`${createdItem.name} (${createdItem.unit})`);
+
+          const txnRef = doc(getTenantCol(restaurantId, 'stockTransactions'));
+          const txnData: StockTransaction = {
+            id: txnRef.id,
+            itemId: newItemRef.id,
+            itemName: cleanRow.itemName,
+            unit: cleanRow.unit,
+            type: 'PURCHASE_RECEIVE',
+            quantity: cleanRow.quantity,
+            previousStock: 0,
+            newStock: Number(cleanRow.quantity.toFixed(2)),
+            rate: cleanRow.rate,
+            value: Number((cleanRow.quantity * cleanRow.rate).toFixed(2)),
+            staffUid: purchaseData.recordedByUid,
+            staffName: purchaseData.recordedByName,
+            referenceId: purchaseId,
+            reason: `Bill #${purchaseData.billNumber} from ${purchaseData.vendorName} (New Item)`,
+            restaurantId,
+            createdAt: now,
+          };
+          transaction.set(txnRef, txnData);
+          continue;
+        }
+
+        const existingEntry = existingItemSnaps.get(cleanRow.itemId);
+        if (!existingEntry) {
+          throw new Error(`Item ${cleanRow.itemName} could not be loaded for stock update.`);
+        }
+        const currentItem = existingEntry.data;
         const existingStock = getAuthoritativeAvailableStock(currentItem);
-        const existingRate = getAuthoritativeAverageRate(currentItem) || itemRow.rate;
+        const existingRate = getAuthoritativeAverageRate(currentItem) || cleanRow.rate;
         const updatedAverageRate = calculateWeightedAverageCost(
           existingStock,
           existingRate,
-          itemRow.quantity,
-          itemRow.rate
+          cleanRow.quantity,
+          cleanRow.rate
         );
-
-        const newStock = Number((existingStock + itemRow.quantity).toFixed(2));
+        const newStock = Number((existingStock + cleanRow.quantity).toFixed(2));
         const prevRate = Number(currentItem.lastPurchaseRate) || 0;
-        const hikePct = prevRate > 0 ? Number((((itemRow.rate - prevRate) / prevRate) * 100).toFixed(2)) : 0;
+        const hikePct = prevRate > 0 ? Number((((cleanRow.rate - prevRate) / prevRate) * 100).toFixed(2)) : 0;
 
-        itemUpdates.push({
-          ref: itemRef,
-          newItem: {
-            currentStock: newStock,
-            averageStockRate: updatedAverageRate,
-            lastPurchaseRate: itemRow.rate,
-            updatedAt: now,
-          },
-          prevRate,
-          newRate: itemRow.rate,
-          itemName: currentItem.name,
-          hikePct,
+        // Mutate in-memory copy in case duplicate checks ever pass multiple rows in future
+        existingEntry.data = {
+          ...currentItem,
+          currentStock: newStock,
+          averageStockRate: updatedAverageRate,
+          lastPurchaseRate: cleanRow.rate,
+        };
+
+        transaction.update(existingEntry.ref, {
+          currentStock: newStock,
+          averageStockRate: updatedAverageRate,
+          lastPurchaseRate: cleanRow.rate,
+          updatedAt: now,
         });
-      }
 
-      // 3. Write Item updates and Stock Transactions
-      for (let i = 0; i < itemUpdates.length; i++) {
-        const update = itemUpdates[i];
-        const row = normalizedItems[i];
-        transaction.update(update.ref, update.newItem);
-
-        // Stock Transaction
         const txnRef = doc(getTenantCol(restaurantId, 'stockTransactions'));
         const txnData: StockTransaction = {
           id: txnRef.id,
-          itemId: row.itemId,
-          itemName: row.itemName,
+          itemId: cleanRow.itemId,
+          itemName: cleanRow.itemName,
+          unit: cleanRow.unit,
           type: 'PURCHASE_RECEIVE',
-          quantity: row.quantity,
-          rate: row.rate,
-          value: Number((row.quantity * row.rate).toFixed(2)),
+          quantity: cleanRow.quantity,
+          previousStock: existingStock,
+          newStock,
+          rate: cleanRow.rate,
+          value: Number((cleanRow.quantity * cleanRow.rate).toFixed(2)),
           staffUid: purchaseData.recordedByUid,
           staffName: purchaseData.recordedByName,
           referenceId: purchaseId,
@@ -368,15 +527,14 @@ export async function executePurchaseTransaction(
         };
         transaction.set(txnRef, txnData);
 
-        // Price Hike Notification if threshold exceeded
-        if (update.hikePct >= priceHikeThresholdPercent && update.prevRate > 0) {
+        if (hikePct >= priceHikeThresholdPercent && prevRate > 0) {
           const notifRef = doc(getTenantCol(restaurantId, 'notifications'));
           const notif: NotificationItem = {
             id: notifRef.id,
-            title: `Price Hike Detected: ${update.itemName}`,
-            message: `Purchase rate increased by ₹${(update.newRate - update.prevRate).toFixed(2)} (${update.hikePct}%) from ₹${update.prevRate} to ₹${update.newRate} under Bill #${purchaseData.billNumber}.`,
+            title: `Price Hike Detected: ${currentItem.name}`,
+            message: `Purchase rate increased by ₹${(cleanRow.rate - prevRate).toFixed(2)} (${hikePct}%) from ₹${prevRate} to ₹${cleanRow.rate} under Bill #${purchaseData.billNumber}.`,
             type: 'PRICE_HIKE',
-            severity: update.hikePct > 5 ? 'critical' : 'warning',
+            severity: hikePct > 5 ? 'critical' : 'warning',
             isRead: false,
             restaurantId,
             createdAt: now,
@@ -385,7 +543,7 @@ export async function executePurchaseTransaction(
         }
       }
 
-      // 4. Update Vendor Balances (strictly tax-free Grand Total = Sum of Line Amounts)
+      // 3. Update Vendor Balances (Full bill amount including both Stock and Bill-Record-Only items)
       const isPaid = purchaseData.paymentStatus === 'paid' || purchaseData.paymentStatus === 'PAID';
       const initialPaidAmount = isPaid ? grandTotal : 0;
       const initialRemainingAmount = isPaid ? 0 : grandTotal;
@@ -405,7 +563,7 @@ export async function executePurchaseTransaction(
         updatedAt: now,
       });
 
-      // 5. Create Purchase Doc (zero tax added)
+      // 4. Create Purchase Doc (zero tax added; separate Invoice Date `billDate` & Entry Timestamp `createdAt`)
       const finalPurchase: Purchase = {
         id: purchaseId,
         billNumber: purchaseData.billNumber,
@@ -413,11 +571,16 @@ export async function executePurchaseTransaction(
         vendorId: purchaseData.vendorId,
         vendorName: purchaseData.vendorName,
         totalAmount: grandTotal,
+        subtotalAmount: grandTotal,
         taxAmount: 0,
         netAmount: grandTotal,
         paidAmount: initialPaidAmount,
         remainingAmount: initialRemainingAmount,
         paymentStatus: initialStatus,
+        source: 'PURCHASE_INWARD',
+        stockPurchaseSubtotal,
+        nonStockPurchaseSubtotal,
+        customItemsCount,
         isOverride: purchaseData.isOverride,
         overrideReason: purchaseData.overrideReason || '',
         itemsCount: normalizedItems.length,
@@ -430,8 +593,16 @@ export async function executePurchaseTransaction(
       };
       transaction.set(purchaseRef, finalPurchase);
 
-      // 6. Audit Log
+      // 5. Audit Log
       const auditRef = doc(getTenantCol(restaurantId, 'auditLogs'));
+      const newItemsSummary =
+        createdInventoryAuditNames.length > 0
+          ? ` | Created inventory items: ${createdInventoryAuditNames.join(', ')}`
+          : '';
+      const breakdownSummary =
+        nonStockPurchaseSubtotal > 0
+          ? ` [Stock: ₹${stockPurchaseSubtotal.toFixed(2)}, Non-Stock Bill Only: ₹${nonStockPurchaseSubtotal.toFixed(2)}]`
+          : '';
       const audit: AuditLog = {
         id: auditRef.id,
         actorUid: purchaseData.recordedByUid,
@@ -439,7 +610,7 @@ export async function executePurchaseTransaction(
         action: purchaseData.isOverride ? 'PURCHASE_RECORDED_WITH_OVERRIDE' : 'PURCHASE_RECORDED',
         entity: 'Purchase',
         entityId: purchaseId,
-        details: `Recorded purchase bill #${purchaseData.billNumber} (${normalizedItems.length} items, total ₹${grandTotal.toFixed(2)})${
+        details: `Recorded purchase bill #${purchaseData.billNumber} (Invoice Date: ${purchaseData.billDate}, ${normalizedItems.length} items, total ₹${grandTotal.toFixed(2)})${breakdownSummary}${newItemsSummary}${
           purchaseData.isOverride ? ` [OVERRIDE REASON: ${purchaseData.overrideReason}]` : ''
         }`,
         restaurantId,
@@ -2036,6 +2207,7 @@ export interface ReceiveOrderTransactionParams {
   recordedByUid: string;
   recordedByName: string;
   priceHikeThresholdPercent?: number;
+  receiveSubmissionId?: string;
 }
 
 export async function receivePurchaseOrderTransaction(
@@ -2055,6 +2227,7 @@ export async function receivePurchaseOrderTransaction(
     recordedByUid,
     recordedByName,
     priceHikeThresholdPercent = 2.0,
+    receiveSubmissionId,
   } = params;
 
   try {
@@ -2069,6 +2242,9 @@ export async function receivePurchaseOrderTransaction(
 
       const poData = poSnap.data() as PurchaseOrder;
 
+      if (receiveSubmissionId && poData.lastReceiveSubmissionId === receiveSubmissionId) {
+        throw new Error(`Delivery receipt for ${poData.poNumber} has already been recorded.`);
+      }
       if (poData.status === 'RECEIVED') {
         throw new Error(`Purchase Order ${poData.poNumber} has already been fully received.`);
       }
@@ -2130,6 +2306,7 @@ export async function receivePurchaseOrderTransaction(
           taxPercent: 0,
           total: lineTotal,
           amount: lineTotal,
+          stockTreatment: 'ADD_TO_INVENTORY',
           previousRate: prevRate,
           priceHikeAbsolute: Number(hikeAbs.toFixed(2)),
           priceHikePercent: Number(hikePct.toFixed(2)),
@@ -2187,6 +2364,7 @@ export async function receivePurchaseOrderTransaction(
           id: stockTxRef.id,
           itemId: input.itemId,
           itemName: input.itemName,
+          unit: input.unit || itemDoc.unit,
           type: 'PURCHASE_RECEIVE',
           quantity: input.newlyReceivedQty,
           rate: input.actualRate,
@@ -2218,11 +2396,16 @@ export async function receivePurchaseOrderTransaction(
         vendorId: poData.vendorId,
         vendorName: poData.vendorName,
         totalAmount: calculatedInvoiceTotal,
+        subtotalAmount: calculatedInvoiceTotal,
         taxAmount: 0,
         netAmount: calculatedInvoiceTotal,
         paidAmount: 0,
         remainingAmount: calculatedInvoiceTotal,
         paymentStatus: 'UNPAID',
+        source: 'PURCHASE_ORDER',
+        stockPurchaseSubtotal: calculatedInvoiceTotal,
+        nonStockPurchaseSubtotal: 0,
+        customItemsCount: 0,
         isOverride: Boolean(isOverride || priceHikesDetected.length > 0 || totalDifference > 0.01),
         overrideReason:
           overrideReason ||
@@ -2235,6 +2418,8 @@ export async function receivePurchaseOrderTransaction(
         items: purchaseItemRows,
         poId: poData.id,
         poNumber: poData.poNumber,
+        ...(receiveSubmissionId ? { receiveSubmissionId } : {}),
+        receivedAt: now,
         invoiceImageUrl: invoiceImageUrl || '',
         invoiceImagePath: invoiceImagePath || '',
         recordedByUid,
@@ -2304,6 +2489,7 @@ export async function receivePurchaseOrderTransaction(
         invoiceTotal: vendorInvoiceTotal,
         calculatedInvoiceTotal,
         totalDifference,
+        ...(receiveSubmissionId ? { lastReceiveSubmissionId: receiveSubmissionId } : {}),
         updatedAt: now,
       };
 

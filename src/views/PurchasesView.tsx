@@ -14,20 +14,29 @@ import {
   Info,
   Eye,
   Printer,
+  PackagePlus,
+  Receipt,
+  Check,
 } from 'lucide-react';
 import { collection, onSnapshot, query, orderBy, limit } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
-import { Item, Vendor, Purchase, PurchaseItemRow, Department, VendorPayment, PaymentMode } from '../types';
 import {
-  calculateWeightedAverageCost,
-  calculateAverageDailyConsumption,
-  calculateExcessStock,
+  Item,
+  Vendor,
+  Purchase,
+  PurchaseItemRow,
+  PurchaseStockTreatment,
+  VendorPayment,
+  PaymentMode,
+} from '../types';
+import {
   getPurchasePaymentInfo,
 } from '../services/calculations';
 import {
   executePurchaseTransaction,
   executeVendorPaymentTransaction,
+  PurchaseTransactionLineInput,
   reconcilePaymentWithPurchase,
 } from '../services/restaurantService';
 import { exportToPdf, exportToCsv, exportInwardPurchaseBillPdf } from '../services/exportService';
@@ -39,6 +48,14 @@ import {
   getEffectiveCurrentItemRate,
   isActiveInventoryItem,
 } from '../utils/inwardItemSearch';
+import {
+  COMMON_INWARD_UNITS,
+  computeBillFinancialBreakdown,
+  findMatchingInventoryItemByName,
+  getBillItemStockTreatment,
+  resolveBillSource,
+} from '../utils/billRecords';
+import { getLocalDateKey, isValidCalendarDateKey } from '../utils/issueManagement';
 
 interface InwardDraftRow {
   rowId: string;
@@ -46,6 +63,11 @@ interface InwardDraftRow {
   quantity: number;
   rate: number;
   isRateManuallyEdited?: boolean;
+  stockTreatment: PurchaseStockTreatment;
+  isCustomItem?: boolean;
+  customName?: string;
+  customUnit?: string;
+  customCategory?: string;
 }
 
 export const PurchasesView: React.FC = () => {
@@ -67,9 +89,23 @@ export const PurchasesView: React.FC = () => {
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [billNumber, setBillNumber] = useState('');
-  const [billDate, setBillDate] = useState(new Date().toISOString().slice(0, 10));
+  const [billDate, setBillDate] = useState(() => getLocalDateKey(new Date()));
   const [selectedVendorId, setSelectedVendorId] = useState('');
   const [rows, setRows] = useState<InwardDraftRow[]>([]);
+
+  // Explicit confirmation prompt before creating new inventory item(s) from custom rows
+  const [pendingNewInventoryConfirm, setPendingNewInventoryConfirm] = useState<{
+    isOpen: boolean;
+    customRows: Array<{
+      rowId: string;
+      name: string;
+      unit: string;
+      category: string;
+      quantity: number;
+      rate: number;
+      total: number;
+    }>;
+  }>({ isOpen: false, customRows: [] });
 
   // Override purchase safeguard
   const [isOverride, setIsOverride] = useState(false);
@@ -101,9 +137,14 @@ export const PurchasesView: React.FC = () => {
     setItemsLoading(true);
 
     const unsubPurchases = onSnapshot(
-      query(collection(db, 'restaurants', activeRestaurantId, 'purchases'), orderBy('createdAt', 'desc'), limit(100)),
+      query(collection(db, 'restaurants', activeRestaurantId, 'purchases'), orderBy('createdAt', 'desc'), limit(150)),
       (snap) => {
-        setPurchases(snap.docs.map((d) => d.data() as Purchase));
+        setPurchases(
+          snap.docs.map((d) => {
+            const data = d.data() as Purchase;
+            return { ...data, id: d.id };
+          })
+        );
         setLoading(false);
       }
     );
@@ -185,14 +226,26 @@ export const PurchasesView: React.FC = () => {
   }, [isModalOpen, itemsById]);
 
   const handleClosePurchaseModal = useCallback(() => {
+    setPendingNewInventoryConfirm({ isOpen: false, customRows: [] });
     setIsModalOpen(false);
   }, []);
 
   const openNewPurchaseModal = () => {
     setBillNumber('');
-    setBillDate(new Date().toISOString().slice(0, 10));
+    setBillDate(getLocalDateKey(new Date(), activeRestaurant?.timezone));
     setSelectedVendorId(vendors[0]?.id || '');
-    setRows([{ rowId: createRowId(), itemId: '', quantity: 1, rate: 0, isRateManuallyEdited: false }]);
+    setRows([
+      {
+        rowId: createRowId(),
+        itemId: '',
+        quantity: 1,
+        rate: 0,
+        isRateManuallyEdited: false,
+        stockTreatment: 'ADD_TO_INVENTORY',
+        isCustomItem: false,
+      },
+    ]);
+    setPendingNewInventoryConfirm({ isOpen: false, customRows: [] });
     setIsOverride(false);
     setOverrideReason('');
     setFormError(null);
@@ -208,8 +261,29 @@ export const PurchasesView: React.FC = () => {
         quantity: 1,
         rate: 0,
         isRateManuallyEdited: false,
+        stockTreatment: 'ADD_TO_INVENTORY',
+        isCustomItem: false,
       },
     ]);
+  }, [createRowId]);
+
+  const addCustomRow = useCallback(() => {
+    setRows((prev) => [
+      ...prev,
+      {
+        rowId: createRowId(),
+        itemId: '',
+        quantity: 1,
+        rate: 0,
+        isRateManuallyEdited: true,
+        stockTreatment: 'BILL_RECORD_ONLY',
+        isCustomItem: true,
+        customName: '',
+        customUnit: 'Pcs',
+        customCategory: 'General',
+      },
+    ]);
+    setFormError(null);
   }, [createRowId]);
 
   const removeRowById = useCallback((rowId: string) => {
@@ -217,7 +291,18 @@ export const PurchasesView: React.FC = () => {
       if (prev.length <= 1) {
         return prev.map((r) =>
           r.rowId === rowId
-            ? { ...r, itemId: '', quantity: 1, rate: 0, isRateManuallyEdited: false }
+            ? {
+                ...r,
+                itemId: '',
+                quantity: 1,
+                rate: 0,
+                isRateManuallyEdited: false,
+                stockTreatment: 'ADD_TO_INVENTORY',
+                isCustomItem: false,
+                customName: '',
+                customUnit: 'Pcs',
+                customCategory: 'General',
+              }
             : r
         );
       }
@@ -237,6 +322,9 @@ export const PurchasesView: React.FC = () => {
         const defaultRate = getEffectiveCurrentItemRate(latestItem);
         return {
           ...row,
+          isCustomItem: false,
+          customName: undefined,
+          customUnit: undefined,
           itemId: latestItem.id,
           rate: defaultRate,
           isRateManuallyEdited: false,
@@ -245,6 +333,46 @@ export const PurchasesView: React.FC = () => {
     );
     setFormError(null);
   }, []);
+
+  const handleSwitchCustomRowToExisting = useCallback((rowId: string, existingItem: Item) => {
+    const latestItem = itemsByIdRef.current.get(existingItem.id) || existingItem;
+    const defaultRate = getEffectiveCurrentItemRate(latestItem);
+    setRows((prev) =>
+      prev.map((row) =>
+        row.rowId === rowId
+          ? {
+              ...row,
+              isCustomItem: false,
+              customName: undefined,
+              customUnit: undefined,
+              customCategory: undefined,
+              itemId: latestItem.id,
+              rate: row.rate > 0 ? row.rate : defaultRate,
+              isRateManuallyEdited: row.rate > 0,
+              stockTreatment: 'ADD_TO_INVENTORY',
+            }
+          : row
+      )
+    );
+    setFormError(null);
+  }, []);
+
+  const updateRowStockTreatment = useCallback((rowId: string, treatment: PurchaseStockTreatment) => {
+    setRows((prev) =>
+      prev.map((row) => (row.rowId === rowId ? { ...row, stockTreatment: treatment } : row))
+    );
+    setFormError(null);
+  }, []);
+
+  const updateCustomRowField = useCallback(
+    (rowId: string, field: 'customName' | 'customUnit' | 'customCategory', value: string) => {
+      setRows((prev) =>
+        prev.map((row) => (row.rowId === rowId ? { ...row, [field]: value } : row))
+      );
+      setFormError(null);
+    },
+    []
+  );
 
   const updateRowNumericField = useCallback(
     (rowId: string, field: 'quantity' | 'rate', value: number) => {
@@ -264,23 +392,56 @@ export const PurchasesView: React.FC = () => {
     []
   );
 
-  // Process rows with AI Price Guard & Purchase Protection calculations
-  const analyzedRows: PurchaseItemRow[] = useMemo(
+  // Process rows with AI Price Guard & Purchase Protection calculations (strictly for ADD_TO_INVENTORY inventory items)
+  const analyzedRows: PurchaseTransactionLineInput[] = useMemo(
     () =>
       rows.map((r) => {
-        const item = r.itemId ? itemsById.get(r.itemId) : undefined;
-        const prevRate = item?.lastPurchaseRate || 0;
         const currentRate = Number(r.rate) || 0;
         const qty = Number(r.quantity) || 0;
-        const hikeAbs = currentRate - prevRate;
-        const hikePct = prevRate > 0 ? Number(((hikeAbs / prevRate) * 100).toFixed(2)) : 0;
-        const isPriceHike = Boolean(item) && hikeAbs > 0 && prevRate > 0;
+        const lineTotal = Number((qty * currentRate).toFixed(2));
+        const stockTreatment: PurchaseStockTreatment =
+          r.stockTreatment === 'BILL_RECORD_ONLY' ? 'BILL_RECORD_ONLY' : 'ADD_TO_INVENTORY';
 
-        // Check if stock is above target
+        if (r.isCustomItem) {
+          return {
+            itemId: '',
+            itemName: (r.customName || '').trim(),
+            category: (r.customCategory || 'General').trim() || 'General',
+            unit: (r.customUnit || 'Pcs').trim() || 'Pcs',
+            quantity: qty,
+            rate: currentRate,
+            purchaseRate: currentRate,
+            total: lineTotal,
+            amount: lineTotal,
+            stockTreatment,
+            isCustomItem: true,
+            createNewInventoryItem: stockTreatment === 'ADD_TO_INVENTORY',
+            newItemMeta: {
+              category: (r.customCategory || 'General').trim() || 'General',
+              targetStockDays: activeRestaurant?.defaultTargetDays || 5,
+            },
+            previousRate: 0,
+            priceHikeAbsolute: 0,
+            priceHikePercent: 0,
+            isPriceHike: false,
+            currentStock: 0,
+            targetStockDays: activeRestaurant?.defaultTargetDays || 5,
+            isAboveTarget: false,
+          };
+        }
+
+        const item = r.itemId ? itemsById.get(r.itemId) : undefined;
+        const isAddingToStock = stockTreatment === 'ADD_TO_INVENTORY';
+        const prevRate = isAddingToStock ? item?.lastPurchaseRate || 0 : 0;
+        const hikeAbs = isAddingToStock ? currentRate - prevRate : 0;
+        const hikePct =
+          isAddingToStock && prevRate > 0 ? Number(((hikeAbs / prevRate) * 100).toFixed(2)) : 0;
+        const isPriceHike = Boolean(item) && isAddingToStock && hikeAbs > 0 && prevRate > 0;
+
         const currentStock = item?.currentStock || 0;
         const targetDays = item?.targetStockDays || 5;
         const isAboveTarget = Boolean(
-          item?.maximumStock && currentStock >= item.maximumStock
+          isAddingToStock && item?.maximumStock && currentStock >= item.maximumStock
         );
 
         return {
@@ -291,8 +452,10 @@ export const PurchasesView: React.FC = () => {
           quantity: qty,
           rate: currentRate,
           purchaseRate: currentRate,
-          total: Number((qty * currentRate).toFixed(2)),
-          amount: Number((qty * currentRate).toFixed(2)),
+          total: lineTotal,
+          amount: lineTotal,
+          stockTreatment,
+          isCustomItem: false,
           previousRate: prevRate,
           priceHikeAbsolute: Number(hikeAbs.toFixed(2)),
           priceHikePercent: hikePct,
@@ -302,78 +465,167 @@ export const PurchasesView: React.FC = () => {
           isAboveTarget,
         };
       }),
-    [rows, itemsById]
+    [rows, itemsById, activeRestaurant?.defaultTargetDays]
   );
 
-  // Strictly tax-free calculation: Line Amount = Received Qty x Actual Rate, Grand Total = Sum of Line Amounts
-  const totalAmount = Number(analyzedRows.reduce((sum, r) => sum + r.total, 0).toFixed(2));
+  const stockItemsSubtotal = Number(
+    analyzedRows
+      .filter((r) => r.stockTreatment !== 'BILL_RECORD_ONLY')
+      .reduce((sum, r) => sum + r.total, 0)
+      .toFixed(2)
+  );
+  const nonStockItemsSubtotal = Number(
+    analyzedRows
+      .filter((r) => r.stockTreatment === 'BILL_RECORD_ONLY')
+      .reduce((sum, r) => sum + r.total, 0)
+      .toFixed(2)
+  );
+  const totalAmount = Number((stockItemsSubtotal + nonStockItemsSubtotal).toFixed(2));
   const grandTotal = totalAmount;
 
-  // Determine if any item triggers the Purchase Protection safeguard
-  const hasAboveTargetItems = analyzedRows.some((r) => r.isAboveTarget);
+  // Determine if any ADD_TO_INVENTORY item triggers the Purchase Protection safeguard
+  const hasAboveTargetItems = analyzedRows.some(
+    (r) => r.stockTreatment !== 'BILL_RECORD_ONLY' && r.isAboveTarget
+  );
 
-  const handleSubmitPurchase = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFormError(null);
-
-    if (!activeRestaurantId) return;
+  const validateAndPrepareSubmission = (): {
+    valid: boolean;
+    customInventoryCandidates: Array<{
+      rowId: string;
+      name: string;
+      unit: string;
+      category: string;
+      quantity: number;
+      rate: number;
+      total: number;
+    }>;
+  } => {
     if (!billNumber.trim()) {
       setFormError('Please enter the vendor Bill / Invoice Number.');
-      return;
+      return { valid: false, customInventoryCandidates: [] };
+    }
+    if (!billDate || !isValidCalendarDateKey(billDate)) {
+      setFormError('Please select a valid Invoice / Bill Date.');
+      return { valid: false, customInventoryCandidates: [] };
     }
     if (!selectedVendorId) {
       setFormError('Please select a vendor.');
-      return;
+      return { valid: false, customInventoryCandidates: [] };
     }
     if (analyzedRows.length === 0) {
       setFormError('Please add at least one item.');
-      return;
+      return { valid: false, customInventoryCandidates: [] };
     }
 
-    const seenItemIds = new Set<string>();
+    const seenInventoryTreatments = new Set<string>();
+    const seenCustomNewNames = new Set<string>();
+    const customInventoryCandidates: Array<{
+      rowId: string;
+      name: string;
+      unit: string;
+      category: string;
+      quantity: number;
+      rate: number;
+      total: number;
+    }> = [];
+
     for (let i = 0; i < rows.length; i += 1) {
       const row = rows[i];
+      if (row.isCustomItem) {
+        const cleanName = (row.customName || '').trim();
+        const cleanUnit = (row.customUnit || '').trim();
+        if (!cleanName) {
+          setFormError(`Please enter a Custom Item Name for row #${i + 1}.`);
+          return { valid: false, customInventoryCandidates: [] };
+        }
+        if (!cleanUnit) {
+          setFormError(`Please select or enter a Unit of Measure (UOM) for "${cleanName}".`);
+          return { valid: false, customInventoryCandidates: [] };
+        }
+        if (!Number.isFinite(row.quantity) || row.quantity <= 0) {
+          setFormError(`Quantity for "${cleanName}" must be greater than 0.`);
+          return { valid: false, customInventoryCandidates: [] };
+        }
+        if (!Number.isFinite(row.rate) || row.rate < 0) {
+          setFormError(`Purchase rate for "${cleanName}" cannot be negative.`);
+          return { valid: false, customInventoryCandidates: [] };
+        }
+
+        if (row.stockTreatment === 'ADD_TO_INVENTORY') {
+          const existingMatch = findMatchingInventoryItemByName(cleanName, items);
+          if (existingMatch) {
+            setFormError(
+              `"${cleanName}" already exists in Current Stock Inventory as "${existingMatch.name} (${existingMatch.unit})". Use "Switch to existing item" in row #${i + 1} instead of creating a duplicate.`
+            );
+            return { valid: false, customInventoryCandidates: [] };
+          }
+          const normalized = cleanName.toLowerCase().replace(/\s+/g, ' ');
+          if (seenCustomNewNames.has(normalized)) {
+            setFormError(
+              `Custom item "${cleanName}" appears multiple times for inventory creation. Please combine them into one row.`
+            );
+            return { valid: false, customInventoryCandidates: [] };
+          }
+          seenCustomNewNames.add(normalized);
+          customInventoryCandidates.push({
+            rowId: row.rowId,
+            name: cleanName,
+            unit: cleanUnit,
+            category: (row.customCategory || 'General').trim() || 'General',
+            quantity: Number(row.quantity),
+            rate: Number(row.rate),
+            total: Number((Number(row.quantity) * Number(row.rate)).toFixed(2)),
+          });
+        }
+        continue;
+      }
+
       if (!row.itemId) {
-        setFormError(`Please search and select an inventory item for row #${i + 1}.`);
-        return;
+        setFormError(`Please search and select an inventory item for row #${i + 1}, or remove empty rows.`);
+        return { valid: false, customInventoryCandidates: [] };
       }
       const selectedItem = itemsById.get(row.itemId);
       if (!selectedItem || !isActiveInventoryItem(selectedItem)) {
         setFormError(
           `Row #${i + 1} references an inactive or unavailable item. Please choose an active inventory item.`
         );
-        return;
+        return { valid: false, customInventoryCandidates: [] };
       }
-      if (seenItemIds.has(row.itemId)) {
+      const dupKey = `${row.itemId}::${row.stockTreatment}`;
+      if (seenInventoryTreatments.has(dupKey)) {
         setFormError(
-          `"${selectedItem.name}" is listed more than once. Please combine quantities into a single row.`
+          `"${selectedItem.name}" is listed more than once with the same stock treatment. Please combine quantities into a single row.`
         );
-        return;
+        return { valid: false, customInventoryCandidates: [] };
       }
-      seenItemIds.add(row.itemId);
+      seenInventoryTreatments.add(dupKey);
 
       if (!Number.isFinite(row.quantity) || row.quantity <= 0) {
         setFormError(`Received quantity for "${selectedItem.name}" must be greater than 0.`);
-        return;
+        return { valid: false, customInventoryCandidates: [] };
       }
       if (!Number.isFinite(row.rate) || row.rate < 0) {
         setFormError(`Actual purchase rate for "${selectedItem.name}" cannot be negative.`);
-        return;
+        return { valid: false, customInventoryCandidates: [] };
       }
     }
 
-    // Purchase Protection Guard enforcement
     if (hasAboveTargetItems && (!isOverride || !overrideReason.trim())) {
       setFormError(
-        'Purchase Protection: One or more items already have stock above target. You must check "Override Purchase" and enter an explanation.'
+        'Purchase Protection: One or more inventory items already have stock above target. Check "Override Purchase Safeguard Warning" and enter a reason.'
       );
-      return;
+      return { valid: false, customInventoryCandidates: [] };
     }
 
-    const vendorObj = vendors.find((v) => v.id === selectedVendorId);
+    return { valid: true, customInventoryCandidates };
+  };
 
+  const commitPurchaseTransaction = async () => {
+    if (!activeRestaurantId || submitting) return;
+    const vendorObj = vendors.find((v) => v.id === selectedVendorId);
     try {
       setSubmitting(true);
+      setFormError(null);
       await executePurchaseTransaction(
         activeRestaurantId,
         {
@@ -393,19 +645,43 @@ export const PurchasesView: React.FC = () => {
         activeRestaurant?.priceHikeThresholdPercent || 2.0
       );
 
+      setPendingNewInventoryConfirm({ isOpen: false, customRows: [] });
       setIsModalOpen(false);
     } catch (err: any) {
       console.error('Purchase submission failed:', err);
+      setPendingNewInventoryConfirm({ isOpen: false, customRows: [] });
       setFormError(err?.message || 'Transaction failed');
     } finally {
       setSubmitting(false);
     }
   };
 
+  const handleSubmitPurchase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    if (!activeRestaurantId) return;
+
+    const check = validateAndPrepareSubmission();
+    if (!check.valid) return;
+
+    // Never silently create new inventory items — always require explicit user confirmation
+    if (check.customInventoryCandidates.length > 0) {
+      setPendingNewInventoryConfirm({
+        isOpen: true,
+        customRows: check.customInventoryCandidates,
+      });
+      return;
+    }
+
+    await commitPurchaseTransaction();
+  };
+
   const filteredPurchases = purchases.filter((p) => {
+    const q = searchQuery.toLowerCase();
     const matchSearch =
-      p.billNumber.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      p.vendorName.toLowerCase().includes(searchQuery.toLowerCase());
+      p.billNumber.toLowerCase().includes(q) ||
+      p.vendorName.toLowerCase().includes(q) ||
+      (p.items || []).some((it) => (it.itemName || '').toLowerCase().includes(q));
     const matchVendor = filterVendorId === 'ALL' || p.vendorId === filterVendorId;
     return matchSearch && matchVendor;
   });
@@ -794,7 +1070,7 @@ export const PurchasesView: React.FC = () => {
         isOpen={isModalOpen}
         onClose={handleClosePurchaseModal}
         title="Record Inward Purchase Bill"
-        subtitle="Recalculates Weighted Average Cost & verifies price hike thresholds"
+        subtitle="Supports stock inward (WAC update), Bill Record Only items, custom items & custom invoice dates"
         maxWidth="3xl"
       >
         <form onSubmit={handleSubmitPurchase} className="space-y-4">
@@ -814,7 +1090,7 @@ export const PurchasesView: React.FC = () => {
                 required
                 value={selectedVendorId}
                 onChange={(e) => setSelectedVendorId(e.target.value)}
-                className="w-full min-h-[42px] sm:min-h-[36px] px-3 py-2 text-base sm:text-xs border border-stone-300 rounded-lg bg-white"
+                className="w-full min-h-[44px] sm:min-h-[36px] px-3 py-2 text-base sm:text-xs border border-stone-300 rounded-lg bg-white"
               >
                 {vendors.map((v) => (
                   <option key={v.id} value={v.id}>
@@ -833,83 +1109,184 @@ export const PurchasesView: React.FC = () => {
                 placeholder="e.g. INV-88219"
                 value={billNumber}
                 onChange={(e) => setBillNumber(e.target.value)}
-                className="w-full min-h-[42px] sm:min-h-[36px] px-3 py-2 text-base sm:text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500 font-mono"
+                className="w-full min-h-[44px] sm:min-h-[36px] px-3 py-2 text-base sm:text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500 font-mono"
               />
             </div>
             <div>
-              <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
-                Bill Date
+              <label
+                htmlFor="inward-invoice-date-input"
+                className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1"
+              >
+                Invoice Date *
               </label>
               <input
+                id="inward-invoice-date-input"
                 type="date"
+                required
                 value={billDate}
                 onChange={(e) => setBillDate(e.target.value)}
-                className="w-full min-h-[42px] sm:min-h-[36px] px-3 py-2 text-base sm:text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500"
+                className="w-full min-h-[44px] sm:min-h-[36px] px-3 py-2 text-base sm:text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500"
               />
+              <span className="text-[10px] text-stone-400 mt-0.5 block">
+                Stored separately from system entry timestamp
+              </span>
             </div>
           </div>
 
           {/* Line Items Table */}
           <div className="border border-stone-200 rounded-xl overflow-hidden mt-4">
-            <div className="p-3 bg-stone-50 border-b border-stone-200 flex items-center justify-between gap-2">
+            <div className="p-3 bg-stone-50 border-b border-stone-200 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <h4 className="text-xs font-bold text-stone-800 uppercase tracking-wider">
-                  Inward Items ({rows.length})
+                  Bill Items ({rows.length})
                 </h4>
                 <span className="hidden sm:inline text-[11px] text-stone-400">
-                  · Searching {activeItems.length} active inventory items
+                  · {activeItems.length} inventory items available
                 </span>
               </div>
-              <button
-                id="inward-add-another-item-btn"
-                type="button"
-                onClick={addRow}
-                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-xs text-amber-800 font-bold transition-colors"
-              >
-                <Plus className="w-3.5 h-3.5" /> Add Another Item
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  id="inward-add-custom-item-btn"
+                  type="button"
+                  onClick={addCustomRow}
+                  className="flex items-center gap-1 px-2.5 py-2 sm:py-1.5 rounded-lg bg-white hover:bg-stone-100 border border-stone-300 text-xs text-stone-800 font-semibold transition-colors whitespace-nowrap"
+                >
+                  <PackagePlus className="w-3.5 h-3.5 text-amber-600" /> + Add Custom Item
+                </button>
+                <button
+                  id="inward-add-another-item-btn"
+                  type="button"
+                  onClick={addRow}
+                  className="flex items-center gap-1 px-2.5 py-2 sm:py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-xs text-amber-800 font-bold transition-colors whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add Inventory Item
+                </button>
+              </div>
             </div>
 
-            <div className="p-3 space-y-3 max-h-80 overflow-y-auto overscroll-contain">
+            <div className="p-3 space-y-3 max-h-[26rem] overflow-y-auto overscroll-contain">
               {rows.map((row, idx) => {
                 const analyzed = analyzedRows[idx];
                 const selectedItemObj = row.itemId ? itemsById.get(row.itemId) : undefined;
+                const duplicateCustomMatch =
+                  row.isCustomItem && (row.customName || '').trim()
+                    ? findMatchingInventoryItemByName(row.customName || '', items)
+                    : null;
+                const isCustomUnitKnown = COMMON_INWARD_UNITS.includes(row.customUnit || 'Pcs');
+
                 return (
                   <div
                     key={row.rowId}
                     id={`inward-item-row-${row.rowId}`}
-                    className="p-3 rounded-lg border border-stone-200 bg-white space-y-2.5 text-xs shadow-2xs"
+                    className={`p-3 rounded-lg border space-y-2.5 text-xs shadow-2xs ${
+                      row.stockTreatment === 'BILL_RECORD_ONLY'
+                        ? 'border-stone-200 bg-stone-50/50'
+                        : 'border-stone-200 bg-white'
+                    }`}
                   >
                     <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-start sm:items-end">
                       <div className="sm:col-span-5">
                         <div className="flex items-center justify-between gap-1 mb-1">
                           <label
-                            htmlFor={`inward-item-search-${row.rowId}`}
+                            htmlFor={
+                              row.isCustomItem
+                                ? `inward-custom-name-${row.rowId}`
+                                : `inward-item-search-${row.rowId}`
+                            }
                             className="text-[10px] text-stone-500 font-semibold uppercase"
                           >
-                            Item #{idx + 1} *
+                            {row.isCustomItem ? `Custom Item #${idx + 1} *` : `Item #${idx + 1} *`}
                           </label>
-                          {selectedItemObj && (
+                          {row.isCustomItem ? (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold">
+                              Custom Item
+                            </span>
+                          ) : selectedItemObj ? (
                             <span className="px-1.5 py-0.5 rounded bg-stone-100 text-stone-700 font-mono text-[10px] font-bold uppercase">
                               UOM: {selectedItemObj.unit}
                             </span>
-                          )}
+                          ) : null}
                         </div>
-                        <InwardItemSearchSelector
-                          rowId={row.rowId}
-                          items={activeItems}
-                          loading={itemsLoading}
-                          selectedItemId={row.itemId}
-                          duplicateItemIds={selectedRowItemIds}
-                          currencySymbol={currencySymbol}
-                          onSelectItem={handleSelectRowItem}
-                        />
+
+                        {row.isCustomItem ? (
+                          <div className="space-y-1.5">
+                            <input
+                              id={`inward-custom-name-${row.rowId}`}
+                              type="text"
+                              placeholder="Enter custom item name (e.g. Disposables, Ice, Cylinder)"
+                              value={row.customName || ''}
+                              onChange={(e) =>
+                                updateCustomRowField(row.rowId, 'customName', e.target.value)
+                              }
+                              className="w-full min-h-[42px] sm:min-h-[34px] px-2.5 py-1.5 text-base sm:text-xs font-medium rounded-lg border border-stone-300 bg-white text-stone-900 placeholder:text-stone-400 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
+                            />
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <select
+                                aria-label={`Unit for custom item ${idx + 1}`}
+                                value={isCustomUnitKnown ? row.customUnit || 'Pcs' : '__CUSTOM__'}
+                                onChange={(e) => {
+                                  if (e.target.value === '__CUSTOM__') {
+                                    updateCustomRowField(row.rowId, 'customUnit', '');
+                                  } else {
+                                    updateCustomRowField(row.rowId, 'customUnit', e.target.value);
+                                  }
+                                }}
+                                className="w-full min-h-[38px] sm:min-h-[30px] px-2 py-1 text-xs border border-stone-300 rounded-lg bg-white text-stone-800"
+                              >
+                                {COMMON_INWARD_UNITS.map((u) => (
+                                  <option key={u} value={u}>
+                                    UOM: {u}
+                                  </option>
+                                ))}
+                                <option value="__CUSTOM__">Custom UOM...</option>
+                              </select>
+
+                              {!isCustomUnitKnown ? (
+                                <input
+                                  type="text"
+                                  placeholder="Unit (e.g. Set)"
+                                  value={row.customUnit || ''}
+                                  onChange={(e) =>
+                                    updateCustomRowField(row.rowId, 'customUnit', e.target.value)
+                                  }
+                                  className="w-full min-h-[38px] sm:min-h-[30px] px-2 py-1 text-xs border border-stone-300 rounded-lg bg-white text-stone-800"
+                                />
+                              ) : (
+                                <input
+                                  type="text"
+                                  placeholder="Category (e.g. Packaging)"
+                                  value={row.customCategory || ''}
+                                  onChange={(e) =>
+                                    updateCustomRowField(row.rowId, 'customCategory', e.target.value)
+                                  }
+                                  className="w-full min-h-[38px] sm:min-h-[30px] px-2 py-1 text-xs border border-stone-300 rounded-lg bg-white text-stone-700"
+                                />
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <InwardItemSearchSelector
+                            rowId={row.rowId}
+                            items={activeItems}
+                            loading={itemsLoading}
+                            selectedItemId={row.itemId}
+                            duplicateItemIds={selectedRowItemIds}
+                            currencySymbol={currencySymbol}
+                            onSelectItem={handleSelectRowItem}
+                          />
+                        )}
                       </div>
 
                       <div className="grid grid-cols-2 sm:contents gap-2.5">
                         <div className="sm:col-span-2">
                           <label className="text-[10px] text-stone-500 font-semibold uppercase block mb-1">
-                            Recv Qty ({selectedItemObj ? selectedItemObj.unit : 'UOM'})
+                            Qty (
+                            {row.isCustomItem
+                              ? row.customUnit || 'Unit'
+                              : selectedItemObj
+                              ? selectedItemObj.unit
+                              : 'UOM'}
+                            )
                           </label>
                           <input
                             type="number"
@@ -920,7 +1297,7 @@ export const PurchasesView: React.FC = () => {
                             onChange={(e) =>
                               updateRowNumericField(row.rowId, 'quantity', Number(e.target.value))
                             }
-                            className="w-full min-h-[42px] sm:min-h-[34px] px-2.5 py-1.5 border border-stone-300 rounded-lg text-base sm:text-xs font-bold focus:outline-none focus:border-amber-500"
+                            className="w-full min-h-[42px] sm:min-h-[34px] px-2.5 py-1.5 border border-stone-300 rounded-lg text-base sm:text-xs font-bold bg-white focus:outline-none focus:border-amber-500"
                           />
                         </div>
 
@@ -937,7 +1314,7 @@ export const PurchasesView: React.FC = () => {
                             onChange={(e) =>
                               updateRowNumericField(row.rowId, 'rate', Number(e.target.value))
                             }
-                            className="w-full min-h-[42px] sm:min-h-[34px] px-2.5 py-1.5 border border-stone-300 rounded-lg text-base sm:text-xs font-bold focus:outline-none focus:border-amber-500"
+                            className="w-full min-h-[42px] sm:min-h-[34px] px-2.5 py-1.5 border border-stone-300 rounded-lg text-base sm:text-xs font-bold bg-white focus:outline-none focus:border-amber-500"
                           />
                         </div>
                       </div>
@@ -947,7 +1324,7 @@ export const PurchasesView: React.FC = () => {
                           <label className="text-[10px] text-stone-500 font-semibold uppercase block mb-0.5 sm:mb-1">
                             Line Amount
                           </label>
-                          <span className="font-bold text-stone-900 font-mono block py-1 sm:py-1.5 text-sm sm:text-xs">
+                          <span className="font-bold text-stone-900 font-mono tabular-nums block py-1 sm:py-1.5 text-sm sm:text-xs">
                             {currencySymbol}{analyzed.total.toFixed(2)}
                           </span>
                         </div>
@@ -965,7 +1342,68 @@ export const PurchasesView: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* AI Price Guard Banner for this row */}
+                    {/* Per-Item Stock Treatment Toggle */}
+                    <div className="pt-2 border-t border-stone-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-stone-500">
+                        Stock Treatment:
+                      </span>
+                      <div className="inline-flex rounded-lg border border-stone-200 bg-stone-100/80 p-0.5 self-start sm:self-auto">
+                        <button
+                          type="button"
+                          id={`treatment-stock-${row.rowId}`}
+                          onClick={() => updateRowStockTreatment(row.rowId, 'ADD_TO_INVENTORY')}
+                          className={`px-2.5 py-1.5 sm:py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                            row.stockTreatment === 'ADD_TO_INVENTORY'
+                              ? 'bg-white text-emerald-800 shadow-2xs border border-emerald-200'
+                              : 'text-stone-600 hover:text-stone-900'
+                          }`}
+                        >
+                          Add to Inventory
+                        </button>
+                        <button
+                          type="button"
+                          id={`treatment-bill-only-${row.rowId}`}
+                          onClick={() => updateRowStockTreatment(row.rowId, 'BILL_RECORD_ONLY')}
+                          className={`px-2.5 py-1.5 sm:py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                            row.stockTreatment === 'BILL_RECORD_ONLY'
+                              ? 'bg-white text-stone-900 shadow-2xs border border-stone-300'
+                              : 'text-stone-600 hover:text-stone-900'
+                          }`}
+                        >
+                          Bill Record Only (Do Not Add to Stock)
+                        </button>
+                      </div>
+                    </div>
+
+                    {row.stockTreatment === 'BILL_RECORD_ONLY' && (
+                      <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-stone-100 border border-stone-200 text-stone-700 text-[11px]">
+                        <Receipt className="w-3.5 h-3.5 shrink-0 text-stone-500" />
+                        <span>
+                          Recorded in vendor bill &amp; Bill Records only — inventory stock quantity and WAC will not change.
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Duplicate Inventory Match Warning on Custom Item */}
+                    {duplicateCustomMatch && (
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-2.5 py-2 rounded bg-amber-50 border border-amber-300 text-amber-900 text-[11px]">
+                        <div className="flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600 mt-0.5" />
+                          <span>
+                            Matches existing inventory item <strong>{duplicateCustomMatch.name} ({duplicateCustomMatch.unit})</strong>. Use the existing item to avoid duplicates.
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchCustomRowToExisting(row.rowId, duplicateCustomMatch)}
+                          className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white font-semibold whitespace-nowrap self-start sm:self-auto"
+                        >
+                          Switch to existing item
+                        </button>
+                      </div>
+                    )}
+
+                    {/* AI Price Guard Banner for this row (stock items only) */}
                     {analyzed.isPriceHike && (
                       <div className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-rose-50 border border-rose-200 text-rose-800 text-[11px]">
                         <TrendingUp className="w-3.5 h-3.5 shrink-0 text-rose-600" />
@@ -975,7 +1413,7 @@ export const PurchasesView: React.FC = () => {
                       </div>
                     )}
 
-                    {/* Purchase Protection Warning if above target */}
+                    {/* Purchase Protection Warning if above target (stock items only) */}
                     {analyzed.isAboveTarget && (
                       <div className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[11px]">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
@@ -989,15 +1427,27 @@ export const PurchasesView: React.FC = () => {
               })}
             </div>
 
-            {/* Bill Total Summary (Tax-Free: Received Qty x Actual Rate = Line Amount, Grand Total = Sum of Line Amounts) */}
+            {/* Bill Total Summary */}
             <div className="p-4 bg-stone-50 border-t border-stone-200 flex flex-col items-end gap-1 text-xs">
-              <div className="flex justify-between w-52 text-stone-600">
+              {nonStockItemsSubtotal > 0 && (
+                <>
+                  <div className="flex justify-between w-64 text-emerald-800">
+                    <span>Stock Purchases (To Inventory):</span>
+                    <span className="font-mono tabular-nums">{currencySymbol}{stockItemsSubtotal.toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between w-64 text-stone-600">
+                    <span>Non-Stock (Bill Record Only):</span>
+                    <span className="font-mono tabular-nums">{currencySymbol}{nonStockItemsSubtotal.toFixed(2)}</span>
+                  </div>
+                </>
+              )}
+              <div className="flex justify-between w-64 text-stone-600">
                 <span>Subtotal:</span>
-                <span className="font-mono">{currencySymbol}{totalAmount.toFixed(2)}</span>
+                <span className="font-mono tabular-nums">{currencySymbol}{totalAmount.toFixed(2)}</span>
               </div>
-              <div className="flex justify-between w-52 text-stone-900 font-bold text-sm pt-1.5 border-t border-stone-200">
+              <div className="flex justify-between w-64 text-stone-900 font-bold text-sm pt-1.5 border-t border-stone-200">
                 <span>Grand Total:</span>
-                <span className="font-mono">{currencySymbol}{grandTotal.toFixed(2)}</span>
+                <span className="font-mono tabular-nums">{currencySymbol}{grandTotal.toFixed(2)}</span>
               </div>
             </div>
           </div>
@@ -1036,7 +1486,7 @@ export const PurchasesView: React.FC = () => {
           <div className="pt-4 flex justify-end gap-2 border-t border-stone-100">
             <button
               type="button"
-              onClick={() => setIsModalOpen(false)}
+              onClick={handleClosePurchaseModal}
               className="px-4 py-2 text-xs font-semibold text-stone-600"
             >
               Cancel
@@ -1047,11 +1497,90 @@ export const PurchasesView: React.FC = () => {
               disabled={submitting}
               className="px-5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg shadow-xs disabled:opacity-50"
             >
-              {submitting ? 'Updating Stock...' : 'Confirm & Inward Stock'}
+              {submitting ? 'Saving Bill...' : 'Confirm & Save Bill'}
             </button>
           </div>
         </form>
       </Modal>
+
+      {/* Explicit Confirmation Prompt before Creating New Inventory Items */}
+      {pendingNewInventoryConfirm.isOpen && (
+        <Modal
+          id="confirm-new-inventory-items-modal"
+          isOpen={pendingNewInventoryConfirm.isOpen}
+          onClose={() => setPendingNewInventoryConfirm({ isOpen: false, customRows: [] })}
+          title="Confirm New Inventory Item Creation"
+          subtitle="Review custom items below before creating permanent inventory records in Firestore"
+          maxWidth="lg"
+        >
+          <div className="space-y-4 text-xs">
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 flex items-start gap-2.5">
+              <PackagePlus className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold">New inventory item(s) will be created</p>
+                <p className="text-[11px] text-amber-800 mt-0.5">
+                  These custom items are marked as <strong>Add to Inventory</strong> and do not exist in Current Stock Inventory yet. Confirming will add them to your Inventory Master with opening stock and WAC rate from this bill.
+                </p>
+              </div>
+            </div>
+
+            <div className="border border-stone-200 rounded-xl overflow-hidden divide-y divide-stone-100">
+              {pendingNewInventoryConfirm.customRows.map((c) => (
+                <div key={c.rowId} className="p-3 flex items-center justify-between gap-3 bg-white">
+                  <div>
+                    <p className="font-bold text-stone-900">{c.name}</p>
+                    <p className="text-[11px] text-stone-500">
+                      Category: {c.category} · UOM: {c.unit} · Opening Qty: {c.quantity} {c.unit} @ {currencySymbol}{c.rate.toFixed(2)}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-mono font-bold text-stone-900">
+                      {currencySymbol}{c.total.toFixed(2)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateRowStockTreatment(c.rowId, 'BILL_RECORD_ONLY');
+                        setPendingNewInventoryConfirm((prev) => ({
+                          ...prev,
+                          customRows: prev.customRows.filter((item) => item.rowId !== c.rowId),
+                        }));
+                      }}
+                      className="px-2 py-1 rounded border border-stone-300 text-[11px] text-stone-700 hover:bg-stone-50 font-semibold"
+                    >
+                      Make Bill Only
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="pt-2 flex flex-wrap justify-end gap-2 border-t border-stone-100">
+              <button
+                type="button"
+                onClick={() => setPendingNewInventoryConfirm({ isOpen: false, customRows: [] })}
+                className="px-4 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 rounded-lg"
+              >
+                Back to Edit
+              </button>
+              <button
+                id="confirm-create-new-inventory-btn"
+                type="button"
+                disabled={submitting}
+                onClick={commitPurchaseTransaction}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg shadow-xs disabled:opacity-50"
+              >
+                <Check className="w-3.5 h-3.5" />
+                {submitting
+                  ? 'Saving Bill...'
+                  : pendingNewInventoryConfirm.customRows.length > 0
+                  ? 'Confirm & Create Inventory Item(s)'
+                  : 'Confirm & Save Bill'}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
 
       {/* Record Payment against Invoice Modal */}
       {payingPurchase && (
@@ -1269,30 +1798,20 @@ export const PurchasesView: React.FC = () => {
         </Modal>
       )}
 
-      {/* Inward Purchase Details Modal (Tax-Free & Safely Compatible with Historical Records) */}
+      {/* Inward Purchase Details Modal (Preserves Stock Treatment & Historical Tax Compatibility) */}
       {viewingPurchase && (
         <Modal
           isOpen={!!viewingPurchase}
           onClose={() => setViewingPurchase(null)}
-          title={`Inward Purchase Details — Bill #${viewingPurchase.billNumber}`}
+          title={`Purchase Bill Details — Bill #${viewingPurchase.billNumber}`}
           subtitle={`Supplier: ${viewingPurchase.vendorName} · Invoice Date: ${viewingPurchase.billDate}`}
           maxWidth="2xl"
         >
           {(() => {
             const itemsList = viewingPurchase.items || [];
-            const computedSubtotal = Number(
-              itemsList
-                .reduce((sum, item) => {
-                  const qty = Number(item.quantity) || 0;
-                  const rate = Number(item.purchaseRate ?? item.rate ?? 0) || 0;
-                  return sum + Number((qty * rate).toFixed(2));
-                }, 0)
-                .toFixed(2)
-            );
-            const displayTotal =
-              itemsList.length > 0
-                ? computedSubtotal
-                : Number(viewingPurchase.totalAmount || viewingPurchase.netAmount || 0);
+            const breakdown = computeBillFinancialBreakdown(viewingPurchase);
+            const showTax = breakdown.taxAmount > 0 || itemsList.some((it) => (Number(it.taxPercent) || 0) > 0);
+            const source = resolveBillSource(viewingPurchase);
             const receivedDateText = viewingPurchase.createdAt
               ? new Date(viewingPurchase.createdAt).toLocaleString('en-IN')
               : viewingPurchase.billDate;
@@ -1307,13 +1826,18 @@ export const PurchasesView: React.FC = () => {
                   <div>
                     <span className="text-[10px] font-bold uppercase text-stone-500 block">Bill / Invoice #</span>
                     <span className="font-mono font-bold text-stone-900">{viewingPurchase.billNumber}</span>
+                    <span className="block text-[10px] text-stone-500">
+                      {source === 'PURCHASE_ORDER'
+                        ? `PO: ${viewingPurchase.poNumber || 'Yes'}`
+                        : 'Purchase Inward'}
+                    </span>
                   </div>
                   <div>
                     <span className="text-[10px] font-bold uppercase text-stone-500 block">Invoice Date</span>
                     <span className="font-medium text-stone-800">{viewingPurchase.billDate}</span>
                   </div>
                   <div>
-                    <span className="text-[10px] font-bold uppercase text-stone-500 block">Received On</span>
+                    <span className="text-[10px] font-bold uppercase text-stone-500 block">Entry Date</span>
                     <span className="font-medium text-stone-800">{receivedDateText}</span>
                   </div>
                 </div>
@@ -1324,16 +1848,18 @@ export const PurchasesView: React.FC = () => {
                       <thead className="bg-stone-50 border-b border-stone-200 text-[10px] uppercase font-bold text-stone-500">
                         <tr>
                           <th className="py-2.5 px-3">Item</th>
-                          <th className="py-2.5 px-3 text-right">Received Qty</th>
+                          <th className="py-2.5 px-3">Treatment</th>
+                          <th className="py-2.5 px-3 text-right">Qty</th>
                           <th className="py-2.5 px-3 text-center">UOM</th>
-                          <th className="py-2.5 px-3 text-right">Actual Rate</th>
-                          <th className="py-2.5 px-3 text-right">Line Amount</th>
+                          <th className="py-2.5 px-3 text-right">Rate</th>
+                          {showTax && <th className="py-2.5 px-3 text-right">GST %</th>}
+                          <th className="py-2.5 px-3 text-right">Amount</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-stone-100">
                         {itemsList.length === 0 ? (
                           <tr>
-                            <td colSpan={5} className="py-6 text-center text-stone-400">
+                            <td colSpan={showTax ? 7 : 6} className="py-6 text-center text-stone-400">
                               No itemized lines recorded on this bill.
                             </td>
                           </tr>
@@ -1342,14 +1868,38 @@ export const PurchasesView: React.FC = () => {
                             const qty = Number(item.quantity) || 0;
                             const rate = Number(item.purchaseRate ?? item.rate ?? 0) || 0;
                             const lineAmount = Number((qty * rate).toFixed(2));
+                            const treatment = getBillItemStockTreatment(item);
                             return (
                               <tr key={`${item.itemId || idx}-${idx}`} className="hover:bg-stone-50/60">
-                                <td className="py-2.5 px-3 font-medium text-stone-900">{item.itemName}</td>
+                                <td className="py-2.5 px-3 font-medium text-stone-900">
+                                  <span>{item.itemName}</span>
+                                  {item.isCustomItem && (
+                                    <span className="ml-1.5 text-[10px] text-amber-700 font-semibold">
+                                      (Custom)
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3 text-[11px]">
+                                  <span
+                                    className={
+                                      treatment === 'BILL_RECORD_ONLY'
+                                        ? 'text-stone-600 font-medium'
+                                        : 'text-emerald-700 font-semibold'
+                                    }
+                                  >
+                                    {treatment === 'BILL_RECORD_ONLY' ? 'Bill Only' : 'Inventory'}
+                                  </span>
+                                </td>
                                 <td className="py-2.5 px-3 text-right font-bold text-stone-900">{qty}</td>
                                 <td className="py-2.5 px-3 text-center text-stone-500">{item.unit}</td>
                                 <td className="py-2.5 px-3 text-right font-mono text-stone-700">
                                   {currencySymbol}{rate.toFixed(2)}
                                 </td>
+                                {showTax && (
+                                  <td className="py-2.5 px-3 text-right font-mono text-stone-500">
+                                    {Number(item.taxPercent) || 0}%
+                                  </td>
+                                )}
                                 <td className="py-2.5 px-3 text-right font-mono font-bold text-stone-900">
                                   {currencySymbol}{lineAmount.toFixed(2)}
                                 </td>
@@ -1362,13 +1912,31 @@ export const PurchasesView: React.FC = () => {
                   </div>
 
                   <div className="p-3.5 bg-stone-50 border-t border-stone-200 flex flex-col items-end gap-1">
-                    <div className="flex justify-between w-52 text-stone-600">
+                    {breakdown.nonStockSubtotal > 0 && (
+                      <>
+                        <div className="flex justify-between w-60 text-emerald-800">
+                          <span>Stock Purchases:</span>
+                          <span className="font-mono tabular-nums">{currencySymbol}{breakdown.stockSubtotal.toFixed(2)}</span>
+                        </div>
+                        <div className="flex justify-between w-60 text-stone-600">
+                          <span>Non-Stock (Bill Only):</span>
+                          <span className="font-mono tabular-nums">{currencySymbol}{breakdown.nonStockSubtotal.toFixed(2)}</span>
+                        </div>
+                      </>
+                    )}
+                    <div className="flex justify-between w-60 text-stone-600">
                       <span>Subtotal:</span>
-                      <span className="font-mono">{currencySymbol}{displayTotal.toFixed(2)}</span>
+                      <span className="font-mono tabular-nums">{currencySymbol}{breakdown.itemsSubtotal.toFixed(2)}</span>
                     </div>
-                    <div className="flex justify-between w-52 text-stone-900 font-bold text-sm pt-1.5 border-t border-stone-200">
+                    {showTax && (
+                      <div className="flex justify-between w-60 text-stone-600">
+                        <span>GST / Tax:</span>
+                        <span className="font-mono tabular-nums">{currencySymbol}{breakdown.taxAmount.toFixed(2)}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-between w-60 text-stone-900 font-bold text-sm pt-1.5 border-t border-stone-200">
                       <span>Grand Total:</span>
-                      <span className="font-mono">{currencySymbol}{displayTotal.toFixed(2)}</span>
+                      <span className="font-mono tabular-nums">{currencySymbol}{breakdown.grandTotal.toFixed(2)}</span>
                     </div>
                   </div>
                 </div>
