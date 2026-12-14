@@ -2,86 +2,242 @@ import { collection, onSnapshot, orderBy, query } from 'firebase/firestore';
 import { auth, db } from '../firebase/config';
 import type {
   BillCorrectionRecord,
+  DiscountType,
+  GstSupplyType,
   Purchase,
   PurchaseOrder,
   PurchaseOrderRevisionEntry,
   PurchaseStockTreatment,
+  RoundOffMode,
 } from '../types';
+import {
+  computePoVsInvoiceReconciliation,
+  computePurchaseDocumentFromInputs,
+  normalizeDiscountType,
+  normalizeRoundOffMode,
+  normalizeSupplyType,
+  sanitizeHsnSac,
+  validatePurchaseLineTaxDiscountInput,
+  type ComputedDocumentTotals,
+  type ComputedTaxDiscountLine,
+  type PoVsInvoiceReconciliation,
+  type TaxDiscountLineInput,
+} from '../utils/purchaseTaxDiscount';
 
-async function getBearerHeaders(): Promise<Record<string, string>> {
+async function getBearerToken(): Promise<string> {
   const user = auth.currentUser;
   if (!user) {
-    throw new Error('Authentication required. Please sign in again.');
+    throw new Error('You must be signed in to perform this action.');
   }
-  const token = await user.getIdToken();
-  return {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`,
-  };
+  return user.getIdToken();
 }
 
-export interface AddPoItemsRequestPayload {
+export interface AddPoItemPayload {
+  itemId?: string;
+  itemName: string;
+  unit: string;
+  orderedQty: number;
+  estimatedRate: number;
+  hsnSac?: string;
+  discountEnabled?: boolean;
+  discountType?: DiscountType;
+  discountValue?: number;
+  gstEnabled?: boolean;
+  gstPercent?: number;
+  isCustomItem?: boolean;
+  primaryVendorId?: string;
+  category?: string;
+}
+
+export interface AddItemsToPoRequest {
   restaurantId: string;
   poId: string;
+  items: AddPoItemPayload[];
   confirmPartialPoAddition?: boolean;
   note?: string;
-  items: Array<{
-    itemId?: string;
-    itemName: string;
-    unit: string;
-    orderedQty: number;
-    estimatedRate: number;
-    isCustomItem?: boolean;
-    primaryVendorId?: string;
-    category?: string;
-  }>;
 }
 
-export interface AddPoItemsResponse {
-  ok: boolean;
+export interface AddItemsToPoResponse {
+  ok: true;
   purchaseOrder: PurchaseOrder;
   revision: PurchaseOrderRevisionEntry;
 }
 
 export async function addItemsToPurchaseOrderApi(
-  payload: AddPoItemsRequestPayload
-): Promise<AddPoItemsResponse> {
-  const headers = await getBearerHeaders();
+  payload: AddItemsToPoRequest
+): Promise<AddItemsToPoResponse> {
+  const token = await getBearerToken();
   const res = await fetch('/api/procurement/po-add-items', {
     method: 'POST',
-    headers,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
     body: JSON.stringify(payload),
   });
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err = new Error(data.error || 'Failed to add items to Purchase Order.');
-    (err as any).code = data.code;
-    (err as any).mismatchedItems = data.mismatchedItems;
+    const err = new Error(data?.error || 'Failed to add items to Purchase Order.') as Error & {
+      code?: string;
+      mismatchedItems?: Array<{ itemId: string; itemName: string; primaryVendorId: string }>;
+    };
+    err.code = data?.code;
+    err.mismatchedItems = data?.mismatchedItems;
     throw err;
   }
-  return data as AddPoItemsResponse;
+
+  return data as AddItemsToPoResponse;
 }
 
-export interface ApplyBillCorrectionPayload {
+export interface ValidatePurchaseCalculationsRequest {
+  restaurantId: string;
+  supplyType: GstSupplyType;
+  roundOffMode: RoundOffMode;
+  manualRoundOff?: number;
+  poEstimatedTotal?: number;
+  vendorInvoiceTotal?: number;
+  items: Array<
+    TaxDiscountLineInput & {
+      itemName?: string;
+    }
+  >;
+}
+
+export interface ValidatePurchaseCalculationsResponse {
+  ok: true;
+  validatedBy: 'SERVER' | 'CLIENT_FALLBACK';
+  lines: ComputedTaxDiscountLine[];
+  totals: ComputedDocumentTotals;
+  reconciliation: PoVsInvoiceReconciliation | null;
+}
+
+/**
+ * Validates GST, discount, taxable value, CGST/SGST/IGST, round-off, and PO-vs-Actual
+ * totals on the authoritative backend (`/api/procurement/validate-bill`).
+ * Always runs identical validation locally first to catch input errors instantly.
+ */
+export async function validatePurchaseCalculationsApi(
+  payload: ValidatePurchaseCalculationsRequest
+): Promise<ValidatePurchaseCalculationsResponse> {
+  const supplyType = normalizeSupplyType(payload.supplyType);
+  const roundOffMode = normalizeRoundOffMode(payload.roundOffMode);
+
+  // Instant local check using identical shared engine
+  for (let i = 0; i < payload.items.length; i += 1) {
+    const row = payload.items[i];
+    const check = validatePurchaseLineTaxDiscountInput(
+      { ...row, supplyType },
+      row.itemName || `Item #${i + 1}`
+    );
+    if (!check.valid) {
+      throw new Error(check.errors[0]);
+    }
+  }
+
+  try {
+    const token = await getBearerToken();
+    const res = await fetch('/api/procurement/validate-bill', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        ...payload,
+        supplyType,
+        roundOffMode,
+        items: payload.items.map((row) => ({
+          itemName: row.itemName,
+          quantity: Number(row.quantity) || 0,
+          rate: Number(row.rate) || 0,
+          discountEnabled: Boolean(row.discountEnabled),
+          discountType: normalizeDiscountType(row.discountType),
+          discountValue: Number(row.discountValue) || 0,
+          gstEnabled: Boolean(row.gstEnabled),
+          gstPercent: Number(row.gstPercent) || 0,
+          hsnSac: sanitizeHsnSac(row.hsnSac),
+        })),
+      }),
+    });
+
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok) {
+      return {
+        ok: true,
+        validatedBy: 'SERVER',
+        lines: data.lines,
+        totals: data.totals,
+        reconciliation: data.reconciliation ?? null,
+      };
+    }
+
+    // Propagate explicit server validation / RBAC rejections (400/401/403/404)
+    if (res.status >= 400 && res.status < 500 && data?.error) {
+      throw new Error(data.error);
+    }
+  } catch (err) {
+    // Re-throw explicit validation/RBAC errors; only fall back on network/transport unavailability
+    if (err instanceof Error && !/Failed to fetch|NetworkError|Load failed/i.test(err.message)) {
+      throw err;
+    }
+  }
+
+  // Deterministic client fallback using exact same unified engine if API route is unreachable offline
+  const { lines, totals } = computePurchaseDocumentFromInputs(payload.items, {
+    supplyType,
+    roundOffMode,
+    manualRoundOff: Number(payload.manualRoundOff ?? 0),
+  });
+  const reconciliation =
+    payload.poEstimatedTotal !== undefined || payload.vendorInvoiceTotal !== undefined
+      ? computePoVsInvoiceReconciliation({
+          poEstimatedTotal: Number(payload.poEstimatedTotal ?? 0),
+          invoiceTotals: totals,
+          enteredVendorInvoiceTotal:
+            payload.vendorInvoiceTotal !== undefined ? Number(payload.vendorInvoiceTotal) : undefined,
+        })
+      : null;
+
+  return {
+    ok: true,
+    validatedBy: 'CLIENT_FALLBACK',
+    lines,
+    totals,
+    reconciliation,
+  };
+}
+
+export interface BillCorrectionItemPayload {
+  itemId: string;
+  itemName?: string;
+  unit?: string;
+  quantity: number;
+  rate: number;
+  hsnSac?: string;
+  discountEnabled?: boolean;
+  discountType?: DiscountType;
+  discountValue?: number;
+  gstEnabled?: boolean;
+  gstPercent?: number;
+  stockTreatment?: PurchaseStockTreatment;
+  isCustomItem?: boolean;
+}
+
+export interface ApplyBillCorrectionRequest {
   restaurantId: string;
   billId: string;
+  correctedItems: BillCorrectionItemPayload[];
+  supplyType?: GstSupplyType;
+  roundOffMode?: RoundOffMode;
+  manualRoundOff?: number;
   correctionReason: string;
   confirmCorrection: boolean;
   idempotencyKey: string;
-  correctedItems: Array<{
-    itemId: string;
-    itemName: string;
-    unit: string;
-    quantity: number;
-    rate: number;
-    stockTreatment?: PurchaseStockTreatment;
-    isCustomItem?: boolean;
-  }>;
 }
 
 export interface ApplyBillCorrectionResponse {
-  ok: boolean;
+  ok: true;
   idempotentReplay: boolean;
   correction: BillCorrectionRecord;
   billSummary?: {
@@ -91,55 +247,83 @@ export interface ApplyBillCorrectionResponse {
     correctionAdjustmentTotal: number;
     correctionCount: number;
     remainingAmount: number;
-    paymentStatus: string;
+    paymentStatus: 'UNPAID' | 'PARTIALLY_PAID' | 'PAID';
   };
 }
 
 export async function applyBillCorrectionApi(
-  payload: ApplyBillCorrectionPayload
+  payload: ApplyBillCorrectionRequest
 ): Promise<ApplyBillCorrectionResponse> {
-  const headers = await getBearerHeaders();
+  const token = await getBearerToken();
   const res = await fetch('/api/procurement/bill-corrections', {
     method: 'POST',
-    headers,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
     body: JSON.stringify(payload),
   });
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err = new Error(data.error || 'Failed to apply bill correction.');
-    (err as any).code = data.code;
-    throw err;
+    throw new Error(data?.error || 'Failed to apply post-receiving bill correction.');
   }
+
   return data as ApplyBillCorrectionResponse;
 }
 
-export function subscribeToBillCorrections(
-  restaurantId: string,
-  callback: (records: BillCorrectionRecord[]) => void
-): () => void {
-  const q = query(
-    collection(db, 'restaurants', restaurantId, 'billCorrections'),
-    orderBy('createdAt', 'desc')
-  );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const records = snap.docs.map((d) => ({
-        ...(d.data() as BillCorrectionRecord),
-        id: d.id,
-      }));
-      callback(records);
-    },
-    (err) => {
-      console.warn('Bill corrections subscription note:', err);
-      callback([]);
-    }
-  );
+/**
+ * Formats an Updated PO WhatsApp message containing ONLY Item Name, Quantity, and Unit.
+ * Strictly excludes prices, rates, totals, GST, and discounts.
+ */
+export function buildUpdatedPoWhatsAppMessage(
+  po: PurchaseOrder,
+  restaurantName: string,
+  mode: 'FULL_UPDATED' | 'ADDED_ONLY' = 'FULL_UPDATED'
+): string {
+  const revisions = Array.isArray(po.revisionHistory) ? po.revisionHistory : [];
+  const latestRevision = revisions.length > 0 ? revisions[revisions.length - 1] : null;
+  const revisionNum = revisions.length;
+  const headerTag = revisionNum > 0 ? `Updated PO #${revisionNum}` : 'Updated PO';
+
+  const linesToInclude =
+    mode === 'ADDED_ONLY' && latestRevision && latestRevision.items.length > 0
+      ? latestRevision.items.map((it) => ({
+          itemName: it.itemName,
+          qty: Number(it.orderedQty) || 0,
+          unit: it.unit || 'Unit',
+          isNewlyAdded: true,
+        }))
+      : (po.items || []).map((it) => ({
+          itemName: it.itemName,
+          qty: Number(it.orderedQty ?? it.recommendedQuantity ?? 0) || 0,
+          unit: it.unit || 'Unit',
+          isNewlyAdded: Boolean(it.isAddedAfterCreation),
+        }));
+
+  const safeRestaurant = (restaurantName || 'STOQO Restaurant').trim();
+  const lines: string[] = [
+    `*${safeRestaurant}*`,
+    `*${headerTag} — ${po.poNumber}*`,
+    mode === 'ADDED_ONLY' ? '_Additional Items Added:_' : '_Complete Updated Order List:_',
+    '',
+  ];
+
+  linesToInclude.forEach((item, idx) => {
+    const qtyDisplay = Number.isInteger(item.qty) ? String(item.qty) : item.qty.toFixed(2);
+    const addedSuffix = mode === 'FULL_UPDATED' && item.isNewlyAdded ? ' *(Added)*' : '';
+    lines.push(`${idx + 1}. ${item.itemName} — ${qtyDisplay} ${item.unit}${addedSuffix}`);
+  });
+
+  lines.push('');
+  lines.push('Please confirm availability and delivery.');
+
+  return lines.join('\n');
 }
 
 /**
- * Determines whether a purchase bill is locked against direct editing/deletion.
+ * Checks whether a purchase bill is locked against direct edits or deletion.
+ * Mirrors backend `isPurchaseBillLocked` in `server/procurementCore.ts`.
  */
 export function isBillLockedForEditing(bill: Partial<Purchase> | null | undefined): boolean {
   if (!bill) return false;
@@ -151,63 +335,35 @@ export function isBillLockedForEditing(bill: Partial<Purchase> | null | undefine
 }
 
 /**
- * Generates a strict text-only WhatsApp message for an UPDATED Purchase Order.
- * SECURITY / BUSINESS RULE:
- * - Strictly includes ONLY Item Name, Quantity, and Unit.
- * - NEVER includes rates, prices, totals, or PDF attachments.
+ * Subscribes in real time to immutable post-receiving bill correction records for a restaurant.
  */
-export function buildUpdatedPoWhatsAppMessage(
-  po: PurchaseOrder,
-  restaurantName: string,
-  mode: 'FULL_UPDATED' | 'ADDED_ONLY' = 'FULL_UPDATED'
-): string {
-  const cleanRestaurant = (restaurantName || 'STOQO').trim();
-  const dateStr = new Date().toLocaleDateString('en-IN', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-  });
-  const revNumber = Array.isArray(po.revisionHistory) ? po.revisionHistory.length : 1;
-
-  const lines: string[] = [
-    `*${cleanRestaurant}*`,
-    `UPDATED PURCHASE ORDER (Rev ${revNumber})`,
-    `PO #: ${po.poNumber}`,
-    `Vendor: ${po.vendorName}`,
-    `Date: ${dateStr}`,
-    '',
-  ];
-
-  const newlyAddedItems = (po.items || []).filter((it) => it.isAddedAfterCreation);
-
-  if (mode === 'ADDED_ONLY' && newlyAddedItems.length > 0) {
-    lines.push('Newly Added Items:');
-    newlyAddedItems.forEach((it, idx) => {
-      const qty = Number(it.orderedQty ?? it.recommendedQuantity ?? 0);
-      const pendingQty =
-        po.status === 'PARTIALLY_RECEIVED'
-          ? Math.max(0, Number((qty - Number(it.receivedQty || 0)).toFixed(2)))
-          : qty;
-      lines.push(`${idx + 1}. ${it.itemName} - ${pendingQty} ${it.unit}`);
-    });
-  } else {
-    lines.push('Updated Complete Order List:');
-    (po.items || []).forEach((it, idx) => {
-      const qty = Number(it.orderedQty ?? it.recommendedQuantity ?? 0);
-      const receivedQty = Number(it.receivedQty || 0);
-      const tag = it.isAddedAfterCreation ? ' [ADDED]' : '';
-      if (po.status === 'PARTIALLY_RECEIVED' && receivedQty > 0) {
-        const pendingQty = Math.max(0, Number((qty - receivedQty).toFixed(2)));
-        lines.push(
-          `${idx + 1}. ${it.itemName} - Total ${qty} ${it.unit} (Pending: ${pendingQty} ${it.unit})${tag}`
-        );
-      } else {
-        lines.push(`${idx + 1}. ${it.itemName} - ${qty} ${it.unit}${tag}`);
-      }
-    });
+export function subscribeToBillCorrections(
+  restaurantId: string,
+  onUpdate: (records: BillCorrectionRecord[]) => void
+): () => void {
+  if (!restaurantId) {
+    onUpdate([]);
+    return () => {};
   }
 
-  lines.push('');
-  lines.push('Please confirm updated delivery schedule. Thank you.');
-  return lines.join('\n');
+  const q = query(
+    collection(db, 'restaurants', restaurantId, 'billCorrections'),
+    orderBy('createdAt', 'desc')
+  );
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({
+        ...(d.data() as BillCorrectionRecord),
+        id: d.id,
+      }));
+      onUpdate(list);
+    },
+    (err) => {
+      console.error('Failed to subscribe to bill corrections:', err);
+      onUpdate([]);
+    }
+  );
 }
+

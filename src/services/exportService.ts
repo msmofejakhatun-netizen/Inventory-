@@ -22,6 +22,13 @@ import {
   renderA4Table,
   resolvePdfStatusBadge,
 } from './pdfDesignSystem';
+import { computeBillFinancialBreakdown } from '../utils/billRecords';
+import {
+  computePurchaseLineTaxDiscount,
+  normalizeSupplyType,
+  resolveLegacySafeLineTaxDiscount,
+  roundCurrency,
+} from '../utils/purchaseTaxDiscount';
 
 export function exportToCsv(filename: string, headers: string[], rows: (string | number)[][]) {
   const processCell = (cell: string | number) => {
@@ -596,86 +603,127 @@ export function buildPurchaseOrderPdf(
 
   cursorY += cardHeight + 5;
 
-  // PO Items Table (strictly tax-free: Quantity x Rate = Amount, separate Quantity & UOM columns)
-  const columns: PdfTableColumn[] = isReceivedView
-    ? [
-        { header: '#', weight: 0.42, align: 'center' },
-        { header: 'Item Name', weight: 2.55, align: 'left', isBold: true },
-        { header: 'Ordered', weight: 0.85, align: 'right' },
-        { header: 'Received', weight: 0.9, align: 'right', isBold: true },
-        { header: 'UOM', weight: 0.65, align: 'center' },
-        { header: 'Actual\nRate', weight: 1.1, align: 'right' },
-        { header: 'Amount', weight: 1.25, align: 'right', isBold: true },
-      ]
-    : [
-        { header: '#', weight: 0.45, align: 'center' },
-        { header: 'Item Name', weight: 3.1, align: 'left', isBold: true },
-        { header: 'Quantity', weight: 0.95, align: 'right', isBold: true },
-        { header: 'UOM', weight: 0.7, align: 'center' },
-        { header: 'Rate', weight: 1.15, align: 'right' },
-        { header: 'Amount', weight: 1.35, align: 'right', isBold: true },
-      ];
-
-  let computedSubtotal = 0;
-  let computedTotalQty = 0;
-  let computedReceivedSubtotal = 0;
-  let computedReceivedQty = 0;
-
-  const rows: (string | number)[][] = (po.items || []).map((item, idx) => {
+  const poSupplyType = normalizeSupplyType(po.supplyType);
+  const poLines = (po.items || []).map((item) => {
     const ordered = Number(item.orderedQty ?? item.recommendedQuantity ?? 0) || 0;
     const estRate = Number(item.estimatedRate ?? 0) || 0;
-    const estAmt = Number((ordered * estRate).toFixed(2));
-    computedSubtotal = Number((computedSubtotal + estAmt).toFixed(2));
-    computedTotalQty = Number((computedTotalQty + ordered).toFixed(2));
+    const recv = Number(item.receivedQty ?? 0) || 0;
+    const actualRate = Number(item.actualRate ?? estRate) || 0;
 
-    if (isReceivedView) {
-      const recv = Number(item.receivedQty ?? 0) || 0;
-      const actualRate = Number(item.actualRate ?? estRate) || 0;
-      const actualAmt = Number((recv * actualRate).toFixed(2));
-      computedReceivedSubtotal = Number((computedReceivedSubtotal + actualAmt).toFixed(2));
-      computedReceivedQty = Number((computedReceivedQty + recv).toFixed(2));
-      return [
-        idx + 1,
-        item.itemName,
-        formatQuantityClean(ordered),
-        formatQuantityClean(recv),
-        item.unit || '',
-        formatInrAmount(actualRate, currencySymbol),
-        formatInrAmount(actualAmt, currencySymbol),
-      ];
-    }
+    const estCalc = computePurchaseLineTaxDiscount({
+      quantity: ordered,
+      rate: estRate,
+      discountEnabled: Boolean(item.discountEnabled),
+      discountType: item.discountType,
+      discountValue: Number(item.discountValue) || 0,
+      gstEnabled: Boolean(item.gstEnabled),
+      gstPercent: Number(item.gstPercent) || 0,
+      hsnSac: item.hsnSac,
+      supplyType: poSupplyType,
+    });
 
-    return [
-      idx + 1,
-      item.itemName,
-      formatQuantityClean(ordered),
-      item.unit || '',
-      formatInrAmount(estRate, currencySymbol),
-      formatInrAmount(estAmt, currencySymbol),
-    ];
+    const actCalc = computePurchaseLineTaxDiscount({
+      quantity: recv,
+      rate: actualRate,
+      discountEnabled: item.actualDiscountEnabled ?? Boolean(item.discountEnabled),
+      discountType: item.actualDiscountType ?? item.discountType,
+      discountValue: Number(item.actualDiscountValue ?? item.discountValue ?? 0) || 0,
+      gstEnabled: item.actualGstEnabled ?? Boolean(item.gstEnabled),
+      gstPercent: Number(item.actualGstPercent ?? item.gstPercent ?? 0) || 0,
+      hsnSac: item.actualHsnSac ?? item.hsnSac,
+      supplyType: poSupplyType,
+    });
+
+    return { item, ordered, recv, active: isReceivedView ? actCalc : estCalc };
   });
 
-  const displaySubtotal = isReceivedView ? computedReceivedSubtotal : computedSubtotal;
-  const displayTotalQty = isReceivedView ? computedReceivedQty : computedTotalQty;
+  const showPoDiscount = poLines.some((l) => l.active.discountAmount > 0);
+  const showPoGst = poLines.some((l) => l.active.gstAmount > 0 || l.active.gstPercent > 0);
+  const showPoHsn = poLines.some((l) => Boolean(l.active.hsnSac));
 
-  const totalsRow: (string | number)[] = isReceivedView
+  const columns: PdfTableColumn[] = isReceivedView
     ? [
-        '',
-        `TOTAL (${rows.length} ${rows.length === 1 ? 'Item' : 'Items'})`,
-        formatQuantityClean(computedTotalQty),
-        formatQuantityClean(computedReceivedQty),
-        '',
-        'Grand Total:',
-        formatInrAmount(displaySubtotal, currencySymbol),
+        { header: '#', weight: 0.38, align: 'center' },
+        { header: 'Item Name', weight: showPoDiscount || showPoGst ? 2.1 : 2.55, align: 'left', isBold: true },
+        ...(showPoHsn ? [{ header: 'HSN', weight: 0.72, align: 'center' as const }] : []),
+        { header: 'Ord', weight: 0.65, align: 'right' },
+        { header: 'Recv', weight: 0.68, align: 'right', isBold: true },
+        { header: 'UOM', weight: 0.55, align: 'center' },
+        { header: 'Rate', weight: 0.95, align: 'right' },
+        ...(showPoDiscount ? [{ header: 'Disc', weight: 0.85, align: 'right' as const }] : []),
+        ...(showPoGst ? [{ header: 'GST', weight: 0.85, align: 'right' as const }] : []),
+        { header: 'Amount', weight: 1.15, align: 'right', isBold: true },
       ]
     : [
-        '',
-        `TOTAL (${rows.length} ${rows.length === 1 ? 'Item' : 'Items'})`,
-        formatQuantityClean(computedTotalQty),
-        '',
-        'Grand Total:',
-        formatInrAmount(displaySubtotal, currencySymbol),
+        { header: '#', weight: 0.4, align: 'center' },
+        { header: 'Item Name', weight: showPoDiscount || showPoGst ? 2.4 : 3.1, align: 'left', isBold: true },
+        ...(showPoHsn ? [{ header: 'HSN', weight: 0.75, align: 'center' as const }] : []),
+        { header: 'Qty', weight: 0.75, align: 'right', isBold: true },
+        { header: 'UOM', weight: 0.6, align: 'center' },
+        { header: 'Est.\nRate', weight: 1.0, align: 'right' },
+        ...(showPoDiscount ? [{ header: 'Disc', weight: 0.9, align: 'right' as const }] : []),
+        ...(showPoGst ? [{ header: 'GST', weight: 0.9, align: 'right' as const }] : []),
+        { header: 'Amount', weight: 1.2, align: 'right', isBold: true },
       ];
+
+  let computedTotalQty = 0;
+  let computedReceivedQty = 0;
+  let grossSubtotal = 0;
+  let totalDiscount = 0;
+  let taxableValue = 0;
+  let cgstTotal = 0;
+  let sgstTotal = 0;
+  let igstTotal = 0;
+  let totalGst = 0;
+  let linesFinalSum = 0;
+
+  const rows: (string | number)[][] = poLines.map(({ item, ordered, recv, active }, idx) => {
+    computedTotalQty = roundCurrency(computedTotalQty + ordered);
+    computedReceivedQty = roundCurrency(computedReceivedQty + recv);
+    grossSubtotal = roundCurrency(grossSubtotal + active.grossAmount);
+    totalDiscount = roundCurrency(totalDiscount + active.discountAmount);
+    taxableValue = roundCurrency(taxableValue + active.taxableAmount);
+    cgstTotal = roundCurrency(cgstTotal + active.cgstAmount);
+    sgstTotal = roundCurrency(sgstTotal + active.sgstAmount);
+    igstTotal = roundCurrency(igstTotal + active.igstAmount);
+    totalGst = roundCurrency(totalGst + active.gstAmount);
+    linesFinalSum = roundCurrency(linesFinalSum + active.finalAmount);
+
+    const row: (string | number)[] = [idx + 1, item.itemName];
+    if (showPoHsn) row.push(active.hsnSac || '—');
+    if (isReceivedView) {
+      row.push(formatQuantityClean(ordered), formatQuantityClean(recv));
+    } else {
+      row.push(formatQuantityClean(ordered));
+    }
+    row.push(item.unit || '', formatInrAmount(active.rate, currencySymbol));
+    if (showPoDiscount) {
+      row.push(active.discountAmount > 0 ? `-${formatInrAmount(active.discountAmount, currencySymbol)}` : '—');
+    }
+    if (showPoGst) {
+      row.push(active.gstEnabled && active.gstPercent > 0 ? `${active.gstPercent}%` : '0%');
+    }
+    row.push(formatInrAmount(active.finalAmount, currencySymbol));
+    return row;
+  });
+
+  const displayTotalQty = isReceivedView ? computedReceivedQty : computedTotalQty;
+  const poRoundOff = roundCurrency(Number(po.roundOff ?? 0));
+  const displayFinalTotal = roundCurrency(linesFinalSum + poRoundOff);
+
+  const totalsRow: (string | number)[] = [
+    '',
+    `TOTAL (${rows.length} ${rows.length === 1 ? 'Item' : 'Items'})`,
+    ...(showPoHsn ? [''] : []),
+    ...(isReceivedView
+      ? [formatQuantityClean(computedTotalQty), formatQuantityClean(computedReceivedQty)]
+      : [formatQuantityClean(computedTotalQty)]),
+    '',
+    isReceivedView ? 'Actual Total:' : 'Est. PO Total:',
+    ...(showPoDiscount ? [totalDiscount > 0 ? `-${formatInrAmount(totalDiscount, currencySymbol)}` : ''] : []),
+    ...(showPoGst ? [totalGst > 0 ? formatInrAmount(totalGst, currencySymbol) : ''] : []),
+    formatInrAmount(displayFinalTotal, currencySymbol),
+  ];
 
   cursorY = renderA4Table(doc, {
     columns,
@@ -686,17 +734,50 @@ export function buildPurchaseOrderPdf(
     emptyMessage: 'No line items in this Purchase Order.',
   });
 
-  // Financial Summary & Authorization Block (tax-free: Total Quantity, Subtotal, Grand Total)
-  const summaryBlockH = 44;
+  // Financial Summary & Authorization Block
+  const summaryRows: Array<{ label: string; value: string }> = [
+    {
+      label: 'Total Quantity:',
+      value: `${formatQuantityClean(displayTotalQty)} (${rows.length} ${rows.length === 1 ? 'item' : 'items'})`,
+    },
+    { label: 'Gross Subtotal:', value: formatInrAmount(grossSubtotal, currencySymbol) },
+  ];
+  if (totalDiscount > 0) {
+    summaryRows.push({
+      label: 'Total Discount:',
+      value: `-${formatInrAmount(totalDiscount, currencySymbol)}`,
+    });
+  }
+  if (totalDiscount > 0 || totalGst > 0) {
+    summaryRows.push({
+      label: 'Taxable Value:',
+      value: formatInrAmount(taxableValue, currencySymbol),
+    });
+  }
+  if (totalGst > 0) {
+    if (poSupplyType === 'INTER_STATE') {
+      summaryRows.push({ label: 'Total IGST:', value: formatInrAmount(igstTotal, currencySymbol) });
+    } else {
+      summaryRows.push({ label: 'Total CGST:', value: formatInrAmount(cgstTotal, currencySymbol) });
+      summaryRows.push({ label: 'Total SGST:', value: formatInrAmount(sgstTotal, currencySymbol) });
+    }
+  }
+  if (Math.abs(poRoundOff) > 0.001) {
+    summaryRows.push({
+      label: 'Round Off:',
+      value: `${poRoundOff >= 0 ? '+' : ''}${formatInrAmount(poRoundOff, currencySymbol)}`,
+    });
+  }
+
+  const totalsBoxW = 86;
+  const totalsBoxX = pageWidth - marginX - totalsBoxW;
+  const rowLineH = 5.0;
+  const totalsBoxH = 4 + summaryRows.length * rowLineH + 9.5;
+  const summaryBlockH = totalsBoxH + 25;
   if (cursorY + summaryBlockH > usableBottomY) {
     doc.addPage('a4', 'portrait');
     cursorY = drawStoqoContinuationHeader(doc, headerOptions, `${po.poNumber} — Summary & Authorization`);
   }
-
-  // Right-aligned summary box (Total Quantity, Subtotal, Grand Total — NO tax rows)
-  const totalsBoxW = 82;
-  const totalsBoxX = pageWidth - marginX - totalsBoxW;
-  const totalsBoxH = 21.5;
 
   doc.setFillColor(...STOQO_PDF_COLORS.lightBg);
   doc.setDrawColor(...STOQO_PDF_COLORS.border);
@@ -704,38 +785,36 @@ export function buildPurchaseOrderPdf(
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.8);
-  drawPdfText(doc, 'Total Quantity:', totalsBoxX + 3, cursorY + 5.2, {
-    color: STOQO_PDF_COLORS.slate600,
-  });
-  drawPdfText(
-    doc,
-    `${formatQuantityClean(displayTotalQty)} (${rows.length} ${rows.length === 1 ? 'item' : 'items'})`,
-    totalsBoxX + totalsBoxW - 3,
-    cursorY + 5.2,
-    { align: 'right', color: STOQO_PDF_COLORS.slate900 }
-  );
-
-  drawPdfText(doc, 'Subtotal:', totalsBoxX + 3, cursorY + 10.6, {
-    color: STOQO_PDF_COLORS.slate600,
-  });
-  drawPdfText(doc, formatInrAmount(displaySubtotal, currencySymbol), totalsBoxX + totalsBoxW - 3, cursorY + 10.6, {
-    align: 'right',
-    color: STOQO_PDF_COLORS.slate900,
+  let rowY = cursorY + 5.2;
+  summaryRows.forEach((sr) => {
+    drawPdfText(doc, sr.label, totalsBoxX + 3, rowY, { color: STOQO_PDF_COLORS.slate600 });
+    drawPdfText(doc, sr.value, totalsBoxX + totalsBoxW - 3, rowY, {
+      align: 'right',
+      color: STOQO_PDF_COLORS.slate900,
+    });
+    rowY += rowLineH;
   });
 
   doc.setDrawColor(...STOQO_PDF_COLORS.border);
   doc.setLineWidth(0.25);
-  doc.line(totalsBoxX + 3, cursorY + 13.4, totalsBoxX + totalsBoxW - 3, cursorY + 13.4);
+  doc.line(totalsBoxX + 3, rowY - 1.8, totalsBoxX + totalsBoxW - 3, rowY - 1.8);
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8.8);
-  drawPdfText(doc, 'Grand Total:', totalsBoxX + 3, cursorY + 18.4, {
-    color: STOQO_PDF_COLORS.navy,
-  });
-  drawPdfText(doc, formatInrAmount(displaySubtotal, currencySymbol), totalsBoxX + totalsBoxW - 3, cursorY + 18.4, {
-    align: 'right',
-    color: STOQO_PDF_COLORS.navy,
-  });
+  drawPdfText(
+    doc,
+    isReceivedView ? 'Actual Total:' : 'Estimated PO Total:',
+    totalsBoxX + 3,
+    rowY + 3.2,
+    { color: STOQO_PDF_COLORS.navy }
+  );
+  drawPdfText(
+    doc,
+    formatInrAmount(displayFinalTotal, currencySymbol),
+    totalsBoxX + totalsBoxW - 3,
+    rowY + 3.2,
+    { align: 'right', color: STOQO_PDF_COLORS.navy }
+  );
 
   cursorY += totalsBoxH + 7;
 
@@ -868,64 +947,76 @@ export function buildInwardPurchaseBillPdf(
 
   cursorY += cardHeight + 5;
 
+  const breakdown = computeBillFinancialBreakdown(purchase);
+  const resolvedLines = (purchase.items || []).map((item) => ({
+    item,
+    calc: resolveLegacySafeLineTaxDiscount(item, breakdown.supplyType),
+  }));
   const hasNonStockRows = (purchase.items || []).some((it) => it.stockTreatment === 'BILL_RECORD_ONLY');
-  const historicalTaxAmount = Math.max(0, Number(purchase.taxAmount) || 0);
-  const hasItemTax = (purchase.items || []).some((it) => (Number(it.taxPercent) || 0) > 0);
-  const showTax = historicalTaxAmount > 0 || hasItemTax;
+  const showDiscount =
+    breakdown.totalDiscount > 0 || resolvedLines.some((r) => r.calc.discountAmount > 0);
+  const showTax =
+    breakdown.totalGst > 0 ||
+    breakdown.taxAmount > 0 ||
+    resolvedLines.some((r) => r.calc.gstPercent > 0);
+  const showHsn = resolvedLines.some((r) => Boolean(r.calc.hsnSac));
 
   const columns: PdfTableColumn[] = [
-    { header: '#', weight: 0.4, align: 'center' },
-    { header: 'Item', weight: hasNonStockRows ? 2.45 : 2.95, align: 'left', isBold: true },
-    ...(hasNonStockRows ? [{ header: 'Treatment', weight: 1.0, align: 'center' as const }] : []),
-    { header: 'Qty', weight: 0.85, align: 'right', isBold: true },
-    { header: 'UOM', weight: 0.65, align: 'center' },
-    { header: 'Rate', weight: 1.05, align: 'right' },
-    ...(showTax ? [{ header: 'GST %', weight: 0.7, align: 'right' as const }] : []),
-    { header: 'Amount', weight: 1.25, align: 'right', isBold: true },
+    { header: '#', weight: 0.36, align: 'center' },
+    {
+      header: 'Item',
+      weight: hasNonStockRows || showDiscount || showTax ? 2.1 : 2.95,
+      align: 'left',
+      isBold: true,
+    },
+    ...(showHsn ? [{ header: 'HSN', weight: 0.68, align: 'center' as const }] : []),
+    ...(hasNonStockRows ? [{ header: 'Type', weight: 0.78, align: 'center' as const }] : []),
+    { header: 'Qty', weight: 0.72, align: 'right', isBold: true },
+    { header: 'UOM', weight: 0.55, align: 'center' },
+    { header: 'Rate', weight: 0.92, align: 'right' },
+    ...(showDiscount ? [{ header: 'Disc', weight: 0.82, align: 'right' as const }] : []),
+    ...(showTax ? [{ header: 'GST', weight: 0.85, align: 'right' as const }] : []),
+    { header: 'Amount', weight: 1.15, align: 'right', isBold: true },
   ];
 
-  let subtotal = 0;
   let totalQty = 0;
-  const rows: (string | number)[][] = (purchase.items || []).map((item, idx) => {
-    const qty = Number(item.quantity) || 0;
-    const rate = Number(item.purchaseRate ?? item.rate ?? 0) || 0;
-    const lineAmount = Number((qty * rate).toFixed(2));
-    subtotal = Number((subtotal + lineAmount).toFixed(2));
-    totalQty = Number((totalQty + qty).toFixed(2));
+  const rows: (string | number)[][] = resolvedLines.map(({ item, calc }, idx) => {
+    totalQty = roundCurrency(totalQty + calc.quantity);
 
     const row: (string | number)[] = [
       idx + 1,
       item.isCustomItem ? `${item.itemName || 'Item'} (Custom)` : item.itemName || 'Item',
     ];
+    if (showHsn) {
+      row.push(calc.hsnSac || '—');
+    }
     if (hasNonStockRows) {
       row.push(item.stockTreatment === 'BILL_RECORD_ONLY' ? 'Bill Only' : 'Stock');
     }
-    row.push(formatQuantityClean(qty), item.unit || '', formatInrAmount(rate, currencySymbol));
-    if (showTax) {
-      row.push(`${Number(item.taxPercent) || 0}%`);
+    row.push(formatQuantityClean(calc.quantity), item.unit || '', formatInrAmount(calc.rate, currencySymbol));
+    if (showDiscount) {
+      row.push(calc.discountAmount > 0 ? `-${formatInrAmount(calc.discountAmount, currencySymbol)}` : '—');
     }
-    row.push(formatInrAmount(lineAmount, currencySymbol));
+    if (showTax) {
+      row.push(calc.gstEnabled && calc.gstPercent > 0 ? `${calc.gstPercent}%` : '0%');
+    }
+    row.push(formatInrAmount(calc.finalAmount, currencySymbol));
     return row;
   });
-
-  const displaySubtotal =
-    rows.length > 0 ? subtotal : Number(purchase.subtotalAmount ?? purchase.totalAmount ?? purchase.netAmount ?? 0);
-  const grandTotal =
-    Number(purchase.netAmount) > 0
-      ? Number(purchase.netAmount)
-      : Number(purchase.totalAmount) > 0
-      ? Number(purchase.totalAmount)
-      : Number((displaySubtotal + historicalTaxAmount).toFixed(2));
 
   const totalsRow: (string | number)[] = [
     '',
     `TOTAL (${rows.length} ${rows.length === 1 ? 'Item' : 'Items'})`,
+    ...(showHsn ? [''] : []),
     ...(hasNonStockRows ? [''] : []),
     formatQuantityClean(totalQty),
     '',
-    'Subtotal:',
-    ...(showTax ? [''] : []),
-    formatInrAmount(displaySubtotal, currencySymbol),
+    'Final Total:',
+    ...(showDiscount
+      ? [breakdown.totalDiscount > 0 ? `-${formatInrAmount(breakdown.totalDiscount, currencySymbol)}` : '']
+      : []),
+    ...(showTax ? [breakdown.totalGst > 0 ? formatInrAmount(breakdown.totalGst, currencySymbol) : ''] : []),
+    formatInrAmount(breakdown.grandTotal, currencySymbol),
   ];
 
   cursorY = renderA4Table(doc, {
@@ -938,15 +1029,56 @@ export function buildInwardPurchaseBillPdf(
   });
 
   // Summary Block
-  const summaryBlockH = showTax ? 42 : 34;
-  if (cursorY + summaryBlockH > usableBottomY) {
+  const summaryRows: Array<{ label: string; value: string }> = [
+    {
+      label: showDiscount || showTax ? 'Gross Subtotal:' : 'Subtotal:',
+      value: formatInrAmount(breakdown.grossSubtotal, currencySymbol),
+    },
+  ];
+  if (breakdown.totalDiscount > 0) {
+    summaryRows.push({
+      label: 'Total Discount:',
+      value: `-${formatInrAmount(breakdown.totalDiscount, currencySymbol)}`,
+    });
+  }
+  if (showDiscount || showTax) {
+    summaryRows.push({
+      label: 'Taxable Value:',
+      value: formatInrAmount(breakdown.taxableValue, currencySymbol),
+    });
+  }
+  if (showTax) {
+    if (breakdown.supplyType === 'INTER_STATE') {
+      summaryRows.push({
+        label: 'Total IGST:',
+        value: formatInrAmount(breakdown.igstTotal, currencySymbol),
+      });
+    } else {
+      summaryRows.push({
+        label: 'Total CGST:',
+        value: formatInrAmount(breakdown.cgstTotal, currencySymbol),
+      });
+      summaryRows.push({
+        label: 'Total SGST:',
+        value: formatInrAmount(breakdown.sgstTotal, currencySymbol),
+      });
+    }
+  }
+  if (Math.abs(breakdown.roundOff) > 0.001) {
+    summaryRows.push({
+      label: 'Round Off:',
+      value: `${breakdown.roundOff >= 0 ? '+' : ''}${formatInrAmount(breakdown.roundOff, currencySymbol)}`,
+    });
+  }
+
+  const totalsBoxW = 86;
+  const totalsBoxX = pageWidth - marginX - totalsBoxW;
+  const rowLineH = 5.0;
+  const totalsBoxH = 4 + summaryRows.length * rowLineH + 9.5;
+  if (cursorY + totalsBoxH + 10 > usableBottomY) {
     doc.addPage('a4', 'portrait');
     cursorY = drawStoqoContinuationHeader(doc, headerOptions, `Bill #${purchase.billNumber} — Summary`);
   }
-
-  const totalsBoxW = 84;
-  const totalsBoxX = pageWidth - marginX - totalsBoxW;
-  const totalsBoxH = showTax ? 23 : 16.5;
 
   doc.setFillColor(...STOQO_PDF_COLORS.lightBg);
   doc.setDrawColor(...STOQO_PDF_COLORS.border);
@@ -954,37 +1086,26 @@ export function buildInwardPurchaseBillPdf(
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.8);
-  drawPdfText(doc, 'Subtotal:', totalsBoxX + 3, cursorY + 5.5, {
-    color: STOQO_PDF_COLORS.slate600,
-  });
-  drawPdfText(doc, formatInrAmount(displaySubtotal, currencySymbol), totalsBoxX + totalsBoxW - 3, cursorY + 5.5, {
-    align: 'right',
-    color: STOQO_PDF_COLORS.slate900,
-  });
-
-  if (showTax) {
-    drawPdfText(doc, 'GST / Tax (Historical):', totalsBoxX + 3, cursorY + 10.8, {
-      color: STOQO_PDF_COLORS.slate600,
-    });
-    drawPdfText(doc, formatInrAmount(historicalTaxAmount, currencySymbol), totalsBoxX + totalsBoxW - 3, cursorY + 10.8, {
+  let rowY = cursorY + 5.2;
+  summaryRows.forEach((sr) => {
+    drawPdfText(doc, sr.label, totalsBoxX + 3, rowY, { color: STOQO_PDF_COLORS.slate600 });
+    drawPdfText(doc, sr.value, totalsBoxX + totalsBoxW - 3, rowY, {
       align: 'right',
       color: STOQO_PDF_COLORS.slate900,
     });
-  }
-
-  const lineY = showTax ? cursorY + 14.0 : cursorY + 8.3;
-  const grandY = showTax ? cursorY + 19.4 : cursorY + 13.4;
+    rowY += rowLineH;
+  });
 
   doc.setDrawColor(...STOQO_PDF_COLORS.border);
   doc.setLineWidth(0.25);
-  doc.line(totalsBoxX + 3, lineY, totalsBoxX + totalsBoxW - 3, lineY);
+  doc.line(totalsBoxX + 3, rowY - 1.8, totalsBoxX + totalsBoxW - 3, rowY - 1.8);
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8.8);
-  drawPdfText(doc, 'Grand Total:', totalsBoxX + 3, grandY, {
+  drawPdfText(doc, 'Final Invoice Total:', totalsBoxX + 3, rowY + 3.2, {
     color: STOQO_PDF_COLORS.navy,
   });
-  drawPdfText(doc, formatInrAmount(grandTotal, currencySymbol), totalsBoxX + totalsBoxW - 3, grandY, {
+  drawPdfText(doc, formatInrAmount(breakdown.grandTotal, currencySymbol), totalsBoxX + totalsBoxW - 3, rowY + 3.2, {
     align: 'right',
     color: STOQO_PDF_COLORS.navy,
   });

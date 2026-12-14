@@ -35,6 +35,21 @@ import {
   validateSelectedIssueDate,
 } from '../utils/issueManagement';
 import {
+  computePoVsInvoiceReconciliation,
+  computePurchaseDocumentTotals,
+  computePurchaseLineTaxDiscount,
+  normalizeDiscountType,
+  normalizeRoundOffMode,
+  normalizeSupplyType,
+  roundCurrency,
+  sanitizeHsnSac,
+  validatePurchaseLineTaxDiscountInput,
+  type DiscountType,
+  type GstSupplyType,
+  type ReceiveInvoicePricingMode,
+  type RoundOffMode,
+} from '../utils/purchaseTaxDiscount';
+import {
   Restaurant,
   RestaurantUser,
   UserProfile,
@@ -299,6 +314,9 @@ export async function executePurchaseTransaction(
     totalAmount: number;
     taxAmount?: number;
     netAmount: number;
+    supplyType?: GstSupplyType;
+    roundOffMode?: RoundOffMode;
+    manualRoundOff?: number;
     paymentStatus: 'unpaid' | 'partially_paid' | 'paid' | 'UNPAID' | 'PARTIALLY_PAID' | 'PAID';
     isOverride: boolean;
     overrideReason?: string;
@@ -311,6 +329,10 @@ export async function executePurchaseTransaction(
   const purchaseRef = doc(getTenantCol(restaurantId, 'purchases'));
   const purchaseId = purchaseRef.id;
   const now = new Date().toISOString();
+  const supplyType = normalizeSupplyType(purchaseData.supplyType);
+  const roundOffMode: RoundOffMode = purchaseData.roundOffMode
+    ? normalizeRoundOffMode(purchaseData.roundOffMode)
+    : 'NONE';
 
   // Pre-generate new item refs and validate no silent duplicate names when creating new inventory items
   const newItemsRequested = purchaseData.items.filter(
@@ -349,11 +371,44 @@ export async function executePurchaseTransaction(
     }
   }
 
-  // Enforce tax-free line calculation: Line Amount = Received Quantity x Actual Purchase Rate
+  // Unified GST & Discount line calculation (never applies GST twice)
+  const computedLines = [];
   const normalizedRowsWithMeta = purchaseData.items.map((itemRow, idx) => {
     const qty = Number(itemRow.quantity) || 0;
     const rate = Number(itemRow.rate) || 0;
-    const lineAmount = Number((qty * rate).toFixed(2));
+    const itemName = String(itemRow.itemName || '').trim();
+
+    const lineValidation = validatePurchaseLineTaxDiscountInput(
+      {
+        quantity: qty,
+        rate,
+        discountEnabled: Boolean(itemRow.discountEnabled),
+        discountType: normalizeDiscountType(itemRow.discountType),
+        discountValue: Number(itemRow.discountValue ?? 0),
+        gstEnabled: Boolean(itemRow.gstEnabled),
+        gstPercent: Number(itemRow.gstPercent ?? itemRow.taxPercent ?? 0),
+        hsnSac: sanitizeHsnSac(itemRow.hsnSac),
+        supplyType,
+      },
+      itemName || `Row #${idx + 1}`
+    );
+    if (!lineValidation.valid) {
+      throw new Error(lineValidation.errors[0]);
+    }
+
+    const calc = computePurchaseLineTaxDiscount({
+      quantity: qty,
+      rate,
+      discountEnabled: Boolean(itemRow.discountEnabled),
+      discountType: normalizeDiscountType(itemRow.discountType),
+      discountValue: Number(itemRow.discountValue ?? 0),
+      gstEnabled: Boolean(itemRow.gstEnabled),
+      gstPercent: Number(itemRow.gstPercent ?? itemRow.taxPercent ?? 0),
+      hsnSac: sanitizeHsnSac(itemRow.hsnSac),
+      supplyType,
+    });
+    computedLines.push(calc);
+
     const stockTreatment: PurchaseStockTreatment =
       itemRow.stockTreatment === 'BILL_RECORD_ONLY' ? 'BILL_RECORD_ONLY' : 'ADD_TO_INVENTORY';
     const isCustomItem = Boolean(itemRow.isCustomItem);
@@ -367,15 +422,35 @@ export async function executePurchaseTransaction(
 
     const cleanRow: PurchaseItemRow = {
       itemId: resolvedItemId,
-      itemName: String(itemRow.itemName || '').trim(),
+      itemName,
       category: String(itemRow.category || 'General').trim() || 'General',
       unit: String(itemRow.unit || 'Unit').trim() || 'Unit',
-      quantity: qty,
-      rate,
-      purchaseRate: rate,
-      taxPercent: 0,
-      total: lineAmount,
-      amount: lineAmount,
+      quantity: calc.quantity,
+      rate: calc.rate,
+      purchaseRate: calc.rate,
+      taxPercent: calc.gstPercent,
+      taxAmount: calc.gstAmount,
+      total: calc.finalAmount,
+      amount: calc.finalAmount,
+      hsnSac: calc.hsnSac,
+      grossAmount: calc.grossAmount,
+      discountEnabled: calc.discountEnabled,
+      discountType: calc.discountType,
+      discountValue: calc.discountValue,
+      discountAmount: calc.discountAmount,
+      taxableAmount: calc.taxableAmount,
+      gstEnabled: calc.gstEnabled,
+      gstPercent: calc.gstPercent,
+      supplyType,
+      cgstPercent: calc.cgstPercent,
+      sgstPercent: calc.sgstPercent,
+      igstPercent: calc.igstPercent,
+      cgstAmount: calc.cgstAmount,
+      sgstAmount: calc.sgstAmount,
+      igstAmount: calc.igstAmount,
+      gstAmount: calc.gstAmount,
+      finalAmount: calc.finalAmount,
+      effectiveUnitCost: calc.effectiveUnitCost,
       stockTreatment,
       ...(isCustomItem ? { isCustomItem: true } : {}),
       previousRate: stockTreatment === 'BILL_RECORD_ONLY' ? 0 : Number(itemRow.previousRate) || 0,
@@ -389,6 +464,7 @@ export async function executePurchaseTransaction(
 
     return {
       cleanRow,
+      calc,
       shouldCreateInventoryItem,
       newItemRef,
       newItemMeta: itemRow.newItemMeta,
@@ -396,20 +472,23 @@ export async function executePurchaseTransaction(
   });
 
   const normalizedItems: PurchaseItemRow[] = normalizedRowsWithMeta.map((entry) => entry.cleanRow);
+  const docTotals = computePurchaseDocumentTotals(computedLines, {
+    supplyType,
+    roundOffMode,
+    manualRoundOff: Number(purchaseData.manualRoundOff ?? 0),
+  });
 
-  const stockPurchaseSubtotal = Number(
+  const stockPurchaseSubtotal = roundCurrency(
     normalizedItems
       .filter((r) => r.stockTreatment !== 'BILL_RECORD_ONLY')
-      .reduce((sum, r) => sum + r.total, 0)
-      .toFixed(2)
+      .reduce((sum, r) => sum + (Number(r.finalAmount ?? r.total) || 0), 0)
   );
-  const nonStockPurchaseSubtotal = Number(
+  const nonStockPurchaseSubtotal = roundCurrency(
     normalizedItems
       .filter((r) => r.stockTreatment === 'BILL_RECORD_ONLY')
-      .reduce((sum, r) => sum + r.total, 0)
-      .toFixed(2)
+      .reduce((sum, r) => sum + (Number(r.finalAmount ?? r.total) || 0), 0)
   );
-  const grandTotal = Number((stockPurchaseSubtotal + nonStockPurchaseSubtotal).toFixed(2));
+  const grandTotal = docTotals.finalTotal;
   const customItemsCount = normalizedItems.filter((r) => Boolean(r.isCustomItem)).length;
 
   try {
@@ -458,15 +537,16 @@ export async function executePurchaseTransaction(
           const minStock = Math.max(0, Number(newItemMeta?.minimumStock) || 0);
           const maxStock = Math.max(0, Number(newItemMeta?.maximumStock) || 0);
           const targetDays = Math.max(1, Number(newItemMeta?.targetStockDays) || 5);
+          const effectiveUnitCost = Number(cleanRow.effectiveUnitCost ?? cleanRow.rate);
           const createdItem: Item = {
             id: newItemRef.id,
             name: cleanRow.itemName,
             category: newItemMeta?.category?.trim() || cleanRow.category || 'General',
             unit: cleanRow.unit,
             currentStock: Number(cleanRow.quantity.toFixed(2)),
-            averageStockRate: Number(cleanRow.rate.toFixed(2)),
-            lastPurchaseRate: Number(cleanRow.rate.toFixed(2)),
-            currentItemRate: Number(cleanRow.rate.toFixed(2)),
+            averageStockRate: Number(effectiveUnitCost.toFixed(2)),
+            lastPurchaseRate: Number(effectiveUnitCost.toFixed(2)),
+            currentItemRate: Number(effectiveUnitCost.toFixed(2)),
             departmentId: newItemMeta?.departmentId || '',
             departmentName: newItemMeta?.departmentName || '',
             primaryVendorId: purchaseData.vendorId,
@@ -474,7 +554,7 @@ export async function executePurchaseTransaction(
             minimumStock: minStock,
             maximumStock: maxStock,
             targetStockDays: targetDays,
-            taxPercent: 0,
+            taxPercent: cleanRow.gstEnabled ? Number(cleanRow.gstPercent) || 0 : 0,
             reorderLevel: minStock,
             status: 'active',
             restaurantId,
@@ -493,8 +573,8 @@ export async function executePurchaseTransaction(
             quantity: cleanRow.quantity,
             previousStock: 0,
             newStock: Number(cleanRow.quantity.toFixed(2)),
-            rate: cleanRow.rate,
-            value: Number((cleanRow.quantity * cleanRow.rate).toFixed(2)),
+            rate: effectiveUnitCost,
+            value: Number((cleanRow.finalAmount ?? cleanRow.total).toFixed(2)),
             staffUid: purchaseData.recordedByUid,
             staffName: purchaseData.recordedByName,
             referenceId: purchaseId,
@@ -512,29 +592,30 @@ export async function executePurchaseTransaction(
         }
         const currentItem = existingEntry.data;
         const existingStock = getAuthoritativeAvailableStock(currentItem);
-        const existingRate = getAuthoritativeAverageRate(currentItem) || cleanRow.rate;
+        const effectiveUnitCost = Number(cleanRow.effectiveUnitCost ?? cleanRow.rate);
+        const existingRate = getAuthoritativeAverageRate(currentItem) || effectiveUnitCost;
         const updatedAverageRate = calculateWeightedAverageCost(
           existingStock,
           existingRate,
           cleanRow.quantity,
-          cleanRow.rate
+          effectiveUnitCost
         );
         const newStock = Number((existingStock + cleanRow.quantity).toFixed(2));
         const prevRate = Number(currentItem.lastPurchaseRate) || 0;
-        const hikePct = prevRate > 0 ? Number((((cleanRow.rate - prevRate) / prevRate) * 100).toFixed(2)) : 0;
+        const hikePct = prevRate > 0 ? Number((((effectiveUnitCost - prevRate) / prevRate) * 100).toFixed(2)) : 0;
 
         // Mutate in-memory copy in case duplicate checks ever pass multiple rows in future
         existingEntry.data = {
           ...currentItem,
           currentStock: newStock,
           averageStockRate: updatedAverageRate,
-          lastPurchaseRate: cleanRow.rate,
+          lastPurchaseRate: effectiveUnitCost,
         };
 
         transaction.update(existingEntry.ref, {
           currentStock: newStock,
           averageStockRate: updatedAverageRate,
-          lastPurchaseRate: cleanRow.rate,
+          lastPurchaseRate: effectiveUnitCost,
           updatedAt: now,
         });
 
@@ -548,8 +629,8 @@ export async function executePurchaseTransaction(
           quantity: cleanRow.quantity,
           previousStock: existingStock,
           newStock,
-          rate: cleanRow.rate,
-          value: Number((cleanRow.quantity * cleanRow.rate).toFixed(2)),
+          rate: effectiveUnitCost,
+          value: Number((cleanRow.finalAmount ?? cleanRow.total).toFixed(2)),
           staffUid: purchaseData.recordedByUid,
           staffName: purchaseData.recordedByName,
           referenceId: purchaseId,
@@ -564,7 +645,7 @@ export async function executePurchaseTransaction(
           const notif: NotificationItem = {
             id: notifRef.id,
             title: `Price Hike Detected: ${currentItem.name}`,
-            message: `Purchase rate increased by ₹${(cleanRow.rate - prevRate).toFixed(2)} (${hikePct}%) from ₹${prevRate} to ₹${cleanRow.rate} under Bill #${purchaseData.billNumber}.`,
+            message: `Purchase rate increased by ₹${(effectiveUnitCost - prevRate).toFixed(2)} (${hikePct}%) from ₹${prevRate} to ₹${effectiveUnitCost} under Bill #${purchaseData.billNumber}.`,
             type: 'PRICE_HIKE',
             severity: hikePct > 5 ? 'critical' : 'warning',
             isRead: false,
@@ -595,7 +676,7 @@ export async function executePurchaseTransaction(
         updatedAt: now,
       });
 
-      // 4. Create Purchase Doc (zero tax added; separate Invoice Date `billDate` & Entry Timestamp `createdAt`)
+      // 4. Create Purchase Doc with complete immutable GST, Discount & Round-Off breakdown
       const finalPurchase: Purchase = {
         id: purchaseId,
         billNumber: purchaseData.billNumber,
@@ -603,9 +684,20 @@ export async function executePurchaseTransaction(
         vendorId: purchaseData.vendorId,
         vendorName: purchaseData.vendorName,
         totalAmount: grandTotal,
-        subtotalAmount: grandTotal,
+        subtotalAmount: docTotals.taxableValue,
         originalTotalAmount: grandTotal,
-        taxAmount: 0,
+        supplyType,
+        totalQuantity: docTotals.totalQuantity,
+        grossSubtotal: docTotals.grossSubtotal,
+        totalDiscount: docTotals.totalDiscount,
+        taxableValue: docTotals.taxableValue,
+        cgstTotal: docTotals.cgstTotal,
+        sgstTotal: docTotals.sgstTotal,
+        igstTotal: docTotals.igstTotal,
+        totalGst: docTotals.totalGst,
+        taxAmount: docTotals.totalGst,
+        roundOffMode: docTotals.roundOffMode,
+        roundOff: docTotals.roundOff,
         netAmount: grandTotal,
         paidAmount: initialPaidAmount,
         remainingAmount: initialRemainingAmount,
@@ -2011,13 +2103,22 @@ export async function createPurchaseOrder(
     vendorId: string;
     vendorName: string;
     vendorPhone?: string;
+    supplyType?: GstSupplyType;
+    roundOffMode?: RoundOffMode;
+    manualRoundOff?: number;
     items: {
       itemId: string;
       itemName: string;
       unit: string;
       orderedQty: number;
       estimatedRate: number;
-      estimatedAmount: number;
+      estimatedAmount?: number;
+      hsnSac?: string;
+      discountEnabled?: boolean;
+      discountType?: DiscountType;
+      discountValue?: number;
+      gstEnabled?: boolean;
+      gstPercent?: number;
       reason?: string;
     }[];
     actorUid: string;
@@ -2026,28 +2127,86 @@ export async function createPurchaseOrder(
 ): Promise<string> {
   const poRef = doc(getTenantCol(restaurantId, 'purchaseOrders'));
   const now = new Date().toISOString();
+  const supplyType = normalizeSupplyType(poData.supplyType);
+  const roundOffMode: RoundOffMode = poData.roundOffMode
+    ? normalizeRoundOffMode(poData.roundOffMode)
+    : 'AUTO';
+
+  const computedLines = [];
   const normalizedPoItems = poData.items.map((i) => {
     const qty = Number(i.orderedQty) || 0;
     const rate = Number(i.estimatedRate) || 0;
-    const lineAmount = Number((qty * rate).toFixed(2));
+    const check = validatePurchaseLineTaxDiscountInput(
+      {
+        quantity: qty,
+        rate,
+        discountEnabled: Boolean(i.discountEnabled),
+        discountType: normalizeDiscountType(i.discountType),
+        discountValue: Number(i.discountValue ?? 0),
+        gstEnabled: Boolean(i.gstEnabled),
+        gstPercent: Number(i.gstPercent ?? 0),
+        hsnSac: sanitizeHsnSac(i.hsnSac),
+        supplyType,
+      },
+      i.itemName
+    );
+    if (!check.valid) {
+      throw new Error(check.errors[0]);
+    }
+
+    const calc = computePurchaseLineTaxDiscount({
+      quantity: qty,
+      rate,
+      discountEnabled: Boolean(i.discountEnabled),
+      discountType: normalizeDiscountType(i.discountType),
+      discountValue: Number(i.discountValue ?? 0),
+      gstEnabled: Boolean(i.gstEnabled),
+      gstPercent: Number(i.gstPercent ?? 0),
+      hsnSac: sanitizeHsnSac(i.hsnSac),
+      supplyType,
+    });
+    computedLines.push(calc);
+
     return {
       itemId: i.itemId,
       itemName: i.itemName,
       unit: i.unit,
-      orderedQty: qty,
-      recommendedQuantity: qty,
-      estimatedRate: rate,
-      estimatedAmount: lineAmount,
+      orderedQty: calc.quantity,
+      recommendedQuantity: calc.quantity,
+      estimatedRate: calc.rate,
+      estimatedAmount: calc.finalAmount,
+      hsnSac: calc.hsnSac,
+      grossAmount: calc.grossAmount,
+      discountEnabled: calc.discountEnabled,
+      discountType: calc.discountType,
+      discountValue: calc.discountValue,
+      discountAmount: calc.discountAmount,
+      taxableAmount: calc.taxableAmount,
+      gstEnabled: calc.gstEnabled,
+      gstPercent: calc.gstPercent,
+      supplyType,
+      cgstPercent: calc.cgstPercent,
+      sgstPercent: calc.sgstPercent,
+      igstPercent: calc.igstPercent,
+      cgstAmount: calc.cgstAmount,
+      sgstAmount: calc.sgstAmount,
+      igstAmount: calc.igstAmount,
+      gstAmount: calc.gstAmount,
+      finalAmount: calc.finalAmount,
       reason: i.reason || 'Store replenishment',
       receivedQty: 0,
-      missingQty: qty,
+      missingQty: calc.quantity,
       previouslyReceivedQty: 0,
       itemStatus: 'MISSING' as const,
     };
   });
-  const totalEstimated = Number(
-    normalizedPoItems.reduce((sum, item) => sum + item.estimatedAmount, 0).toFixed(2)
-  );
+
+  const poTotals = computePurchaseDocumentTotals(computedLines, {
+    supplyType,
+    roundOffMode,
+    manualRoundOff: Number(poData.manualRoundOff ?? 0),
+  });
+  const totalEstimated = poTotals.finalTotal;
 
   const po: PurchaseOrder = {
     id: poRef.id,
@@ -2057,6 +2216,18 @@ export async function createPurchaseOrder(
     vendorPhone: poData.vendorPhone || '',
     status: 'DRAFT',
     items: normalizedPoItems,
+    itemCount: normalizedPoItems.length,
+    supplyType,
+    totalQuantity: poTotals.totalQuantity,
+    grossSubtotal: poTotals.grossSubtotal,
+    totalDiscount: poTotals.totalDiscount,
+    taxableValue: poTotals.taxableValue,
+    cgstTotal: poTotals.cgstTotal,
+    sgstTotal: poTotals.sgstTotal,
+    igstTotal: poTotals.igstTotal,
+    totalGst: poTotals.totalGst,
+    roundOffMode: poTotals.roundOffMode,
+    roundOff: poTotals.roundOff,
     totalEstimatedAmount: totalEstimated,
     estimatedTotal: totalEstimated,
     actualReceivedTotal: 0,
@@ -2074,7 +2245,7 @@ export async function createPurchaseOrder(
       'PURCHASE_ORDER_CREATED',
       'PurchaseOrder',
       poRef.id,
-      `Created Purchase Order ${po.poNumber} for vendor ${po.vendorName} (${po.items.length} items, total ₹${totalEstimated.toFixed(2)})`
+      `Created Purchase Order ${po.poNumber} for vendor ${po.vendorName} (${po.items.length} items, estimated total ₹${totalEstimated.toFixed(2)})`
     );
     return poRef.id;
   } catch (err) {
@@ -2084,8 +2255,7 @@ export async function createPurchaseOrder(
 }
 
 /**
- * Updates items (quantities & rates) on a DRAFT Purchase Order without any tax calculations.
- * Line Amount = Quantity x Rate, Grand Total = Sum of Line Amounts.
+ * Updates items (quantities, rates, GST & discount) on a DRAFT Purchase Order.
  */
 export async function updateDraftPurchaseOrder(
   restaurantId: string,
@@ -2097,31 +2267,95 @@ export async function updateDraftPurchaseOrder(
     unit: string;
     orderedQty: number;
     estimatedRate: number;
+    hsnSac?: string;
+    discountEnabled?: boolean;
+    discountType?: DiscountType;
+    discountValue?: number;
+    gstEnabled?: boolean;
+    gstPercent?: number;
     reason?: string;
   }[],
   actorUid: string,
-  actorName: string
+  actorName: string,
+  options?: {
+    supplyType?: GstSupplyType;
+    roundOffMode?: RoundOffMode;
+    manualRoundOff?: number;
+  }
 ): Promise<void> {
   const poRef = getTenantDoc(restaurantId, 'purchaseOrders', poId);
   const now = new Date().toISOString();
+  const supplyType = normalizeSupplyType(options?.supplyType);
+  const roundOffMode: RoundOffMode = options?.roundOffMode
+    ? normalizeRoundOffMode(options.roundOffMode)
+    : 'AUTO';
 
+  const computedLines = [];
   const normalizedItems = items
     .filter((i) => (Number(i.orderedQty) || 0) > 0)
     .map((i) => {
       const qty = Number(i.orderedQty) || 0;
       const rate = Math.max(0, Number(i.estimatedRate) || 0);
-      const lineAmount = Number((qty * rate).toFixed(2));
+      const check = validatePurchaseLineTaxDiscountInput(
+        {
+          quantity: qty,
+          rate,
+          discountEnabled: Boolean(i.discountEnabled),
+          discountType: normalizeDiscountType(i.discountType),
+          discountValue: Number(i.discountValue ?? 0),
+          gstEnabled: Boolean(i.gstEnabled),
+          gstPercent: Number(i.gstPercent ?? 0),
+          hsnSac: sanitizeHsnSac(i.hsnSac),
+          supplyType,
+        },
+        i.itemName
+      );
+      if (!check.valid) {
+        throw new Error(check.errors[0]);
+      }
+
+      const calc = computePurchaseLineTaxDiscount({
+        quantity: qty,
+        rate,
+        discountEnabled: Boolean(i.discountEnabled),
+        discountType: normalizeDiscountType(i.discountType),
+        discountValue: Number(i.discountValue ?? 0),
+        gstEnabled: Boolean(i.gstEnabled),
+        gstPercent: Number(i.gstPercent ?? 0),
+        hsnSac: sanitizeHsnSac(i.hsnSac),
+        supplyType,
+      });
+      computedLines.push(calc);
+
       return {
         itemId: i.itemId,
         itemName: i.itemName,
         unit: i.unit,
-        orderedQty: qty,
-        recommendedQuantity: qty,
-        estimatedRate: rate,
-        estimatedAmount: lineAmount,
+        orderedQty: calc.quantity,
+        recommendedQuantity: calc.quantity,
+        estimatedRate: calc.rate,
+        estimatedAmount: calc.finalAmount,
+        hsnSac: calc.hsnSac,
+        grossAmount: calc.grossAmount,
+        discountEnabled: calc.discountEnabled,
+        discountType: calc.discountType,
+        discountValue: calc.discountValue,
+        discountAmount: calc.discountAmount,
+        taxableAmount: calc.taxableAmount,
+        gstEnabled: calc.gstEnabled,
+        gstPercent: calc.gstPercent,
+        supplyType,
+        cgstPercent: calc.cgstPercent,
+        sgstPercent: calc.sgstPercent,
+        igstPercent: calc.igstPercent,
+        cgstAmount: calc.cgstAmount,
+        sgstAmount: calc.sgstAmount,
+        igstAmount: calc.igstAmount,
+        gstAmount: calc.gstAmount,
+        finalAmount: calc.finalAmount,
         reason: i.reason || 'Store replenishment',
         receivedQty: 0,
-        missingQty: qty,
+        missingQty: calc.quantity,
         previouslyReceivedQty: 0,
         itemStatus: 'MISSING' as const,
       };
@@ -2131,13 +2365,28 @@ export async function updateDraftPurchaseOrder(
     throw new Error('Purchase Order must contain at least one item with quantity greater than 0.');
   }
 
-  const grandTotal = Number(
-    normalizedItems.reduce((sum, item) => sum + item.estimatedAmount, 0).toFixed(2)
-  );
+  const poTotals = computePurchaseDocumentTotals(computedLines, {
+    supplyType,
+    roundOffMode,
+    manualRoundOff: Number(options?.manualRoundOff ?? 0),
+  });
+  const grandTotal = poTotals.finalTotal;
 
   try {
     await updateDoc(poRef, {
       items: normalizedItems,
+      itemCount: normalizedItems.length,
+      supplyType,
+      totalQuantity: poTotals.totalQuantity,
+      grossSubtotal: poTotals.grossSubtotal,
+      totalDiscount: poTotals.totalDiscount,
+      taxableValue: poTotals.taxableValue,
+      cgstTotal: poTotals.cgstTotal,
+      sgstTotal: poTotals.sgstTotal,
+      igstTotal: poTotals.igstTotal,
+      totalGst: poTotals.totalGst,
+      roundOffMode: poTotals.roundOffMode,
+      roundOff: poTotals.roundOff,
       estimatedTotal: grandTotal,
       totalEstimatedAmount: grandTotal,
       updatedAt: now,
@@ -2149,7 +2398,7 @@ export async function updateDraftPurchaseOrder(
       'PURCHASE_ORDER_UPDATED',
       'PurchaseOrder',
       poId,
-      `Updated Purchase Order ${poNumber} (${normalizedItems.length} items, grand total ₹${grandTotal.toFixed(2)})`
+      `Updated Purchase Order ${poNumber} (${normalizedItems.length} items, estimated total ₹${grandTotal.toFixed(2)})`
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `restaurants/${restaurantId}/purchaseOrders/${poId}`);
@@ -2225,6 +2474,13 @@ export interface ReceiveOrderLineItem {
   actualRate: number;       // vendor invoice rate
   estimatedRate: number;    // original PO estimate
   estimatedAmount: number;
+  // Actual Supplier Invoice GST & Discount fields
+  hsnSac?: string;
+  discountEnabled?: boolean;
+  discountType?: DiscountType;
+  discountValue?: number;
+  gstEnabled?: boolean;
+  gstPercent?: number;
   itemStatus: 'RECEIVED' | 'PARTIALLY_RECEIVED' | 'MISSING';
 }
 
@@ -2234,6 +2490,10 @@ export interface ReceiveOrderTransactionParams {
   billNumber: string;
   billDate: string;
   vendorInvoiceTotal: number;
+  supplyType?: GstSupplyType;
+  roundOffMode?: RoundOffMode;
+  manualRoundOff?: number;
+  invoicePricingMode?: ReceiveInvoicePricingMode;
   isOverride: boolean;
   overrideReason?: string;
   invoiceImageUrl?: string;
@@ -2254,6 +2514,10 @@ export async function receivePurchaseOrderTransaction(
     billNumber,
     billDate,
     vendorInvoiceTotal,
+    supplyType: rawSupplyType,
+    roundOffMode: rawRoundOffMode,
+    manualRoundOff,
+    invoicePricingMode = 'ACTUAL_SUPPLIER_INVOICE',
     isOverride,
     overrideReason,
     invoiceImageUrl,
@@ -2276,6 +2540,12 @@ export async function receivePurchaseOrderTransaction(
       }
 
       const poData = poSnap.data() as PurchaseOrder;
+      const supplyType = normalizeSupplyType(rawSupplyType || poData.supplyType);
+      const roundOffMode: RoundOffMode = rawRoundOffMode
+        ? normalizeRoundOffMode(rawRoundOffMode)
+        : poData.roundOffMode
+        ? normalizeRoundOffMode(poData.roundOffMode)
+        : 'AUTO';
 
       const existingReceivingHistory = Array.isArray(poData.receivingHistory)
         ? poData.receivingHistory
@@ -2312,16 +2582,52 @@ export async function receivePurchaseOrderTransaction(
       const existingPoItems = poData.items || [];
       const poItemById = new Map(existingPoItems.map((it) => [it.itemId, it]));
 
+      // Validate and compute each received line using unified GST & discount engine
+      const computedByItemId = new Map<string, ReturnType<typeof computePurchaseLineTaxDiscount>>();
+      for (const row of receivedItems) {
+        const lineValidation = validatePurchaseLineTaxDiscountInput(
+          {
+            quantity: row.newlyReceivedQty,
+            rate: row.actualRate,
+            discountEnabled: Boolean(row.discountEnabled),
+            discountType: normalizeDiscountType(row.discountType),
+            discountValue: Number(row.discountValue ?? 0),
+            gstEnabled: Boolean(row.gstEnabled),
+            gstPercent: Number(row.gstPercent ?? 0),
+            hsnSac: sanitizeHsnSac(row.hsnSac),
+            supplyType,
+          },
+          row.itemName
+        );
+        if (!lineValidation.valid) {
+          throw new Error(lineValidation.errors[0]);
+        }
+        const calc = computePurchaseLineTaxDiscount({
+          quantity: row.newlyReceivedQty,
+          rate: row.actualRate,
+          discountEnabled: Boolean(row.discountEnabled),
+          discountType: normalizeDiscountType(row.discountType),
+          discountValue: Number(row.discountValue ?? 0),
+          gstEnabled: Boolean(row.gstEnabled),
+          gstPercent: Number(row.gstPercent ?? 0),
+          hsnSac: sanitizeHsnSac(row.hsnSac),
+          supplyType,
+        });
+        computedByItemId.set(row.itemId, calc);
+      }
+
       // Read all corresponding inventory item documents (custom/bill-only PO items skip inventory lookup)
       const itemSnaps: {
         itemDoc: Item | null;
         itemRef: any | null;
         input: ReceiveOrderLineItem;
+        calc: ReturnType<typeof computePurchaseLineTaxDiscount>;
         isCustomBillOnly: boolean;
       }[] = [];
 
       for (const row of receivedItems) {
         const poLine = poItemById.get(row.itemId);
+        const calc = computedByItemId.get(row.itemId)!;
         const isCustomItem = Boolean(poLine?.isCustomItem) || row.itemId.startsWith('custom_');
         const isBillRecordOnly =
           isCustomItem || poLine?.stockTreatment === 'BILL_RECORD_ONLY';
@@ -2331,6 +2637,7 @@ export async function receivePurchaseOrderTransaction(
             itemDoc: null,
             itemRef: null,
             input: row,
+            calc,
             isCustomBillOnly: true,
           });
           continue;
@@ -2345,23 +2652,29 @@ export async function receivePurchaseOrderTransaction(
           itemDoc: itemSnap.data() as Item,
           itemRef,
           input: row,
+          calc,
           isCustomBillOnly: false,
         });
       }
 
-      // Compute updated PO items and overall PO status BEFORE writing the Purchase bill so lock status is exact
+      // Compute updated PO items preserving ORIGINAL PO estimated fields untouched!
+      // Store Actual Supplier Invoice values separately in actual* fields.
       let totalOrderedAll = 0;
       let totalReceivedAll = 0;
 
       const updatedPoItems = existingPoItems.map((original) => {
         const matched = items.find((i) => i.itemId === original.itemId);
+        const calc = computedByItemId.get(original.itemId);
         const ordered = original.orderedQty || original.recommendedQuantity || 0;
         const prevReceived = original.previouslyReceivedQty || original.receivedQty || 0;
         const newlyReceived = matched?.newlyReceivedQty || 0;
         const totalReceived = Number((prevReceived + newlyReceived).toFixed(2));
         const missing = Number(Math.max(0, ordered - totalReceived).toFixed(2));
         const actualRate = matched?.actualRate ?? original.actualRate ?? original.estimatedRate;
-        const actualAmount = Number((totalReceived * actualRate).toFixed(2));
+        const prevActualAmount = Number(original.actualAmount || 0);
+        const actualAmount = calc
+          ? roundCurrency(prevActualAmount + calc.finalAmount)
+          : roundCurrency(totalReceived * actualRate);
 
         totalOrderedAll += ordered;
         totalReceivedAll += totalReceived;
@@ -2382,6 +2695,22 @@ export async function receivePurchaseOrderTransaction(
           previouslyReceivedQty: totalReceived,
           actualRate,
           actualAmount,
+          ...(calc
+            ? {
+                actualDiscountEnabled: calc.discountEnabled,
+                actualDiscountType: calc.discountType,
+                actualDiscountValue: calc.discountValue,
+                actualDiscountAmount: calc.discountAmount,
+                actualTaxableAmount: calc.taxableAmount,
+                actualGstEnabled: calc.gstEnabled,
+                actualGstPercent: calc.gstPercent,
+                actualCgstAmount: calc.cgstAmount,
+                actualSgstAmount: calc.sgstAmount,
+                actualIgstAmount: calc.igstAmount,
+                actualGstAmount: calc.gstAmount,
+                actualHsnSac: calc.hsnSac,
+              }
+            : {}),
           itemStatus,
         };
       });
@@ -2393,32 +2722,74 @@ export async function receivePurchaseOrderTransaction(
           ? 'PARTIALLY_RECEIVED'
           : poData.status;
 
-      // Calculate calculated invoice total
-      let calculatedInvoiceTotal = 0;
+      // Compute full document-level invoice totals & PO reconciliation
+      const invoiceTotals = computePurchaseDocumentTotals(
+        itemSnaps.map((s) => s.calc),
+        {
+          supplyType,
+          roundOffMode,
+          manualRoundOff: Number(manualRoundOff ?? 0),
+        }
+      );
+      const calculatedInvoiceTotal = invoiceTotals.finalTotal;
+      const poEstimatedTotal = roundCurrency(
+        Number(poData.estimatedTotal ?? poData.totalEstimatedAmount ?? 0)
+      );
+      const reconciliation = computePoVsInvoiceReconciliation({
+        poEstimatedTotal,
+        invoiceTotals,
+        enteredVendorInvoiceTotal: vendorInvoiceTotal,
+      });
+
       let stockPurchaseSubtotal = 0;
       let nonStockPurchaseSubtotal = 0;
       let customItemsCount = 0;
       const purchaseItemRows: PurchaseItemRow[] = [];
       const priceHikesDetected: { name: string; oldRate: number; newRate: number; pct: number }[] = [];
 
-      for (const { itemDoc, itemRef, input, isCustomBillOnly } of itemSnaps) {
-        const lineTotal = Number((input.newlyReceivedQty * input.actualRate).toFixed(2));
-        calculatedInvoiceTotal = Number((calculatedInvoiceTotal + lineTotal).toFixed(2));
+      for (const { itemDoc, itemRef, input, calc, isCustomBillOnly } of itemSnaps) {
+        const poLine = poItemById.get(input.itemId);
 
         if (isCustomBillOnly || !itemDoc || !itemRef) {
-          nonStockPurchaseSubtotal = Number((nonStockPurchaseSubtotal + lineTotal).toFixed(2));
+          nonStockPurchaseSubtotal = roundCurrency(nonStockPurchaseSubtotal + calc.finalAmount);
           customItemsCount += 1;
           purchaseItemRows.push({
             itemId: input.itemId,
             itemName: input.itemName,
-            category: poItemById.get(input.itemId)?.category || 'Custom / Non-Stock',
+            category: poLine?.category || 'Custom / Non-Stock',
             unit: input.unit,
-            quantity: input.newlyReceivedQty,
-            rate: input.actualRate,
-            purchaseRate: input.actualRate,
-            taxPercent: 0,
-            total: lineTotal,
-            amount: lineTotal,
+            quantity: calc.quantity,
+            rate: calc.rate,
+            purchaseRate: calc.rate,
+            taxPercent: calc.gstPercent,
+            taxAmount: calc.gstAmount,
+            total: calc.finalAmount,
+            amount: calc.finalAmount,
+            hsnSac: calc.hsnSac,
+            grossAmount: calc.grossAmount,
+            discountEnabled: calc.discountEnabled,
+            discountType: calc.discountType,
+            discountValue: calc.discountValue,
+            discountAmount: calc.discountAmount,
+            taxableAmount: calc.taxableAmount,
+            gstEnabled: calc.gstEnabled,
+            gstPercent: calc.gstPercent,
+            supplyType,
+            cgstPercent: calc.cgstPercent,
+            sgstPercent: calc.sgstPercent,
+            igstPercent: calc.igstPercent,
+            cgstAmount: calc.cgstAmount,
+            sgstAmount: calc.sgstAmount,
+            igstAmount: calc.igstAmount,
+            gstAmount: calc.gstAmount,
+            finalAmount: calc.finalAmount,
+            effectiveUnitCost: calc.effectiveUnitCost,
+            poOrderedQty: poLine?.orderedQty ?? input.orderedQty,
+            poEstimatedRate: poLine?.estimatedRate ?? input.estimatedRate,
+            poEstimatedAmount: poLine?.estimatedAmount ?? input.estimatedAmount,
+            poDiscountAmount: poLine?.discountAmount ?? 0,
+            poGstPercent: poLine?.gstPercent ?? 0,
+            poGstAmount: poLine?.gstAmount ?? 0,
             stockTreatment: 'BILL_RECORD_ONLY',
             isCustomItem: true,
             previousRate: input.estimatedRate,
@@ -2432,10 +2803,11 @@ export async function receivePurchaseOrderTransaction(
           continue;
         }
 
-        stockPurchaseSubtotal = Number((stockPurchaseSubtotal + lineTotal).toFixed(2));
+        stockPurchaseSubtotal = roundCurrency(stockPurchaseSubtotal + calc.finalAmount);
 
+        const effectiveUnitCost = calc.effectiveUnitCost;
         const prevRate = itemDoc.lastPurchaseRate || itemDoc.averageStockRate || input.estimatedRate;
-        const hikeAbs = Math.max(0, input.actualRate - prevRate);
+        const hikeAbs = Math.max(0, effectiveUnitCost - prevRate);
         const hikePct = prevRate > 0 ? (hikeAbs / prevRate) * 100 : 0;
         const isHike = hikePct >= priceHikeThresholdPercent;
 
@@ -2444,12 +2816,38 @@ export async function receivePurchaseOrderTransaction(
           itemName: input.itemName,
           category: itemDoc.category || 'General',
           unit: input.unit,
-          quantity: input.newlyReceivedQty,
-          rate: input.actualRate,
-          purchaseRate: input.actualRate,
-          taxPercent: 0,
-          total: lineTotal,
-          amount: lineTotal,
+          quantity: calc.quantity,
+          rate: calc.rate,
+          purchaseRate: calc.rate,
+          taxPercent: calc.gstPercent,
+          taxAmount: calc.gstAmount,
+          total: calc.finalAmount,
+          amount: calc.finalAmount,
+          hsnSac: calc.hsnSac,
+          grossAmount: calc.grossAmount,
+          discountEnabled: calc.discountEnabled,
+          discountType: calc.discountType,
+          discountValue: calc.discountValue,
+          discountAmount: calc.discountAmount,
+          taxableAmount: calc.taxableAmount,
+          gstEnabled: calc.gstEnabled,
+          gstPercent: calc.gstPercent,
+          supplyType,
+          cgstPercent: calc.cgstPercent,
+          sgstPercent: calc.sgstPercent,
+          igstPercent: calc.igstPercent,
+          cgstAmount: calc.cgstAmount,
+          sgstAmount: calc.sgstAmount,
+          igstAmount: calc.igstAmount,
+          gstAmount: calc.gstAmount,
+          finalAmount: calc.finalAmount,
+          effectiveUnitCost,
+          poOrderedQty: poLine?.orderedQty ?? input.orderedQty,
+          poEstimatedRate: poLine?.estimatedRate ?? input.estimatedRate,
+          poEstimatedAmount: poLine?.estimatedAmount ?? input.estimatedAmount,
+          poDiscountAmount: poLine?.discountAmount ?? 0,
+          poGstPercent: poLine?.gstPercent ?? 0,
+          poGstAmount: poLine?.gstAmount ?? 0,
           stockTreatment: 'ADD_TO_INVENTORY',
           previousRate: prevRate,
           priceHikeAbsolute: Number(hikeAbs.toFixed(2)),
@@ -2460,49 +2858,49 @@ export async function receivePurchaseOrderTransaction(
           isAboveTarget: (itemDoc.currentStock || 0) + input.newlyReceivedQty > (itemDoc.maximumStock || 9999),
         });
 
-        // Price hike check
+        // Price hike check against baseline
         const baselineRate = itemDoc.lastPurchaseRate || input.estimatedRate;
-        if (baselineRate > 0 && input.actualRate > baselineRate) {
-          const hikePctCheck = ((input.actualRate - baselineRate) / baselineRate) * 100;
+        if (baselineRate > 0 && effectiveUnitCost > baselineRate) {
+          const hikePctCheck = ((effectiveUnitCost - baselineRate) / baselineRate) * 100;
           if (hikePctCheck >= priceHikeThresholdPercent) {
             priceHikesDetected.push({
               name: input.itemName,
               oldRate: baselineRate,
-              newRate: input.actualRate,
+              newRate: effectiveUnitCost,
               pct: Number(hikePctCheck.toFixed(2)),
             });
           }
         }
 
-        // Recalculate WAC strictly using the actual purchase rate (existing STOQO formula untouched)
+        // Recalculate WAC using actual confirmed effective unit cost (existing STOQO WAC formula untouched)
         const currentStock = getAuthoritativeAvailableStock(itemDoc);
-        const currentRate = getAuthoritativeAverageRate(itemDoc) || input.actualRate;
+        const currentRate = getAuthoritativeAverageRate(itemDoc) || effectiveUnitCost;
         const newAverageStockRate = calculateWeightedAverageCost(
           currentStock,
           currentRate,
           input.newlyReceivedQty,
-          input.actualRate
+          effectiveUnitCost
         );
         const newStock = Number((currentStock + input.newlyReceivedQty).toFixed(2));
 
-        // Update item in inventory
+        // Update item in inventory strictly once
         transaction.update(itemRef, {
           currentStock: newStock,
           averageStockRate: newAverageStockRate,
-          lastPurchaseRate: input.actualRate,
+          lastPurchaseRate: effectiveUnitCost,
           updatedAt: now,
         });
       }
 
-      // Total difference check
-      const totalDifference = Number(Math.abs(calculatedInvoiceTotal - vendorInvoiceTotal).toFixed(2));
+      // Total difference check against printed vendor bill total
+      const totalDifference = reconciliation.vendorTotalVsComputedDifferenceAbs;
 
       // Generate Purchase ID
       const purchaseRef = doc(getTenantCol(restaurantId, 'purchases'));
       const purchaseId = purchaseRef.id;
 
       // Stock transaction entries (only for inventory-tracked items)
-      for (const { itemDoc, input, isCustomBillOnly } of itemSnaps) {
+      for (const { itemDoc, input, calc, isCustomBillOnly } of itemSnaps) {
         if (isCustomBillOnly || !itemDoc) continue;
         const currentStock = getAuthoritativeAvailableStock(itemDoc);
         const newStock = Number((currentStock + input.newlyReceivedQty).toFixed(2));
@@ -2516,8 +2914,8 @@ export async function receivePurchaseOrderTransaction(
           quantity: input.newlyReceivedQty,
           previousStock: currentStock,
           newStock,
-          rate: input.actualRate,
-          value: Number((input.newlyReceivedQty * input.actualRate).toFixed(2)),
+          rate: calc.effectiveUnitCost,
+          value: calc.finalAmount,
           referenceId: purchaseId,
           reason: `PO ${poData.poNumber} Receive (Bill #${billNumber})`,
           restaurantId,
@@ -2532,8 +2930,8 @@ export async function receivePurchaseOrderTransaction(
       const currentVendorPurchases = vendorData.totalPurchases || 0;
       const currentVendorDue = vendorData.currentDue || 0;
       transaction.update(vendorRef, {
-        totalPurchases: Number((currentVendorPurchases + calculatedInvoiceTotal).toFixed(2)),
-        currentDue: Number((currentVendorDue + calculatedInvoiceTotal).toFixed(2)),
+        totalPurchases: roundCurrency(currentVendorPurchases + calculatedInvoiceTotal),
+        currentDue: roundCurrency(currentVendorDue + calculatedInvoiceTotal),
         updatedAt: now,
       });
 
@@ -2541,7 +2939,7 @@ export async function receivePurchaseOrderTransaction(
       const billStatus: import('../types').PurchaseBillStatus =
         poStatus === 'RECEIVED' ? 'LOCKED' : 'PARTIALLY_RECEIVED';
 
-      // Create Automatically Locked Purchase Record
+      // Create Automatically Locked Purchase Record with complete GST, Discount & Reconciliation snapshot
       const purchaseRecord: Purchase = {
         id: purchaseId,
         billNumber,
@@ -2549,10 +2947,25 @@ export async function receivePurchaseOrderTransaction(
         vendorId: poData.vendorId,
         vendorName: poData.vendorName,
         totalAmount: calculatedInvoiceTotal,
-        subtotalAmount: calculatedInvoiceTotal,
+        subtotalAmount: invoiceTotals.taxableValue,
         originalTotalAmount: calculatedInvoiceTotal,
-        taxAmount: 0,
+        supplyType,
+        totalQuantity: invoiceTotals.totalQuantity,
+        grossSubtotal: invoiceTotals.grossSubtotal,
+        totalDiscount: invoiceTotals.totalDiscount,
+        taxableValue: invoiceTotals.taxableValue,
+        cgstTotal: invoiceTotals.cgstTotal,
+        sgstTotal: invoiceTotals.sgstTotal,
+        igstTotal: invoiceTotals.igstTotal,
+        totalGst: invoiceTotals.totalGst,
+        taxAmount: invoiceTotals.totalGst,
+        roundOffMode: invoiceTotals.roundOffMode,
+        roundOff: invoiceTotals.roundOff,
         netAmount: calculatedInvoiceTotal,
+        invoicePricingMode,
+        poEstimatedTotal,
+        vendorEnteredInvoiceTotal: roundCurrency(vendorInvoiceTotal),
+        poVsActualDifference: reconciliation.poVsActualDifference,
         paidAmount: 0,
         remainingAmount: calculatedInvoiceTotal,
         paymentStatus: 'UNPAID',
@@ -2594,7 +3007,7 @@ export async function receivePurchaseOrderTransaction(
       };
       transaction.set(purchaseRef, purchaseRecord);
 
-      // Append protected receiving history entry on PO
+      // Append protected receiving history entry on PO (includes complete GST/discount breakdown)
       const receivingHistoryEntry: import('../types').PurchaseOrderReceivingEntry = {
         id: `rcv_${receivingBatchNumber}_${purchaseId.slice(0, 8)}`,
         purchaseId,
@@ -2606,11 +3019,23 @@ export async function receivePurchaseOrderTransaction(
         itemsReceivedCount: purchaseItemRows.length,
         receivedAmount: calculatedInvoiceTotal,
         vendorInvoiceTotal,
+        supplyType,
+        invoicePricingMode,
+        grossSubtotal: invoiceTotals.grossSubtotal,
+        totalDiscount: invoiceTotals.totalDiscount,
+        taxableValue: invoiceTotals.taxableValue,
+        cgstTotal: invoiceTotals.cgstTotal,
+        sgstTotal: invoiceTotals.sgstTotal,
+        igstTotal: invoiceTotals.igstTotal,
+        totalGst: invoiceTotals.totalGst,
+        roundOff: invoiceTotals.roundOff,
+        poEstimatedTotal,
+        poVsActualDifference: reconciliation.poVsActualDifference,
         poStatusAfter: poStatus,
         ...(receiveSubmissionId ? { receiveSubmissionId } : {}),
       };
 
-      // Update PO (lock PO once fully RECEIVED)
+      // Update PO (lock PO once fully RECEIVED; keeps keys within existing Firestore rules whitelist for STOREKEEPER receive_po)
       const poUpdates: Partial<PurchaseOrder> & Record<string, any> = {
         status: poStatus,
         items: updatedPoItems,
@@ -2620,7 +3045,7 @@ export async function receivePurchaseOrderTransaction(
         receivedAt: now,
         receivedByUid: recordedByUid,
         receivedByName: recordedByName,
-        actualReceivedTotal: Number(((poData.actualReceivedTotal || 0) + calculatedInvoiceTotal).toFixed(2)),
+        actualReceivedTotal: roundCurrency((poData.actualReceivedTotal || 0) + calculatedInvoiceTotal),
         invoiceTotal: vendorInvoiceTotal,
         calculatedInvoiceTotal,
         totalDifference,

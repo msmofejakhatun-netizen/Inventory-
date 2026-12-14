@@ -7,7 +7,6 @@ import { fromFirestoreFields, isValidTenantId } from './subscriptionCore.js';
 import {
   evaluatePlatformAdminAuthorization,
   toFirestoreFields,
-  type AdminFirestoreAdapter,
   type FirestoreDocEntry,
 } from './adminCore.js';
 import { evaluateSubscriptionEntitlement } from '../src/utils/subscriptionEntitlement.js';
@@ -16,6 +15,22 @@ import {
   getAuthoritativeAvailableStock,
   getAuthoritativeAverageRate,
 } from '../src/services/calculations.js';
+import {
+  computePoVsInvoiceReconciliation,
+  computePurchaseDocumentFromInputs,
+  computePurchaseDocumentTotals,
+  computePurchaseLineTaxDiscount,
+  normalizeDiscountType,
+  normalizeRoundOffMode,
+  normalizeSupplyType,
+  resolveLegacySafeLineTaxDiscount,
+  roundCurrency,
+  sanitizeHsnSac,
+  validatePurchaseLineTaxDiscountInput,
+  type DiscountType,
+  type GstSupplyType,
+  type RoundOffMode,
+} from '../src/utils/purchaseTaxDiscount.js';
 import type {
   BillCorrectionItemDelta,
   BillCorrectionRecord,
@@ -28,6 +43,13 @@ import type {
   PurchaseStockTreatment,
   StockTransaction,
 } from '../src/types/index.js';
+
+export interface ProcurementFirestoreAdapter {
+  getDocument: (docPath: string) => Promise<Record<string, any> | null>;
+  listCollection: (collectionPath: string) => Promise<FirestoreDocEntry[]>;
+  setDocument: (docPath: string, data: Record<string, unknown>, merge?: boolean) => Promise<void>;
+  deleteDocument: (docPath: string) => Promise<void>;
+}
 
 interface FirebaseAppletConfig {
   projectId: string;
@@ -103,7 +125,7 @@ export interface VerifiedProcurementUser {
 export interface ProcurementCoreDependencies {
   fetchImpl?: typeof fetch;
   verifyFirebaseToken?: (idToken: string) => Promise<VerifiedProcurementUser | null>;
-  createFirestoreAdapter?: (idToken: string) => AdminFirestoreAdapter;
+  createFirestoreAdapter?: (idToken: string) => ProcurementFirestoreAdapter;
   nowMs?: () => number;
 }
 
@@ -111,7 +133,7 @@ function createRestFirestoreAdapter(
   config: FirebaseAppletConfig,
   idToken: string,
   fetchImpl: typeof fetch
-): AdminFirestoreAdapter {
+): ProcurementFirestoreAdapter {
   const dbId = config.firestoreDatabaseId || '(default)';
   const baseUrl = `https://firestore.googleapis.com/v1/projects/${config.projectId}/databases/${dbId}/documents`;
 
@@ -234,6 +256,12 @@ export interface AddPoItemInput {
   unit: string;
   orderedQty: number;
   estimatedRate: number;
+  hsnSac?: string;
+  discountEnabled?: boolean;
+  discountType?: DiscountType;
+  discountValue?: number;
+  gstEnabled?: boolean;
+  gstPercent?: number;
   isCustomItem?: boolean;
   primaryVendorId?: string;
   category?: string;
@@ -245,6 +273,12 @@ export interface CorrectionItemInput {
   unit?: string;
   quantity: number;
   rate: number;
+  hsnSac?: string;
+  discountEnabled?: boolean;
+  discountType?: DiscountType;
+  discountValue?: number;
+  gstEnabled?: boolean;
+  gstPercent?: number;
   stockTreatment?: PurchaseStockTreatment;
   isCustomItem?: boolean;
 }
@@ -257,7 +291,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
   router.use(express.json({ limit: '2mb' }));
 
   async function authenticateRequest(req: Request): Promise<
-    | { ok: true; user: VerifiedProcurementUser; idToken: string; db: AdminFirestoreAdapter }
+    | { ok: true; user: VerifiedProcurementUser; idToken: string; db: ProcurementFirestoreAdapter }
     | { ok: false; status: number; error: string; code: string }
   > {
     const authHeader = req.headers.authorization || '';
@@ -292,7 +326,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
   }
 
   async function resolveTenantContext(
-    db: AdminFirestoreAdapter,
+    db: ProcurementFirestoreAdapter,
     restaurantId: string,
     user: VerifiedProcurementUser
   ): Promise<{
@@ -309,6 +343,8 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       uid: user.uid,
       email: user.email,
       emailVerified: user.emailVerified,
+      customClaims: {},
+      idToken: '',
     });
     const isSuperAdmin = adminDecision.authorized;
 
@@ -363,6 +399,121 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
   }
 
   // ============================================================================
+  // 0. POST /validate-bill — Server-Side Authoritative GST, Discount & Total
+  //    Validation for Purchase Order, Receive Order, and Purchase Inward
+  // ============================================================================
+  router.post('/validate-bill', async (req: Request, res: Response) => {
+    try {
+      const auth = await authenticateRequest(req);
+      if (auth.ok === false) {
+        return res.status(auth.status).json({ code: auth.code, error: auth.error });
+      }
+
+      const {
+        restaurantId,
+        supplyType: rawSupplyType,
+        roundOffMode: rawRoundOffMode,
+        manualRoundOff,
+        poEstimatedTotal,
+        vendorInvoiceTotal,
+        items: rawItems,
+      } = req.body || {};
+
+      if (!isValidTenantId(restaurantId)) {
+        return res.status(400).json({
+          code: 'INVALID_REQUEST',
+          error: 'Valid restaurantId is required.',
+        });
+      }
+
+      const ctx = await resolveTenantContext(auth.db, restaurantId, auth.user);
+      if (!ctx.restaurant || ctx.isDeleted) {
+        return res.status(404).json({ code: 'RESTAURANT_NOT_FOUND', error: 'Restaurant not found.' });
+      }
+      if (!ctx.role && !ctx.isSuperAdmin) {
+        return res.status(403).json({
+          code: 'CROSS_TENANT_FORBIDDEN',
+          error: 'You do not have access to this restaurant.',
+        });
+      }
+      if (!ctx.isSuperAdmin && !['OWNER', 'MANAGER', 'STOREKEEPER'].includes(String(ctx.role || ''))) {
+        return res.status(403).json({
+          code: 'FORBIDDEN_ROLE',
+          error: 'Insufficient permissions to validate purchase calculations.',
+        });
+      }
+
+      if (!Array.isArray(rawItems) || rawItems.length === 0) {
+        return res.status(400).json({
+          code: 'EMPTY_ITEMS',
+          error: 'At least one item is required for GST and discount calculation.',
+        });
+      }
+
+      const supplyType: GstSupplyType = normalizeSupplyType(rawSupplyType);
+      const roundOffMode: RoundOffMode = normalizeRoundOffMode(rawRoundOffMode);
+      const validationErrors: string[] = [];
+
+      const sanitizedInputs = rawItems.map((entry: any, idx: number) => {
+        const label = String(entry?.itemName || `Item #${idx + 1}`).trim();
+        const lineInput = {
+          quantity: Number(entry?.quantity ?? 0),
+          rate: Number(entry?.rate ?? 0),
+          discountEnabled: Boolean(entry?.discountEnabled),
+          discountType: normalizeDiscountType(entry?.discountType),
+          discountValue: Number(entry?.discountValue ?? 0),
+          gstEnabled: Boolean(entry?.gstEnabled),
+          gstPercent: Number(entry?.gstPercent ?? 0),
+          hsnSac: sanitizeHsnSac(entry?.hsnSac),
+          supplyType,
+        };
+        const check = validatePurchaseLineTaxDiscountInput(lineInput, label);
+        if (!check.valid) {
+          validationErrors.push(...check.errors);
+        }
+        return lineInput;
+      });
+
+      if (validationErrors.length > 0) {
+        return res.status(400).json({
+          code: 'CALCULATION_VALIDATION_FAILED',
+          error: validationErrors[0],
+          errors: validationErrors,
+        });
+      }
+
+      const { lines, totals } = computePurchaseDocumentFromInputs(sanitizedInputs, {
+        supplyType,
+        roundOffMode,
+        manualRoundOff: Number(manualRoundOff ?? 0),
+      });
+
+      const reconciliation =
+        poEstimatedTotal !== undefined || vendorInvoiceTotal !== undefined
+          ? computePoVsInvoiceReconciliation({
+              poEstimatedTotal: Number(poEstimatedTotal ?? 0),
+              invoiceTotals: totals,
+              enteredVendorInvoiceTotal:
+                vendorInvoiceTotal !== undefined ? Number(vendorInvoiceTotal) : undefined,
+            })
+          : null;
+
+      return res.json({
+        ok: true,
+        lines,
+        totals,
+        reconciliation,
+      });
+    } catch (err) {
+      console.error('POST /api/procurement/validate-bill error:', err);
+      return res.status(500).json({
+        code: 'BILL_VALIDATION_ERROR',
+        error: err instanceof Error ? err.message : 'Failed to validate purchase bill calculations.',
+      });
+    }
+  });
+
+  // ============================================================================
   // 1. POST /po-add-items — Add additional items to an existing eligible PO
   //    Allowed roles: OWNER, MANAGER (enforced server-side + Firestore rules)
   //    Eligible PO statuses: DRAFT, SENT, PARTIALLY_RECEIVED (with confirmation)
@@ -371,7 +522,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
   router.post('/po-add-items', async (req: Request, res: Response) => {
     try {
       const auth = await authenticateRequest(req);
-      if (!auth.ok) {
+      if (auth.ok === false) {
         return res.status(auth.status).json({ code: auth.code, error: auth.error });
       }
 
@@ -492,12 +643,39 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
           }
         }
 
+        const lineCheck = validatePurchaseLineTaxDiscountInput(
+          {
+            quantity: orderedQty,
+            rate: estimatedRate,
+            discountEnabled: Boolean(entry.discountEnabled),
+            discountType: normalizeDiscountType(entry.discountType),
+            discountValue: Number(entry.discountValue ?? 0),
+            gstEnabled: Boolean(entry.gstEnabled),
+            gstPercent: Number(entry.gstPercent ?? 0),
+            hsnSac: sanitizeHsnSac(entry.hsnSac),
+            supplyType: normalizeSupplyType(existingPo.supplyType),
+          },
+          itemName
+        );
+        if (!lineCheck.valid) {
+          return res.status(400).json({
+            code: 'INVALID_TAX_DISCOUNT',
+            error: lineCheck.errors[0],
+          });
+        }
+
         validatedInputs.push({
           itemId,
           itemName,
           unit,
           orderedQty: round2(orderedQty),
           estimatedRate: round2(estimatedRate),
+          hsnSac: sanitizeHsnSac(entry.hsnSac),
+          discountEnabled: Boolean(entry.discountEnabled),
+          discountType: normalizeDiscountType(entry.discountType),
+          discountValue: Number(entry.discountValue ?? 0),
+          gstEnabled: Boolean(entry.gstEnabled),
+          gstPercent: Number(entry.gstPercent ?? 0),
           isCustomItem,
           category: String(entry.category || '').trim() || undefined,
         });
@@ -514,6 +692,10 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
 
       const nowIso = new Date(nowMs()).toISOString();
       const actorName = String(ctx.member?.name || auth.user.displayName || auth.user.email || 'Manager').trim();
+      const poSupplyType: GstSupplyType = normalizeSupplyType(existingPo.supplyType);
+      const poRoundOffMode: RoundOffMode = existingPo.roundOffMode
+        ? normalizeRoundOffMode(existingPo.roundOffMode)
+        : 'NONE';
 
       // Clone existing items preserving ALL original items, quantities, and received quantities
       const existingItems: PurchaseOrderItem[] = Array.isArray(existingPo.items)
@@ -523,14 +705,34 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       const revisionAddedItems: PurchaseOrderRevisionEntry['items'] = [];
 
       for (const addItem of validatedInputs) {
-        const addedAmount = round2(addItem.orderedQty * addItem.estimatedRate);
+        const addedCalc = computePurchaseLineTaxDiscount({
+          quantity: addItem.orderedQty,
+          rate: addItem.estimatedRate,
+          discountEnabled: addItem.discountEnabled,
+          discountType: addItem.discountType,
+          discountValue: addItem.discountValue,
+          gstEnabled: addItem.gstEnabled,
+          gstPercent: addItem.gstPercent,
+          hsnSac: addItem.hsnSac,
+          supplyType: poSupplyType,
+        });
+
         revisionAddedItems.push({
           itemId: addItem.itemId || '',
           itemName: addItem.itemName,
           unit: addItem.unit,
           orderedQty: addItem.orderedQty,
           estimatedRate: addItem.estimatedRate,
-          estimatedAmount: addedAmount,
+          estimatedAmount: addedCalc.finalAmount,
+          ...(addedCalc.hsnSac ? { hsnSac: addedCalc.hsnSac } : {}),
+          discountEnabled: addedCalc.discountEnabled,
+          discountType: addedCalc.discountType,
+          discountValue: addedCalc.discountValue,
+          discountAmount: addedCalc.discountAmount,
+          taxableAmount: addedCalc.taxableAmount,
+          gstEnabled: addedCalc.gstEnabled,
+          gstPercent: addedCalc.gstPercent,
+          gstAmount: addedCalc.gstAmount,
           isCustomItem: addItem.isCustomItem || false,
         });
 
@@ -547,14 +749,46 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
           const newOrderedQty = round2(prevOrdered + addItem.orderedQty);
           const rateToUse =
             addItem.estimatedRate > 0 ? addItem.estimatedRate : Number(prev.estimatedRate || 0);
-          const newEstimatedAmount = round2(newOrderedQty * rateToUse);
+          const mergedCalc = computePurchaseLineTaxDiscount({
+            quantity: newOrderedQty,
+            rate: rateToUse,
+            discountEnabled: addItem.discountEnabled ?? prev.discountEnabled,
+            discountType: addItem.discountType ?? prev.discountType,
+            discountValue:
+              addItem.discountEnabled !== undefined
+                ? addItem.discountValue
+                : prev.discountValue,
+            gstEnabled: addItem.gstEnabled ?? prev.gstEnabled,
+            gstPercent:
+              addItem.gstEnabled !== undefined ? addItem.gstPercent : prev.gstPercent,
+            hsnSac: addItem.hsnSac || prev.hsnSac,
+            supplyType: poSupplyType,
+          });
 
           existingItems[existingIdx] = {
             ...prev,
             orderedQty: newOrderedQty,
             recommendedQuantity: newOrderedQty,
             estimatedRate: rateToUse,
-            estimatedAmount: newEstimatedAmount,
+            estimatedAmount: mergedCalc.finalAmount,
+            hsnSac: mergedCalc.hsnSac,
+            grossAmount: mergedCalc.grossAmount,
+            discountEnabled: mergedCalc.discountEnabled,
+            discountType: mergedCalc.discountType,
+            discountValue: mergedCalc.discountValue,
+            discountAmount: mergedCalc.discountAmount,
+            taxableAmount: mergedCalc.taxableAmount,
+            gstEnabled: mergedCalc.gstEnabled,
+            gstPercent: mergedCalc.gstPercent,
+            supplyType: poSupplyType,
+            cgstPercent: mergedCalc.cgstPercent,
+            sgstPercent: mergedCalc.sgstPercent,
+            igstPercent: mergedCalc.igstPercent,
+            cgstAmount: mergedCalc.cgstAmount,
+            sgstAmount: mergedCalc.sgstAmount,
+            igstAmount: mergedCalc.igstAmount,
+            gstAmount: mergedCalc.gstAmount,
+            finalAmount: mergedCalc.finalAmount,
             missingQty:
               currentStatus === 'PARTIALLY_RECEIVED'
                 ? round2(Math.max(0, newOrderedQty - prevReceived))
@@ -576,7 +810,25 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
             orderedQty: addItem.orderedQty,
             recommendedQuantity: addItem.orderedQty,
             estimatedRate: addItem.estimatedRate,
-            estimatedAmount: addedAmount,
+            estimatedAmount: addedCalc.finalAmount,
+            hsnSac: addedCalc.hsnSac,
+            grossAmount: addedCalc.grossAmount,
+            discountEnabled: addedCalc.discountEnabled,
+            discountType: addedCalc.discountType,
+            discountValue: addedCalc.discountValue,
+            discountAmount: addedCalc.discountAmount,
+            taxableAmount: addedCalc.taxableAmount,
+            gstEnabled: addedCalc.gstEnabled,
+            gstPercent: addedCalc.gstPercent,
+            supplyType: poSupplyType,
+            cgstPercent: addedCalc.cgstPercent,
+            sgstPercent: addedCalc.sgstPercent,
+            igstPercent: addedCalc.igstPercent,
+            cgstAmount: addedCalc.cgstAmount,
+            sgstAmount: addedCalc.sgstAmount,
+            igstAmount: addedCalc.igstAmount,
+            gstAmount: addedCalc.gstAmount,
+            finalAmount: addedCalc.finalAmount,
             receivedQty: 0,
             previouslyReceivedQty: 0,
             missingQty: currentStatus === 'PARTIALLY_RECEIVED' ? addItem.orderedQty : 0,
@@ -592,13 +844,40 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         }
       }
 
-      const recalculatedEstimatedTotal = round2(
-        existingItems.reduce((sum, row) => {
-          const qty = Number(row.orderedQty ?? row.recommendedQuantity ?? 0);
-          const rate = Number(row.estimatedRate ?? 0);
-          return sum + qty * rate;
-        }, 0)
+      const computedPoLines = existingItems.map((row) =>
+        resolveLegacySafeLineTaxDiscount(
+          {
+            orderedQty: Number(row.orderedQty ?? row.recommendedQuantity ?? 0),
+            estimatedRate: Number(row.estimatedRate ?? 0),
+            estimatedAmount: row.estimatedAmount,
+            grossAmount: row.grossAmount,
+            discountEnabled: row.discountEnabled,
+            discountType: row.discountType,
+            discountValue: row.discountValue,
+            discountAmount: row.discountAmount,
+            taxableAmount: row.taxableAmount,
+            gstEnabled: row.gstEnabled,
+            gstPercent: row.gstPercent,
+            cgstPercent: row.cgstPercent,
+            sgstPercent: row.sgstPercent,
+            igstPercent: row.igstPercent,
+            cgstAmount: row.cgstAmount,
+            sgstAmount: row.sgstAmount,
+            igstAmount: row.igstAmount,
+            gstAmount: row.gstAmount,
+            finalAmount: row.finalAmount,
+            hsnSac: row.hsnSac,
+            supplyType: poSupplyType,
+          },
+          poSupplyType
+        )
       );
+      const poTotals = computePurchaseDocumentTotals(computedPoLines, {
+        supplyType: poSupplyType,
+        roundOffMode: poRoundOffMode,
+        manualRoundOff: Number(existingPo.roundOff ?? 0),
+      });
+      const recalculatedEstimatedTotal = poTotals.finalTotal;
 
       const addedEstimatedAmount = round2(
         revisionAddedItems.reduce((sum, row) => sum + row.estimatedAmount, 0)
@@ -628,6 +907,17 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       const poPatch: Record<string, unknown> = {
         items: existingItems,
         itemCount: existingItems.length,
+        supplyType: poSupplyType,
+        totalQuantity: poTotals.totalQuantity,
+        grossSubtotal: poTotals.grossSubtotal,
+        totalDiscount: poTotals.totalDiscount,
+        taxableValue: poTotals.taxableValue,
+        cgstTotal: poTotals.cgstTotal,
+        sgstTotal: poTotals.sgstTotal,
+        igstTotal: poTotals.igstTotal,
+        totalGst: poTotals.totalGst,
+        roundOffMode: poTotals.roundOffMode,
+        roundOff: poTotals.roundOff,
         estimatedTotal: recalculatedEstimatedTotal,
         totalEstimatedAmount: recalculatedEstimatedTotal,
         revisionHistory: updatedRevisionHistory,
@@ -681,7 +971,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
   async function handleDirectBillMutation(req: Request, res: Response) {
     try {
       const auth = await authenticateRequest(req);
-      if (!auth.ok) {
+      if (auth.ok === false) {
         return res.status(auth.status).json({ code: auth.code, error: auth.error });
       }
 
@@ -772,7 +1062,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
   router.post('/bill-corrections', async (req: Request, res: Response) => {
     try {
       const auth = await authenticateRequest(req);
-      if (!auth.ok) {
+      if (auth.ok === false) {
         return res.status(auth.status).json({ code: auth.code, error: auth.error });
       }
 
@@ -780,6 +1070,9 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         restaurantId,
         billId,
         correctedItems: rawCorrectedItems,
+        supplyType: rawSupplyType,
+        roundOffMode: rawRoundOffMode,
+        manualRoundOff,
         correctionReason: rawReason,
         confirmCorrection,
         idempotencyKey: rawIdempotencyKey,
@@ -912,40 +1205,110 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         ctx.member?.name || auth.user.displayName || auth.user.email || (actorRole === 'SUPER_ADMIN' ? 'STOQO Super Admin' : 'Owner')
       ).trim();
 
+      const correctionSupplyType: GstSupplyType = normalizeSupplyType(
+        rawSupplyType || latestCorrection?.supplyType || bill.supplyType
+      );
+      const correctionRoundOffMode: RoundOffMode = rawRoundOffMode
+        ? normalizeRoundOffMode(rawRoundOffMode)
+        : bill.roundOffMode
+        ? normalizeRoundOffMode(bill.roundOffMode)
+        : 'NONE';
+
+      const prevComputedLines = baselineItems.map((baseRow) =>
+        resolveLegacySafeLineTaxDiscount(baseRow, correctionSupplyType)
+      );
+      const prevDocTotals = computePurchaseDocumentTotals(prevComputedLines, {
+        supplyType: correctionSupplyType,
+        roundOffMode: bill.roundOffMode ? normalizeRoundOffMode(bill.roundOffMode) : 'NONE',
+        manualRoundOff: Number(latestCorrection?.correctedRoundOff ?? bill.roundOff ?? 0),
+      });
+
       const correctedItems: PurchaseItemRow[] = [];
+      const nextComputedLines = [];
       const itemDeltas: BillCorrectionItemDelta[] = [];
       let hasAnyChange = false;
 
       for (let i = 0; i < baselineItems.length; i++) {
         const baseRow = baselineItems[i];
+        const prevLine = prevComputedLines[i];
         const matchInput = incomingMap.get(baseRow.itemId) || (rawCorrectedItems[i] as CorrectionItemInput | undefined);
 
-        const prevQty = round2(Number(baseRow.quantity) || 0);
-        const prevRate = round2(Number(baseRow.rate ?? baseRow.purchaseRate ?? 0));
-        const prevAmount = round2(prevQty * prevRate);
+        const nextQty = matchInput ? round2(Number(matchInput.quantity)) : prevLine.quantity;
+        const nextRate = matchInput ? round2(Number(matchInput.rate)) : prevLine.rate;
+        const nextDiscountEnabled =
+          matchInput?.discountEnabled !== undefined
+            ? Boolean(matchInput.discountEnabled)
+            : prevLine.discountEnabled;
+        const nextDiscountType: DiscountType =
+          matchInput?.discountType !== undefined
+            ? normalizeDiscountType(matchInput.discountType)
+            : prevLine.discountType;
+        const nextDiscountValue =
+          matchInput?.discountValue !== undefined
+            ? Number(matchInput.discountValue)
+            : prevLine.discountValue;
+        const nextGstEnabled =
+          matchInput?.gstEnabled !== undefined
+            ? Boolean(matchInput.gstEnabled)
+            : prevLine.gstEnabled;
+        const nextGstPercent =
+          matchInput?.gstPercent !== undefined
+            ? Number(matchInput.gstPercent)
+            : prevLine.gstPercent;
+        const nextHsnSac =
+          matchInput?.hsnSac !== undefined
+            ? sanitizeHsnSac(matchInput.hsnSac)
+            : prevLine.hsnSac;
 
-        const nextQty = matchInput ? round2(Number(matchInput.quantity)) : prevQty;
-        const nextRate = matchInput ? round2(Number(matchInput.rate)) : prevRate;
-
-        if (!Number.isFinite(nextQty) || nextQty < 0) {
+        const lineValidation = validatePurchaseLineTaxDiscountInput(
+          {
+            quantity: nextQty,
+            rate: nextRate,
+            discountEnabled: nextDiscountEnabled,
+            discountType: nextDiscountType,
+            discountValue: nextDiscountValue,
+            gstEnabled: nextGstEnabled,
+            gstPercent: nextGstPercent,
+            hsnSac: nextHsnSac,
+            supplyType: correctionSupplyType,
+          },
+          baseRow.itemName
+        );
+        if (!lineValidation.valid) {
           return res.status(400).json({
-            code: 'INVALID_QUANTITY',
-            error: `Corrected quantity for "${baseRow.itemName}" must be 0 or greater.`,
+            code: 'INVALID_CORRECTION_LINE',
+            error: lineValidation.errors[0],
           });
         }
-        if (!Number.isFinite(nextRate) || nextRate < 0) {
-          return res.status(400).json({
-            code: 'INVALID_RATE',
-            error: `Corrected rate for "${baseRow.itemName}" must be 0 or greater.`,
-          });
-        }
 
-        const nextAmount = round2(nextQty * nextRate);
-        const quantityDelta = round2(nextQty - prevQty);
-        const rateDelta = round2(nextRate - prevRate);
-        const amountDelta = round2(nextAmount - prevAmount);
+        const nextLine = computePurchaseLineTaxDiscount({
+          quantity: nextQty,
+          rate: nextRate,
+          discountEnabled: nextDiscountEnabled,
+          discountType: nextDiscountType,
+          discountValue: nextDiscountValue,
+          gstEnabled: nextGstEnabled,
+          gstPercent: nextGstPercent,
+          hsnSac: nextHsnSac,
+          supplyType: correctionSupplyType,
+        });
+        nextComputedLines.push(nextLine);
 
-        if (quantityDelta !== 0 || rateDelta !== 0) {
+        const quantityDelta = roundCurrency(nextLine.quantity - prevLine.quantity);
+        const rateDelta = roundCurrency(nextLine.rate - prevLine.rate);
+        const amountDelta = roundCurrency(nextLine.finalAmount - prevLine.finalAmount);
+
+        if (
+          quantityDelta !== 0 ||
+          rateDelta !== 0 ||
+          amountDelta !== 0 ||
+          nextLine.discountEnabled !== prevLine.discountEnabled ||
+          nextLine.discountType !== prevLine.discountType ||
+          nextLine.discountValue !== prevLine.discountValue ||
+          nextLine.gstEnabled !== prevLine.gstEnabled ||
+          nextLine.gstPercent !== prevLine.gstPercent ||
+          nextLine.hsnSac !== prevLine.hsnSac
+        ) {
           hasAnyChange = true;
         }
 
@@ -956,11 +1319,32 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
 
         correctedItems.push({
           ...baseRow,
-          quantity: nextQty,
-          rate: nextRate,
-          purchaseRate: nextRate,
-          total: nextAmount,
-          amount: nextAmount,
+          quantity: nextLine.quantity,
+          rate: nextLine.rate,
+          purchaseRate: nextLine.rate,
+          taxPercent: nextLine.gstPercent,
+          taxAmount: nextLine.gstAmount,
+          total: nextLine.finalAmount,
+          amount: nextLine.finalAmount,
+          hsnSac: nextLine.hsnSac,
+          grossAmount: nextLine.grossAmount,
+          discountEnabled: nextLine.discountEnabled,
+          discountType: nextLine.discountType,
+          discountValue: nextLine.discountValue,
+          discountAmount: nextLine.discountAmount,
+          taxableAmount: nextLine.taxableAmount,
+          gstEnabled: nextLine.gstEnabled,
+          gstPercent: nextLine.gstPercent,
+          supplyType: correctionSupplyType,
+          cgstPercent: nextLine.cgstPercent,
+          sgstPercent: nextLine.sgstPercent,
+          igstPercent: nextLine.igstPercent,
+          cgstAmount: nextLine.cgstAmount,
+          sgstAmount: nextLine.sgstAmount,
+          igstAmount: nextLine.igstAmount,
+          gstAmount: nextLine.gstAmount,
+          finalAmount: nextLine.finalAmount,
+          effectiveUnitCost: nextLine.effectiveUnitCost,
           stockTreatment,
         });
 
@@ -970,38 +1354,61 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
           unit: baseRow.unit,
           stockTreatment,
           isCustomItem: Boolean(baseRow.isCustomItem),
-          previousQuantity: prevQty,
-          correctedQuantity: nextQty,
+          previousQuantity: prevLine.quantity,
+          correctedQuantity: nextLine.quantity,
           quantityDelta,
-          previousRate: prevRate,
-          correctedRate: nextRate,
+          previousRate: prevLine.rate,
+          correctedRate: nextLine.rate,
           rateDelta,
-          previousAmount: prevAmount,
-          correctedAmount: nextAmount,
+          previousAmount: prevLine.finalAmount,
+          correctedAmount: nextLine.finalAmount,
           amountDelta,
+          previousDiscountEnabled: prevLine.discountEnabled,
+          correctedDiscountEnabled: nextLine.discountEnabled,
+          previousDiscountType: prevLine.discountType,
+          correctedDiscountType: nextLine.discountType,
+          previousDiscountValue: prevLine.discountValue,
+          correctedDiscountValue: nextLine.discountValue,
+          previousDiscountAmount: prevLine.discountAmount,
+          correctedDiscountAmount: nextLine.discountAmount,
+          previousGstEnabled: prevLine.gstEnabled,
+          correctedGstEnabled: nextLine.gstEnabled,
+          previousGstPercent: prevLine.gstPercent,
+          correctedGstPercent: nextLine.gstPercent,
+          previousGstAmount: prevLine.gstAmount,
+          correctedGstAmount: nextLine.gstAmount,
+          previousTaxableAmount: prevLine.taxableAmount,
+          correctedTaxableAmount: nextLine.taxableAmount,
+          hsnSac: nextLine.hsnSac,
           stockAdjusted: false,
         });
       }
 
-      if (!hasAnyChange) {
+      const nextDocTotals = computePurchaseDocumentTotals(nextComputedLines, {
+        supplyType: correctionSupplyType,
+        roundOffMode: correctionRoundOffMode,
+        manualRoundOff: Number(manualRoundOff ?? prevDocTotals.roundOff ?? 0),
+      });
+
+      if (!hasAnyChange && roundCurrency(nextDocTotals.finalTotal - previousEffectiveAmount) === 0) {
         return res.status(400).json({
           code: 'NO_CHANGES_DETECTED',
-          error: 'No quantity or rate changes were detected. Modify at least one item before submitting a correction.',
+          error: 'No quantity, rate, discount, GST, or round-off changes were detected. Modify at least one field before submitting a correction.',
         });
       }
 
-      const correctedAmount = round2(
-        correctedItems.reduce((sum, row) => sum + round2(Number(row.total) || 0), 0)
-      );
-      const differenceAmount = round2(correctedAmount - previousEffectiveAmount);
+      const correctedAmount = nextDocTotals.finalTotal;
+      const differenceAmount = roundCurrency(correctedAmount - previousEffectiveAmount);
 
       // Apply Stock & Costing Adjustments (idempotent deterministic stock transaction IDs)
       const stockAdjustmentTransactionIds: string[] = [];
       let anyStockAdjusted = false;
 
-      for (const delta of itemDeltas) {
+      for (let i = 0; i < itemDeltas.length; i++) {
+        const delta = itemDeltas[i];
+        const nextLine = nextComputedLines[i];
         if (delta.stockTreatment === 'BILL_RECORD_ONLY' || delta.isCustomItem) continue;
-        if (delta.quantityDelta === 0 && delta.rateDelta === 0) continue;
+        if (delta.quantityDelta === 0 && delta.amountDelta === 0) continue;
 
         const itemPath = `restaurants/${restaurantId}/items/${delta.itemId}`;
         const itemDoc = (await auth.db.getDocument(itemPath)) as Item | null;
@@ -1010,6 +1417,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         const currentStock = getAuthoritativeAvailableStock(itemDoc);
         const currentAvgRate = getAuthoritativeAverageRate(itemDoc) || delta.previousRate;
         const newStock = round2(Math.max(0, currentStock + delta.quantityDelta));
+        const effectiveCorrectedUnitCost = nextLine.effectiveUnitCost;
 
         // Recalculate valuation using existing WAC methodology without modifying calculateWeightedAverageCost or currentItemRate
         let updatedAverageRate = currentAvgRate;
@@ -1018,10 +1426,10 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
             currentStock,
             currentAvgRate,
             delta.quantityDelta,
-            delta.correctedRate
+            effectiveCorrectedUnitCost
           );
-        } else if (delta.quantityDelta === 0 && delta.rateDelta !== 0 && currentStock > 0) {
-          // Pure rate correction on already-received quantity: adjust total inventory valuation by the corrected cost delta
+        } else if (delta.quantityDelta === 0 && delta.amountDelta !== 0 && currentStock > 0) {
+          // Pure rate/discount/GST cost correction on already-received quantity
           const currentValue = currentStock * currentAvgRate;
           const adjustedValue = Math.max(0, currentValue + delta.amountDelta);
           updatedAverageRate = round2(adjustedValue / currentStock);
@@ -1037,8 +1445,8 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
             averageStockRate: updatedAverageRate,
             updatedAt: nowIso,
           };
-          if (delta.rateDelta !== 0 && delta.correctedRate > 0) {
-            itemPatch.lastPurchaseRate = delta.correctedRate;
+          if ((delta.rateDelta !== 0 || delta.amountDelta !== 0) && effectiveCorrectedUnitCost > 0) {
+            itemPatch.lastPurchaseRate = effectiveCorrectedUnitCost;
           }
           await auth.db.setDocument(itemPath, itemPatch, true);
 
@@ -1051,7 +1459,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
             quantity: delta.quantityDelta,
             previousStock: currentStock,
             newStock,
-            rate: delta.correctedRate,
+            rate: effectiveCorrectedUnitCost,
             value: round2(delta.amountDelta),
             actorUid: auth.user.uid,
             actorName,
@@ -1113,6 +1521,15 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         previousAmount: previousEffectiveAmount,
         correctedAmount,
         differenceAmount,
+        supplyType: correctionSupplyType,
+        previousTaxableValue: prevDocTotals.taxableValue,
+        correctedTaxableValue: nextDocTotals.taxableValue,
+        previousTotalDiscount: prevDocTotals.totalDiscount,
+        correctedTotalDiscount: nextDocTotals.totalDiscount,
+        previousTotalGst: prevDocTotals.totalGst,
+        correctedTotalGst: nextDocTotals.totalGst,
+        previousRoundOff: prevDocTotals.roundOff,
+        correctedRoundOff: nextDocTotals.roundOff,
         stockAdjusted: anyStockAdjusted,
         stockAdjustmentTransactionIds,
         vendorBalanceAdjusted,

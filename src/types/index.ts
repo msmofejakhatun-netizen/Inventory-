@@ -188,6 +188,11 @@ export type PurchaseStockTreatment = 'ADD_TO_INVENTORY' | 'BILL_RECORD_ONLY';
 
 export type PurchaseBillSource = 'PURCHASE_ORDER' | 'PURCHASE_INWARD';
 
+export type GstSupplyType = 'INTRA_STATE' | 'INTER_STATE';
+export type DiscountType = 'PERCENT' | 'FIXED';
+export type RoundOffMode = 'AUTO' | 'MANUAL' | 'NONE';
+export type ReceiveInvoicePricingMode = 'USE_PO_VALUES' | 'ACTUAL_SUPPLIER_INVOICE';
+
 export interface PurchaseItemRow {
   itemId: string;
   itemName: string;
@@ -196,11 +201,37 @@ export interface PurchaseItemRow {
   quantity: number;
   rate: number;
   purchaseRate?: number;
-  /** @deprecated Tax system removed from new purchases; retained optional for historical record compatibility. */
   taxPercent?: number;
   taxAmount?: number;
   total: number;
   amount?: number;
+  // Unified Item-Wise GST & Discount Fields
+  hsnSac?: string;
+  grossAmount?: number;
+  discountEnabled?: boolean;
+  discountType?: DiscountType;
+  discountValue?: number;
+  discountAmount?: number;
+  taxableAmount?: number;
+  gstEnabled?: boolean;
+  gstPercent?: number;
+  supplyType?: GstSupplyType;
+  cgstPercent?: number;
+  sgstPercent?: number;
+  igstPercent?: number;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  igstAmount?: number;
+  gstAmount?: number;
+  finalAmount?: number;
+  effectiveUnitCost?: number;
+  // PO comparison snapshot when received from a PO
+  poOrderedQty?: number;
+  poEstimatedRate?: number;
+  poEstimatedAmount?: number;
+  poDiscountAmount?: number;
+  poGstPercent?: number;
+  poGstAmount?: number;
   stockTreatment?: PurchaseStockTreatment;
   isCustomItem?: boolean;
   previousRate: number;
@@ -224,9 +255,25 @@ export interface Purchase {
   vendorName: string;
   totalAmount: number;
   subtotalAmount?: number;
-  /** @deprecated Tax system removed from new purchases; retained optional for historical record compatibility. */
+  // Unified GST, Discount & Round-Off Summary (historical snapshot)
+  supplyType?: GstSupplyType;
+  totalQuantity?: number;
+  grossSubtotal?: number;
+  totalDiscount?: number;
+  taxableValue?: number;
+  cgstTotal?: number;
+  sgstTotal?: number;
+  igstTotal?: number;
+  totalGst?: number;
   taxAmount?: number;
+  roundOffMode?: RoundOffMode;
+  roundOff?: number;
   netAmount: number;
+  // PO vs Actual Supplier Invoice Reconciliation
+  invoicePricingMode?: ReceiveInvoicePricingMode;
+  poEstimatedTotal?: number;
+  vendorEnteredInvoiceTotal?: number;
+  poVsActualDifference?: number;
   paidAmount?: number;
   remainingAmount?: number;
   paymentStatus: PurchasePaymentStatus;
@@ -279,6 +326,23 @@ export interface BillCorrectionItemDelta {
   previousAmount: number;
   correctedAmount: number;
   amountDelta: number;
+  previousDiscountEnabled?: boolean;
+  correctedDiscountEnabled?: boolean;
+  previousDiscountType?: DiscountType;
+  correctedDiscountType?: DiscountType;
+  previousDiscountValue?: number;
+  correctedDiscountValue?: number;
+  previousDiscountAmount?: number;
+  correctedDiscountAmount?: number;
+  previousGstEnabled?: boolean;
+  correctedGstEnabled?: boolean;
+  previousGstPercent?: number;
+  correctedGstPercent?: number;
+  previousGstAmount?: number;
+  correctedGstAmount?: number;
+  previousTaxableAmount?: number;
+  correctedTaxableAmount?: number;
+  hsnSac?: string;
   stockAdjusted: boolean;
   previousItemStock?: number;
   newItemStock?: number;
@@ -300,6 +364,15 @@ export interface BillCorrectionRecord {
   previousAmount: number;
   correctedAmount: number;
   differenceAmount: number;
+  supplyType?: GstSupplyType;
+  previousTaxableValue?: number;
+  correctedTaxableValue?: number;
+  previousTotalDiscount?: number;
+  correctedTotalDiscount?: number;
+  previousTotalGst?: number;
+  correctedTotalGst?: number;
+  previousRoundOff?: number;
+  correctedRoundOff?: number;
   stockAdjusted: boolean;
   stockAdjustmentTransactionIds: string[];
   vendorBalanceAdjusted: boolean;
@@ -519,12 +592,44 @@ export interface PurchaseOrderItem {
   orderedQty: number;
   recommendedQuantity?: number; // legacy support
   estimatedRate: number;
-  estimatedAmount: number;
+  estimatedAmount: number; // Final estimated line amount (after PO discount + PO GST)
+  // PO-level Estimated Item-Wise GST & Discount Fields (NEVER silently overwritten on Receive)
+  hsnSac?: string;
+  grossAmount?: number;
+  discountEnabled?: boolean;
+  discountType?: DiscountType;
+  discountValue?: number;
+  discountAmount?: number;
+  taxableAmount?: number;
+  gstEnabled?: boolean;
+  gstPercent?: number;
+  supplyType?: GstSupplyType;
+  cgstPercent?: number;
+  sgstPercent?: number;
+  igstPercent?: number;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  igstAmount?: number;
+  gstAmount?: number;
+  finalAmount?: number;
   reason?: string;
   receivedQty?: number;
   missingQty?: number;
   actualRate?: number;
   actualAmount?: number;
+  // Separate Actual Supplier Invoice fields captured during Receive Order
+  actualDiscountEnabled?: boolean;
+  actualDiscountType?: DiscountType;
+  actualDiscountValue?: number;
+  actualDiscountAmount?: number;
+  actualTaxableAmount?: number;
+  actualGstEnabled?: boolean;
+  actualGstPercent?: number;
+  actualCgstAmount?: number;
+  actualSgstAmount?: number;
+  actualIgstAmount?: number;
+  actualGstAmount?: number;
+  actualHsnSac?: string;
   previouslyReceivedQty?: number;
   itemStatus?: 'RECEIVED' | 'PARTIALLY_RECEIVED' | 'MISSING';
   isAddedAfterCreation?: boolean;
@@ -552,6 +657,15 @@ export interface PurchaseOrderRevisionEntry {
     orderedQty: number;
     estimatedRate: number;
     estimatedAmount: number;
+    hsnSac?: string;
+    discountEnabled?: boolean;
+    discountType?: DiscountType;
+    discountValue?: number;
+    discountAmount?: number;
+    taxableAmount?: number;
+    gstEnabled?: boolean;
+    gstPercent?: number;
+    gstAmount?: number;
     isCustomItem?: boolean;
   }>;
   note?: string;
@@ -568,6 +682,18 @@ export interface PurchaseOrderReceivingEntry {
   itemsReceivedCount: number;
   receivedAmount: number;
   vendorInvoiceTotal: number;
+  supplyType?: GstSupplyType;
+  invoicePricingMode?: ReceiveInvoicePricingMode;
+  grossSubtotal?: number;
+  totalDiscount?: number;
+  taxableValue?: number;
+  cgstTotal?: number;
+  sgstTotal?: number;
+  igstTotal?: number;
+  totalGst?: number;
+  roundOff?: number;
+  poEstimatedTotal?: number;
+  poVsActualDifference?: number;
   poStatusAfter: PurchaseOrderStatus;
   receiveSubmissionId?: string;
 }
@@ -583,6 +709,18 @@ export interface PurchaseOrder {
   itemCount?: number;
   totalEstimatedAmount?: number; // legacy support
   estimatedTotal: number;
+  // PO Estimated GST, Discount & Round-Off Totals
+  supplyType?: GstSupplyType;
+  totalQuantity?: number;
+  grossSubtotal?: number;
+  totalDiscount?: number;
+  taxableValue?: number;
+  cgstTotal?: number;
+  sgstTotal?: number;
+  igstTotal?: number;
+  totalGst?: number;
+  roundOffMode?: RoundOffMode;
+  roundOff?: number;
   actualReceivedTotal?: number;
   sentAt?: string;
   sentByUid?: string;

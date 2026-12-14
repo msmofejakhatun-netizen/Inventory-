@@ -15,6 +15,15 @@ import type { Item, PurchaseOrder, Vendor } from '../../types';
 import { getAuthoritativeAvailableStock, getAuthoritativeAverageRate } from '../../services/calculations';
 import { addItemsToPurchaseOrderApi } from '../../services/procurementService';
 import { createPurchaseOrder } from '../../services/restaurantService';
+import {
+  computePurchaseLineTaxDiscount,
+  type DiscountType,
+  type GstSupplyType,
+} from '../../utils/purchaseTaxDiscount';
+import {
+  ItemTaxDiscountControls,
+  type ItemTaxDiscountControlValues,
+} from './ItemTaxDiscountEditor';
 
 interface AddMorePoItemsModalProps {
   restaurantId: string;
@@ -35,6 +44,12 @@ interface SelectedCatalogItem {
   item: Item;
   orderedQty: number;
   estimatedRate: number;
+  discountEnabled: boolean;
+  discountType: DiscountType;
+  discountValue: number;
+  gstEnabled: boolean;
+  gstPercent: number;
+  hsnSac: string;
 }
 
 interface CustomDraftItem {
@@ -43,6 +58,12 @@ interface CustomDraftItem {
   unit: string;
   orderedQty: number;
   estimatedRate: number;
+  discountEnabled: boolean;
+  discountType: DiscountType;
+  discountValue: number;
+  gstEnabled: boolean;
+  gstPercent: number;
+  hsnSac: string;
 }
 
 export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
@@ -63,12 +84,23 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
   const [customUnit, setCustomUnit] = useState('Kg');
   const [customQty, setCustomQty] = useState('');
   const [customRate, setCustomRate] = useState('');
+  const [customTaxDisc, setCustomTaxDisc] = useState<ItemTaxDiscountControlValues>({
+    discountEnabled: false,
+    discountType: 'PERCENT',
+    discountValue: 0,
+    gstEnabled: false,
+    gstPercent: 0,
+    hsnSac: '',
+  });
 
   const [createSeparatePosForDifferentVendors, setCreateSeparatePosForDifferentVendors] = useState(true);
   const [confirmPartialAddition, setConfirmPartialAddition] = useState(false);
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const poSupplyType: GstSupplyType =
+    po.supplyType === 'INTER_STATE' ? 'INTER_STATE' : 'INTRA_STATE';
 
   const vendorById = useMemo(() => {
     const map = new Map<string, Vendor>();
@@ -121,6 +153,12 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
           item,
           orderedQty: 1,
           estimatedRate: Number(defaultRate.toFixed(2)),
+          discountEnabled: false,
+          discountType: 'PERCENT',
+          discountValue: 0,
+          gstEnabled: false,
+          gstPercent: 0,
+          hsnSac: '',
         },
       };
     });
@@ -156,6 +194,23 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
     });
   };
 
+  const updateSelectedTaxDiscount = (
+    itemId: string,
+    patch: Partial<ItemTaxDiscountControlValues>
+  ) => {
+    setSelectedMap((prev) => {
+      const entry = prev[itemId];
+      if (!entry) return prev;
+      return {
+        ...prev,
+        [itemId]: {
+          ...entry,
+          ...patch,
+        },
+      };
+    });
+  };
+
   const handleAddCustomRow = () => {
     setErrorMsg(null);
     const name = customName.trim();
@@ -184,11 +239,25 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
         unit,
         orderedQty: Number(qty.toFixed(2)),
         estimatedRate: Number(rate.toFixed(2)),
+        discountEnabled: customTaxDisc.discountEnabled,
+        discountType: customTaxDisc.discountType,
+        discountValue: customTaxDisc.discountValue,
+        gstEnabled: customTaxDisc.gstEnabled,
+        gstPercent: customTaxDisc.gstPercent,
+        hsnSac: customTaxDisc.hsnSac,
       },
     ]);
     setCustomName('');
     setCustomQty('');
     setCustomRate('');
+    setCustomTaxDisc({
+      discountEnabled: false,
+      discountType: 'PERCENT',
+      discountValue: 0,
+      gstEnabled: false,
+      gstPercent: 0,
+      hsnSac: '',
+    });
     setShowCustomForm(false);
   };
 
@@ -200,7 +269,7 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
       { vendorId: string; vendorName: string; vendorPhone: string; entries: SelectedCatalogItem[] }
     >();
 
-    Object.values(selectedMap).forEach((entry) => {
+    (Object.values(selectedMap) as SelectedCatalogItem[]).forEach((entry) => {
       const primaryVendorId = (entry.item.primaryVendorId || '').trim();
       if (!primaryVendorId || primaryVendorId === po.vendorId) {
         same.push(entry);
@@ -228,15 +297,39 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
   const currentPoItemsCount = sameVendorCatalogItems.length + customItems.length;
   const currentPoAddedEstimate = useMemo(() => {
     const catalogSum = sameVendorCatalogItems.reduce(
-      (sum, entry) => sum + entry.orderedQty * entry.estimatedRate,
+      (sum, entry) =>
+        sum +
+        computePurchaseLineTaxDiscount({
+          quantity: entry.orderedQty,
+          rate: entry.estimatedRate,
+          supplyType: poSupplyType,
+          discountEnabled: entry.discountEnabled,
+          discountType: entry.discountType,
+          discountValue: entry.discountValue,
+          gstEnabled: entry.gstEnabled,
+          gstPercent: entry.gstPercent,
+          hsnSac: entry.hsnSac,
+        }).finalAmount,
       0
     );
     const customSum = customItems.reduce(
-      (sum, entry) => sum + entry.orderedQty * entry.estimatedRate,
+      (sum, entry) =>
+        sum +
+        computePurchaseLineTaxDiscount({
+          quantity: entry.orderedQty,
+          rate: entry.estimatedRate,
+          supplyType: poSupplyType,
+          discountEnabled: entry.discountEnabled,
+          discountType: entry.discountType,
+          discountValue: entry.discountValue,
+          gstEnabled: entry.gstEnabled,
+          gstPercent: entry.gstPercent,
+          hsnSac: entry.hsnSac,
+        }).finalAmount,
       0
     );
     return Number((catalogSum + customSum).toFixed(2));
-  }, [sameVendorCatalogItems, customItems]);
+  }, [sameVendorCatalogItems, customItems, poSupplyType]);
 
   const differentVendorItemsCount = useMemo(
     () => differentVendorGroups.reduce((sum, g) => sum + g.entries.length, 0),
@@ -297,6 +390,12 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
             primaryVendorId: entry.item.primaryVendorId || po.vendorId,
             category: entry.item.category,
             isCustomItem: false,
+            discountEnabled: entry.discountEnabled,
+            discountType: entry.discountType,
+            discountValue: entry.discountValue,
+            gstEnabled: entry.gstEnabled,
+            gstPercent: entry.gstPercent,
+            hsnSac: entry.hsnSac,
           })),
           ...customItems.map((c) => ({
             itemName: c.itemName,
@@ -304,6 +403,12 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
             orderedQty: c.orderedQty,
             estimatedRate: c.estimatedRate,
             isCustomItem: true,
+            discountEnabled: c.discountEnabled,
+            discountType: c.discountType,
+            discountValue: c.discountValue,
+            gstEnabled: c.gstEnabled,
+            gstPercent: c.gstPercent,
+            hsnSac: c.hsnSac,
           })),
         ];
 
@@ -319,9 +424,21 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
 
       // 2. Create separate PO(s) for different-vendor items if requested (never mixes vendors)
       if (createSeparatePosForDifferentVendors && differentVendorGroups.length > 0) {
-        for (const group of differentVendorGroups) {
+        for (let gIdx = 0; gIdx < differentVendorGroups.length; gIdx++) {
+          const group = differentVendorGroups[gIdx];
+          const sepPoNumber = `PO-${String((Date.now() + gIdx * 13) % 1000000).padStart(6, '0')}`;
           const newPoItems = group.entries.map((entry) => {
-            const amount = Number((entry.orderedQty * entry.estimatedRate).toFixed(2));
+            const line = computePurchaseLineTaxDiscount({
+              quantity: entry.orderedQty,
+              rate: entry.estimatedRate,
+              supplyType: poSupplyType,
+              discountEnabled: entry.discountEnabled,
+              discountType: entry.discountType,
+              discountValue: entry.discountValue,
+              gstEnabled: entry.gstEnabled,
+              gstPercent: entry.gstPercent,
+              hsnSac: entry.hsnSac,
+            });
             return {
               itemId: entry.item.id,
               itemName: entry.item.name,
@@ -329,22 +446,27 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
               orderedQty: entry.orderedQty,
               recommendedQuantity: entry.orderedQty,
               estimatedRate: entry.estimatedRate,
-              estimatedAmount: amount,
+              estimatedAmount: line.finalAmount,
+              discountEnabled: entry.discountEnabled,
+              discountType: entry.discountType,
+              discountValue: entry.discountValue,
+              gstEnabled: entry.gstEnabled,
+              gstPercent: entry.gstPercent,
+              hsnSac: entry.hsnSac,
             };
           });
-          const totalEst = Number(
-            newPoItems.reduce((sum, it) => sum + it.estimatedAmount, 0).toFixed(2)
-          );
-          const created = await createPurchaseOrder(restaurantId, {
+          await createPurchaseOrder(restaurantId, {
+            poNumber: sepPoNumber,
             vendorId: group.vendorId,
             vendorName: group.vendorName,
             vendorPhone: group.vendorPhone,
             items: newPoItems,
-            estimatedTotal: totalEst,
+            supplyType: poSupplyType,
+            roundOffMode: po.roundOffMode || 'AUTO',
             actorUid: userUid,
             actorName: userName,
           });
-          createdSeparatePoNumbers.push(`${created.poNumber} (${group.vendorName})`);
+          createdSeparatePoNumbers.push(`${sepPoNumber} (${group.vendorName})`);
         }
       }
 
@@ -516,6 +638,18 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
                   />
                 </div>
               </div>
+              <ItemTaxDiscountControls
+                idPrefix="add-po-custom"
+                supplyType={poSupplyType}
+                values={customTaxDisc}
+                computed={computePurchaseLineTaxDiscount({
+                  quantity: parseFloat(customQty) || 0,
+                  unitRate: parseFloat(customRate) || 0,
+                  supplyType: poSupplyType,
+                  ...customTaxDisc,
+                })}
+                onChange={(patch) => setCustomTaxDisc((prev) => ({ ...prev, ...patch }))}
+              />
               <div className="flex justify-end">
                 <button
                   type="button"
@@ -619,44 +753,73 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
                         </button>
                       </div>
 
-                      {isSelected && selected && (
-                        <div className="mt-2.5 pl-7 grid grid-cols-3 gap-2 items-end">
-                          <div>
-                            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
-                              Add Qty ({item.unit})
-                            </label>
-                            <input
-                              type="number"
-                              min="0.01"
-                              step="any"
-                              value={selected.orderedQty || ''}
-                              onChange={(e) => updateSelectedQty(item.id, e.target.value)}
-                              className="w-full px-2.5 py-1.5 text-sm font-bold border border-indigo-300 rounded-lg bg-white"
+                      {isSelected && selected && (() => {
+                        const selComputed = computePurchaseLineTaxDiscount({
+                          quantity: selected.orderedQty,
+                          rate: selected.estimatedRate,
+                          supplyType: poSupplyType,
+                          discountEnabled: selected.discountEnabled,
+                          discountType: selected.discountType,
+                          discountValue: selected.discountValue,
+                          gstEnabled: selected.gstEnabled,
+                          gstPercent: selected.gstPercent,
+                          hsnSac: selected.hsnSac,
+                        });
+                        return (
+                          <div className="mt-2.5 pl-7 space-y-2">
+                            <div className="grid grid-cols-3 gap-2 items-end">
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                                  Add Qty ({item.unit})
+                                </label>
+                                <input
+                                  type="number"
+                                  min="0.01"
+                                  step="any"
+                                  value={selected.orderedQty || ''}
+                                  onChange={(e) => updateSelectedQty(item.id, e.target.value)}
+                                  className="w-full px-2.5 py-1.5 text-sm font-bold border border-indigo-300 rounded-lg bg-white"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                                  Est. Rate (₹)
+                                </label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="any"
+                                  value={selected.estimatedRate}
+                                  onChange={(e) => updateSelectedRate(item.id, e.target.value)}
+                                  className="w-full px-2.5 py-1.5 text-sm font-semibold border border-slate-300 rounded-lg bg-white"
+                                />
+                              </div>
+                              <div className="text-right pb-1.5">
+                                <span className="block text-[10px] font-bold text-slate-500 uppercase">
+                                  Est. Final
+                                </span>
+                                <span className="text-sm font-bold text-slate-900">
+                                  ₹{selComputed.finalAmount.toFixed(2)}
+                                </span>
+                              </div>
+                            </div>
+                            <ItemTaxDiscountControls
+                              idPrefix={`add-more-${item.id}`}
+                              supplyType={poSupplyType}
+                              values={{
+                                discountEnabled: selected.discountEnabled,
+                                discountType: selected.discountType,
+                                discountValue: selected.discountValue,
+                                gstEnabled: selected.gstEnabled,
+                                gstPercent: selected.gstPercent,
+                                hsnSac: selected.hsnSac,
+                              }}
+                              computed={selComputed}
+                              onChange={(patch) => updateSelectedTaxDiscount(item.id, patch)}
                             />
                           </div>
-                          <div>
-                            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
-                              Est. Rate (₹)
-                            </label>
-                            <input
-                              type="number"
-                              min="0"
-                              step="any"
-                              value={selected.estimatedRate}
-                              onChange={(e) => updateSelectedRate(item.id, e.target.value)}
-                              className="w-full px-2.5 py-1.5 text-sm font-semibold border border-slate-300 rounded-lg bg-white"
-                            />
-                          </div>
-                          <div className="text-right pb-1.5">
-                            <span className="block text-[10px] font-bold text-slate-500 uppercase">
-                              Est. Amount
-                            </span>
-                            <span className="text-sm font-bold text-slate-900">
-                              ₹{(selected.orderedQty * selected.estimatedRate).toFixed(2)}
-                            </span>
-                          </div>
-                        </div>
-                      )}
+                        );
+                      })()}
                     </div>
                   );
                 })
@@ -670,32 +833,48 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
               <p className="text-xs font-bold text-indigo-900">
                 Custom Items to Add to {po.poNumber} ({customItems.length})
               </p>
-              {customItems.map((c) => (
-                <div
-                  key={c.tempId}
-                  className="flex items-center justify-between gap-2 bg-white px-3 py-2 rounded-lg border border-indigo-100 text-xs"
-                >
-                  <div>
-                    <span className="font-bold text-slate-900">{c.itemName}</span>
-                    <span className="ml-2 text-slate-500">
-                      {c.orderedQty} {c.unit} × ₹{c.estimatedRate.toFixed(2)} ={' '}
-                      <strong className="text-slate-800">
-                        ₹{(c.orderedQty * c.estimatedRate).toFixed(2)}
-                      </strong>
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setCustomItems((prev) => prev.filter((item) => item.tempId !== c.tempId))
-                    }
-                    className="p-1 text-rose-500 hover:text-rose-700"
-                    title="Remove custom item"
+              {customItems.map((c) => {
+                const cComputed = computePurchaseLineTaxDiscount({
+                  quantity: c.orderedQty,
+                  rate: c.estimatedRate,
+                  supplyType: poSupplyType,
+                  discountEnabled: c.discountEnabled,
+                  discountType: c.discountType,
+                  discountValue: c.discountValue,
+                  gstEnabled: c.gstEnabled,
+                  gstPercent: c.gstPercent,
+                  hsnSac: c.hsnSac,
+                });
+                return (
+                  <div
+                    key={c.tempId}
+                    className="flex items-center justify-between gap-2 bg-white px-3 py-2 rounded-lg border border-indigo-100 text-xs"
                   >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              ))}
+                    <div>
+                      <span className="font-bold text-slate-900">{c.itemName}</span>
+                      <span className="ml-2 text-slate-500">
+                        {c.orderedQty} {c.unit} × ₹{c.estimatedRate.toFixed(2)}
+                        {cComputed.discountAmount > 0 && ` (-₹${cComputed.discountAmount.toFixed(2)})`}
+                        {cComputed.gstAmount > 0 && ` (+${cComputed.gstPercent}% GST)`}
+                        {' = '}
+                        <strong className="text-slate-800">
+                          ₹{cComputed.finalAmount.toFixed(2)}
+                        </strong>
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCustomItems((prev) => prev.filter((item) => item.tempId !== c.tempId))
+                      }
+                      className="p-1 text-rose-500 hover:text-rose-700"
+                      title="Remove custom item"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
 

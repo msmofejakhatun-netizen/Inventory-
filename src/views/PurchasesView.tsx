@@ -56,6 +56,21 @@ import {
   resolveBillSource,
 } from '../utils/billRecords';
 import { getLocalDateKey, isValidCalendarDateKey } from '../utils/issueManagement';
+import { validatePurchaseCalculationsApi } from '../services/procurementService';
+import {
+  computePurchaseDocumentTotals,
+  computePurchaseLineTaxDiscount,
+  resolveLegacySafeLineTaxDiscount,
+  type DiscountType,
+  type GstSupplyType,
+  type RoundOffMode,
+} from '../utils/purchaseTaxDiscount';
+import {
+  ItemTaxDiscountControls,
+  PurchaseTotalsSummaryCard,
+  SupplyTypeSelector,
+  type ItemTaxDiscountControlValues,
+} from '../components/purchaseOrders/ItemTaxDiscountEditor';
 
 interface InwardDraftRow {
   rowId: string;
@@ -68,6 +83,12 @@ interface InwardDraftRow {
   customName?: string;
   customUnit?: string;
   customCategory?: string;
+  discountEnabled: boolean;
+  discountType: DiscountType;
+  discountValue: number;
+  gstEnabled: boolean;
+  gstPercent: number;
+  hsnSac: string;
 }
 
 export const PurchasesView: React.FC = () => {
@@ -95,6 +116,9 @@ export const PurchasesView: React.FC = () => {
   const [billNumber, setBillNumber] = useState('');
   const [billDate, setBillDate] = useState(() => getLocalDateKey(new Date()));
   const [selectedVendorId, setSelectedVendorId] = useState('');
+  const [supplyType, setSupplyType] = useState<GstSupplyType>('INTRA_STATE');
+  const [roundOffMode, setRoundOffMode] = useState<RoundOffMode>('AUTO');
+  const [manualRoundOff, setManualRoundOff] = useState<number>(0);
   const [rows, setRows] = useState<InwardDraftRow[]>([]);
 
   // Explicit confirmation prompt before creating new inventory item(s) from custom rows
@@ -261,6 +285,9 @@ export const PurchasesView: React.FC = () => {
     setBillNumber('');
     setBillDate(getLocalDateKey(new Date(), activeRestaurant?.timezone));
     setSelectedVendorId(vendors[0]?.id || '');
+    setSupplyType('INTRA_STATE');
+    setRoundOffMode('AUTO');
+    setManualRoundOff(0);
     setRows([
       {
         rowId: createRowId(),
@@ -270,6 +297,12 @@ export const PurchasesView: React.FC = () => {
         isRateManuallyEdited: false,
         stockTreatment: 'ADD_TO_INVENTORY',
         isCustomItem: false,
+        discountEnabled: false,
+        discountType: 'PERCENT',
+        discountValue: 0,
+        gstEnabled: false,
+        gstPercent: 0,
+        hsnSac: '',
       },
     ]);
     setPendingNewInventoryConfirm({ isOpen: false, customRows: [] });
@@ -290,6 +323,12 @@ export const PurchasesView: React.FC = () => {
         isRateManuallyEdited: false,
         stockTreatment: 'ADD_TO_INVENTORY',
         isCustomItem: false,
+        discountEnabled: false,
+        discountType: 'PERCENT',
+        discountValue: 0,
+        gstEnabled: false,
+        gstPercent: 0,
+        hsnSac: '',
       },
     ]);
   }, [createRowId]);
@@ -308,6 +347,12 @@ export const PurchasesView: React.FC = () => {
         customName: '',
         customUnit: 'Pcs',
         customCategory: 'General',
+        discountEnabled: false,
+        discountType: 'PERCENT',
+        discountValue: 0,
+        gstEnabled: false,
+        gstPercent: 0,
+        hsnSac: '',
       },
     ]);
     setFormError(null);
@@ -329,6 +374,12 @@ export const PurchasesView: React.FC = () => {
                 customName: '',
                 customUnit: 'Pcs',
                 customCategory: 'General',
+                discountEnabled: false,
+                discountType: 'PERCENT',
+                discountValue: 0,
+                gstEnabled: false,
+                gstPercent: 0,
+                hsnSac: '',
               }
             : r
         );
@@ -419,15 +470,53 @@ export const PurchasesView: React.FC = () => {
     []
   );
 
-  // Process rows with AI Price Guard & Purchase Protection calculations (strictly for ADD_TO_INVENTORY inventory items)
+  const updateRowTaxDiscount = useCallback(
+    (rowId: string, patch: Partial<ItemTaxDiscountControlValues>) => {
+      setRows((prev) =>
+        prev.map((row) => (row.rowId === rowId ? { ...row, ...patch } : row))
+      );
+      setFormError(null);
+    },
+    []
+  );
+
+  const computedRowTaxDiscounts = useMemo(
+    () =>
+      rows.map((r) =>
+        computePurchaseLineTaxDiscount({
+          quantity: Number(r.quantity) || 0,
+          rate: Number(r.rate) || 0,
+          supplyType,
+          discountEnabled: r.discountEnabled,
+          discountType: r.discountType,
+          discountValue: r.discountValue,
+          gstEnabled: r.gstEnabled,
+          gstPercent: r.gstPercent,
+          hsnSac: r.hsnSac,
+        })
+      ),
+    [rows, supplyType]
+  );
+
+  // Process rows with Unified GST & Discount + AI Price Guard & Purchase Protection calculations
   const analyzedRows: PurchaseTransactionLineInput[] = useMemo(
     () =>
-      rows.map((r) => {
+      rows.map((r, idx) => {
         const currentRate = Number(r.rate) || 0;
         const qty = Number(r.quantity) || 0;
-        const lineTotal = Number((qty * currentRate).toFixed(2));
+        const computed = computedRowTaxDiscounts[idx];
+        const lineTotal = computed.finalAmount;
         const stockTreatment: PurchaseStockTreatment =
           r.stockTreatment === 'BILL_RECORD_ONLY' ? 'BILL_RECORD_ONLY' : 'ADD_TO_INVENTORY';
+
+        const taxDiscFields = {
+          hsnSac: computed.hsnSac,
+          discountEnabled: r.discountEnabled,
+          discountType: r.discountType,
+          discountValue: r.discountValue,
+          gstEnabled: r.gstEnabled,
+          gstPercent: r.gstPercent,
+        };
 
         if (r.isCustomItem) {
           return {
@@ -454,6 +543,7 @@ export const PurchasesView: React.FC = () => {
             currentStock: 0,
             targetStockDays: activeRestaurant?.defaultTargetDays || 5,
             isAboveTarget: false,
+            ...taxDiscFields,
           };
         }
 
@@ -490,9 +580,20 @@ export const PurchasesView: React.FC = () => {
           currentStock,
           targetStockDays: targetDays,
           isAboveTarget,
+          ...taxDiscFields,
         };
       }),
-    [rows, itemsById, activeRestaurant?.defaultTargetDays]
+    [rows, computedRowTaxDiscounts, itemsById, activeRestaurant?.defaultTargetDays]
+  );
+
+  const inwardTotals = useMemo(
+    () =>
+      computePurchaseDocumentTotals(computedRowTaxDiscounts, {
+        supplyType,
+        roundOffMode,
+        manualRoundOff,
+      }),
+    [computedRowTaxDiscounts, supplyType, roundOffMode, manualRoundOff]
   );
 
   const stockItemsSubtotal = Number(
@@ -507,8 +608,8 @@ export const PurchasesView: React.FC = () => {
       .reduce((sum, r) => sum + r.total, 0)
       .toFixed(2)
   );
-  const totalAmount = Number((stockItemsSubtotal + nonStockItemsSubtotal).toFixed(2));
-  const grandTotal = totalAmount;
+  const totalAmount = inwardTotals.taxableValue;
+  const grandTotal = inwardTotals.finalTotal;
 
   // Determine if any ADD_TO_INVENTORY item triggers the Purchase Protection safeguard
   const hasAboveTargetItems = analyzedRows.some(
@@ -653,6 +754,27 @@ export const PurchasesView: React.FC = () => {
     try {
       setSubmitting(true);
       setFormError(null);
+
+      // Authoritative backend calculation validation before Firestore commit
+      await validatePurchaseCalculationsApi({
+        restaurantId: activeRestaurantId,
+        supplyType,
+        roundOffMode,
+        manualRoundOff,
+        items: analyzedRows.map((row) => ({
+          itemId: row.itemId,
+          itemName: row.itemName,
+          quantity: row.quantity,
+          rate: row.rate,
+          discountEnabled: row.discountEnabled,
+          discountType: row.discountType,
+          discountValue: row.discountValue,
+          gstEnabled: row.gstEnabled,
+          gstPercent: row.gstPercent,
+          hsnSac: row.hsnSac,
+        })),
+      });
+
       await executePurchaseTransaction(
         activeRestaurantId,
         {
@@ -663,6 +785,9 @@ export const PurchasesView: React.FC = () => {
           totalAmount: grandTotal,
           netAmount: grandTotal,
           paymentStatus: 'unpaid',
+          supplyType,
+          roundOffMode,
+          manualRoundOff,
           isOverride,
           overrideReason: isOverride ? overrideReason.trim() : undefined,
           items: analyzedRows,
@@ -1169,13 +1294,19 @@ export const PurchasesView: React.FC = () => {
           {/* Line Items Table */}
           <div className="border border-stone-200 rounded-xl overflow-hidden mt-4">
             <div className="p-3 bg-stone-50 border-b border-stone-200 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <h4 className="text-xs font-bold text-stone-800 uppercase tracking-wider">
                   Bill Items ({rows.length})
                 </h4>
                 <span className="hidden sm:inline text-[11px] text-stone-400">
                   · {activeItems.length} inventory items available
                 </span>
+                <SupplyTypeSelector
+                  value={supplyType}
+                  onChange={setSupplyType}
+                  compact
+                  idPrefix="inward-supply"
+                />
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -1375,6 +1506,23 @@ export const PurchasesView: React.FC = () => {
                       </div>
                     </div>
 
+                    {/* Per-Item Unified GST & Discount Controls */}
+                    <ItemTaxDiscountControls
+                      idPrefix={`inward-row-${row.rowId}`}
+                      currencySymbol={currencySymbol}
+                      supplyType={supplyType}
+                      values={{
+                        discountEnabled: row.discountEnabled,
+                        discountType: row.discountType,
+                        discountValue: row.discountValue,
+                        gstEnabled: row.gstEnabled,
+                        gstPercent: row.gstPercent,
+                        hsnSac: row.hsnSac,
+                      }}
+                      computed={computedRowTaxDiscounts[idx]}
+                      onChange={(patch) => updateRowTaxDiscount(row.rowId, patch)}
+                    />
+
                     {/* Per-Item Stock Treatment Toggle */}
                     <div className="pt-2 border-t border-stone-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-stone-500">
@@ -1460,28 +1608,32 @@ export const PurchasesView: React.FC = () => {
               })}
             </div>
 
-            {/* Bill Total Summary */}
-            <div className="p-4 bg-stone-50 border-t border-stone-200 flex flex-col items-end gap-1 text-xs">
-              {nonStockItemsSubtotal > 0 && (
-                <>
-                  <div className="flex justify-between w-64 text-emerald-800">
-                    <span>Stock Purchases (To Inventory):</span>
-                    <span className="font-mono tabular-nums">{currencySymbol}{stockItemsSubtotal.toFixed(2)}</span>
-                  </div>
-                  <div className="flex justify-between w-64 text-stone-600">
-                    <span>Non-Stock (Bill Record Only):</span>
-                    <span className="font-mono tabular-nums">{currencySymbol}{nonStockItemsSubtotal.toFixed(2)}</span>
-                  </div>
-                </>
-              )}
-              <div className="flex justify-between w-64 text-stone-600">
-                <span>Subtotal:</span>
-                <span className="font-mono tabular-nums">{currencySymbol}{totalAmount.toFixed(2)}</span>
-              </div>
-              <div className="flex justify-between w-64 text-stone-900 font-bold text-sm pt-1.5 border-t border-stone-200">
-                <span>Grand Total:</span>
-                <span className="font-mono tabular-nums">{currencySymbol}{grandTotal.toFixed(2)}</span>
-              </div>
+            {/* Unified Bill Total Summary with GST, Discount & Round Off */}
+            <div className="p-3 bg-stone-50 border-t border-stone-200">
+              <PurchaseTotalsSummaryCard
+                title="Inward Bill Summary"
+                finalTotalLabel="Final Bill Total"
+                totals={inwardTotals}
+                currencySymbol={currencySymbol}
+                editableRoundOff
+                onRoundOffModeChange={setRoundOffMode}
+                onManualRoundOffChange={setManualRoundOff}
+                extraTopRows={
+                  nonStockItemsSubtotal > 0
+                    ? [
+                        {
+                          label: 'Stock Purchases (To Inventory)',
+                          value: `${currencySymbol}${stockItemsSubtotal.toFixed(2)}`,
+                          tone: 'emerald',
+                        },
+                        {
+                          label: 'Non-Stock (Bill Record Only)',
+                          value: `${currencySymbol}${nonStockItemsSubtotal.toFixed(2)}`,
+                        },
+                      ]
+                    : undefined
+                }
+              />
             </div>
           </div>
 
@@ -1843,7 +1995,14 @@ export const PurchasesView: React.FC = () => {
           {(() => {
             const itemsList = viewingPurchase.items || [];
             const breakdown = computeBillFinancialBreakdown(viewingPurchase);
-            const showTax = breakdown.taxAmount > 0 || itemsList.some((it) => (Number(it.taxPercent) || 0) > 0);
+            const billSupplyType: GstSupplyType =
+              viewingPurchase.supplyType === 'INTER_STATE' ? 'INTER_STATE' : 'INTRA_STATE';
+            const showTax =
+              breakdown.taxAmount > 0 ||
+              itemsList.some((it) => (Number(it.gstPercent ?? it.taxPercent) || 0) > 0);
+            const showDiscount =
+              Number(viewingPurchase.totalDiscount || 0) > 0 ||
+              itemsList.some((it) => (Number(it.discountAmount) || 0) > 0);
             const source = resolveBillSource(viewingPurchase);
             const receivedDateText = viewingPurchase.createdAt
               ? new Date(viewingPurchase.createdAt).toLocaleString('en-IN')
@@ -1885,14 +2044,15 @@ export const PurchasesView: React.FC = () => {
                           <th className="py-2.5 px-3 text-right">Qty</th>
                           <th className="py-2.5 px-3 text-center">UOM</th>
                           <th className="py-2.5 px-3 text-right">Rate</th>
-                          {showTax && <th className="py-2.5 px-3 text-right">GST %</th>}
-                          <th className="py-2.5 px-3 text-right">Amount</th>
+                          {showDiscount && <th className="py-2.5 px-3 text-right">Disc</th>}
+                          {showTax && <th className="py-2.5 px-3 text-right">GST</th>}
+                          <th className="py-2.5 px-3 text-right">Final</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-stone-100">
                         {itemsList.length === 0 ? (
                           <tr>
-                            <td colSpan={showTax ? 7 : 6} className="py-6 text-center text-stone-400">
+                            <td colSpan={6 + (showDiscount ? 1 : 0) + (showTax ? 1 : 0)} className="py-6 text-center text-stone-400">
                               No itemized lines recorded on this bill.
                             </td>
                           </tr>
@@ -1900,12 +2060,30 @@ export const PurchasesView: React.FC = () => {
                           itemsList.map((item, idx) => {
                             const qty = Number(item.quantity) || 0;
                             const rate = Number(item.purchaseRate ?? item.rate ?? 0) || 0;
-                            const lineAmount = Number((qty * rate).toFixed(2));
+                            const resolved = resolveLegacySafeLineTaxDiscount({
+                              quantity: qty,
+                              rate: rate,
+                              supplyType: billSupplyType,
+                              discountEnabled: item.discountEnabled,
+                              discountType: item.discountType,
+                              discountValue: item.discountValue,
+                              discountAmount: item.discountAmount,
+                              gstEnabled: item.gstEnabled,
+                              gstPercent: item.gstPercent ?? item.taxPercent,
+                              gstAmount: item.gstAmount ?? item.taxAmount,
+                              hsnSac: item.hsnSac,
+                              finalAmount: item.finalAmount ?? item.total ?? item.amount,
+                            });
                             const treatment = getBillItemStockTreatment(item);
                             return (
                               <tr key={`${item.itemId || idx}-${idx}`} className="hover:bg-stone-50/60">
                                 <td className="py-2.5 px-3 font-medium text-stone-900">
                                   <span>{item.itemName}</span>
+                                  {resolved.hsnSac && (
+                                    <span className="ml-1.5 text-[10px] font-mono text-stone-500">
+                                      (HSN {resolved.hsnSac})
+                                    </span>
+                                  )}
                                   {item.isCustomItem && (
                                     <span className="ml-1.5 text-[10px] text-amber-700 font-semibold">
                                       (Custom)
@@ -1928,13 +2106,22 @@ export const PurchasesView: React.FC = () => {
                                 <td className="py-2.5 px-3 text-right font-mono text-stone-700">
                                   {currencySymbol}{rate.toFixed(2)}
                                 </td>
+                                {showDiscount && (
+                                  <td className="py-2.5 px-3 text-right font-mono text-amber-800">
+                                    {resolved.discountAmount > 0
+                                      ? `-${currencySymbol}${resolved.discountAmount.toFixed(2)}`
+                                      : '—'}
+                                  </td>
+                                )}
                                 {showTax && (
-                                  <td className="py-2.5 px-3 text-right font-mono text-stone-500">
-                                    {Number(item.taxPercent) || 0}%
+                                  <td className="py-2.5 px-3 text-right font-mono text-teal-800">
+                                    {resolved.gstPercent > 0
+                                      ? `${resolved.gstPercent}% (${currencySymbol}${resolved.gstAmount.toFixed(2)})`
+                                      : '0%'}
                                   </td>
                                 )}
                                 <td className="py-2.5 px-3 text-right font-mono font-bold text-stone-900">
-                                  {currencySymbol}{lineAmount.toFixed(2)}
+                                  {currencySymbol}{resolved.finalAmount.toFixed(2)}
                                 </td>
                               </tr>
                             );
@@ -1944,32 +2131,68 @@ export const PurchasesView: React.FC = () => {
                     </table>
                   </div>
 
-                  <div className="p-3.5 bg-stone-50 border-t border-stone-200 flex flex-col items-end gap-1">
+                  <div className="p-3.5 bg-stone-50 border-t border-stone-200 flex flex-col items-end gap-1 font-mono">
                     {breakdown.nonStockSubtotal > 0 && (
                       <>
-                        <div className="flex justify-between w-60 text-emerald-800">
-                          <span>Stock Purchases:</span>
-                          <span className="font-mono tabular-nums">{currencySymbol}{breakdown.stockSubtotal.toFixed(2)}</span>
+                        <div className="flex justify-between w-64 text-emerald-800">
+                          <span className="font-sans">Stock Purchases:</span>
+                          <span className="tabular-nums">{currencySymbol}{breakdown.stockSubtotal.toFixed(2)}</span>
                         </div>
-                        <div className="flex justify-between w-60 text-stone-600">
-                          <span>Non-Stock (Bill Only):</span>
-                          <span className="font-mono tabular-nums">{currencySymbol}{breakdown.nonStockSubtotal.toFixed(2)}</span>
+                        <div className="flex justify-between w-64 text-stone-600">
+                          <span className="font-sans">Non-Stock (Bill Only):</span>
+                          <span className="tabular-nums">{currencySymbol}{breakdown.nonStockSubtotal.toFixed(2)}</span>
                         </div>
                       </>
                     )}
-                    <div className="flex justify-between w-60 text-stone-600">
-                      <span>Subtotal:</span>
-                      <span className="font-mono tabular-nums">{currencySymbol}{breakdown.itemsSubtotal.toFixed(2)}</span>
-                    </div>
-                    {showTax && (
-                      <div className="flex justify-between w-60 text-stone-600">
-                        <span>GST / Tax:</span>
-                        <span className="font-mono tabular-nums">{currencySymbol}{breakdown.taxAmount.toFixed(2)}</span>
+                    {viewingPurchase.grossSubtotal !== undefined && (
+                      <div className="flex justify-between w-64 text-stone-600">
+                        <span className="font-sans">Gross Subtotal:</span>
+                        <span className="tabular-nums">{currencySymbol}{Number(viewingPurchase.grossSubtotal).toFixed(2)}</span>
                       </div>
                     )}
-                    <div className="flex justify-between w-60 text-stone-900 font-bold text-sm pt-1.5 border-t border-stone-200">
-                      <span>Grand Total:</span>
-                      <span className="font-mono tabular-nums">{currencySymbol}{breakdown.grandTotal.toFixed(2)}</span>
+                    {Number(viewingPurchase.totalDiscount || 0) > 0 && (
+                      <div className="flex justify-between w-64 text-amber-800">
+                        <span className="font-sans">Total Discount:</span>
+                        <span className="tabular-nums">-{currencySymbol}{Number(viewingPurchase.totalDiscount).toFixed(2)}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-between w-64 text-stone-800 font-semibold">
+                      <span className="font-sans">Taxable / Subtotal:</span>
+                      <span className="tabular-nums">
+                        {currencySymbol}{(viewingPurchase.taxableValue ?? breakdown.itemsSubtotal).toFixed(2)}
+                      </span>
+                    </div>
+                    {showTax && (
+                      billSupplyType === 'INTER_STATE' ? (
+                        <div className="flex justify-between w-64 text-teal-800">
+                          <span className="font-sans">IGST:</span>
+                          <span className="tabular-nums">{currencySymbol}{(viewingPurchase.igstTotal ?? breakdown.taxAmount).toFixed(2)}</span>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex justify-between w-64 text-teal-800">
+                            <span className="font-sans">CGST:</span>
+                            <span className="tabular-nums">{currencySymbol}{(viewingPurchase.cgstTotal ?? breakdown.taxAmount / 2).toFixed(2)}</span>
+                          </div>
+                          <div className="flex justify-between w-64 text-teal-800">
+                            <span className="font-sans">SGST:</span>
+                            <span className="tabular-nums">{currencySymbol}{(viewingPurchase.sgstTotal ?? breakdown.taxAmount / 2).toFixed(2)}</span>
+                          </div>
+                        </>
+                      )
+                    )}
+                    {Math.abs(Number(viewingPurchase.roundOff || 0)) > 0.001 && (
+                      <div className="flex justify-between w-64 text-stone-600">
+                        <span className="font-sans">Round Off:</span>
+                        <span className="tabular-nums">
+                          {Number(viewingPurchase.roundOff) > 0 ? '+' : ''}
+                          {currencySymbol}{Number(viewingPurchase.roundOff).toFixed(2)}
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex justify-between w-64 text-stone-900 font-bold text-sm pt-1.5 border-t border-stone-200">
+                      <span className="font-sans">Final Total:</span>
+                      <span className="tabular-nums">{currencySymbol}{breakdown.grandTotal.toFixed(2)}</span>
                     </div>
                   </div>
                 </div>

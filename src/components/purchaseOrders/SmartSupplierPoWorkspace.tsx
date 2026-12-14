@@ -29,11 +29,33 @@ import {
   updateVendorContact,
 } from '../../services/restaurantService';
 import { sendPoViaWhatsAppApi } from '../../services/whatsappClient';
+import {
+  computePurchaseDocumentTotals,
+  computePurchaseLineTaxDiscount,
+  type ComputedDocumentTotals,
+  type ComputedTaxDiscountLine,
+  type DiscountType,
+  type GstSupplyType,
+  type RoundOffMode,
+} from '../../utils/purchaseTaxDiscount';
+import {
+  ItemTaxDiscountControls,
+  PurchaseTotalsSummaryCard,
+  SupplyTypeSelector,
+  type ItemTaxDiscountControlValues,
+} from './ItemTaxDiscountEditor';
 
 export interface SelectedPoDraftItem {
   item: Item;
   qtyInput: string; // Strictly empty string "" initially — manual entry only
+  rateInput: string; // Prefilled with item master rate, editable for PO estimate
   vendorOverrideId?: string; // Optional per-item manual vendor override for this PO
+  discountEnabled: boolean;
+  discountType: DiscountType;
+  discountValue: number;
+  gstEnabled: boolean;
+  gstPercent: number;
+  hsnSac: string;
 }
 
 export interface ResolvedVendorInfo {
@@ -48,12 +70,20 @@ export interface SupplierOrderGroup {
   vendorId: string;
   vendorName: string;
   vendorPhone: string;
+  totals: ComputedDocumentTotals;
   items: {
     item: Item;
     orderedQty: number;
     unit: string;
     estimatedRate: number;
     estimatedAmount: number;
+    discountEnabled: boolean;
+    discountType: DiscountType;
+    discountValue: number;
+    gstEnabled: boolean;
+    gstPercent: number;
+    hsnSac: string;
+    computed: ComputedTaxDiscountLine;
   }[];
 }
 
@@ -145,6 +175,7 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
   onClose,
   restaurantId,
   restaurantName,
+  currencySymbol,
   items,
   vendors,
   userUid,
@@ -157,6 +188,11 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
   const [selectedVendorId, setSelectedVendorId] = useState<string>('');
   const [isVendorDropdownOpen, setIsVendorDropdownOpen] = useState(false);
   const [vendorSearchQuery, setVendorSearchQuery] = useState('');
+
+  // Unified GST Supply Type & Round-Off state for PO estimate
+  const [supplyType, setSupplyType] = useState<GstSupplyType>('INTRA_STATE');
+  const [roundOffMode, setRoundOffMode] = useState<RoundOffMode>('AUTO');
+  const [manualRoundOff, setManualRoundOff] = useState<number>(0);
 
   // Item search & selected items state
   const [searchQuery, setSearchQuery] = useState('');
@@ -207,6 +243,9 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
       setSelectedVendorId('');
       setIsVendorDropdownOpen(false);
       setVendorSearchQuery('');
+      setSupplyType('INTRA_STATE');
+      setRoundOffMode('AUTO');
+      setManualRoundOff(0);
       setSearchQuery('');
       setIsSearchFocused(false);
       setSelectedItems([]);
@@ -454,11 +493,19 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
       return;
     }
 
+    const defaultRate = getItemDefaultRate(item);
     setSelectedItems((prev) => [
       ...prev,
       {
         item,
         qtyInput: '', // MUST initially be EMPTY — manual entry by user
+        rateInput: defaultRate > 0 ? String(defaultRate) : '',
+        discountEnabled: false,
+        discountType: 'PERCENT',
+        discountValue: 0,
+        gstEnabled: false,
+        gstPercent: 0,
+        hsnSac: '',
       },
     ]);
     setSearchQuery('');
@@ -471,6 +518,27 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
     setSelectedItems((prev) =>
       prev.map((entry) =>
         entry.item.id === itemId ? { ...entry, qtyInput: rawValue } : entry
+      )
+    );
+  };
+
+  const handleRateChange = (itemId: string, rawValue: string) => {
+    if (validationError) setValidationError(null);
+    setSelectedItems((prev) =>
+      prev.map((entry) =>
+        entry.item.id === itemId ? { ...entry, rateInput: rawValue } : entry
+      )
+    );
+  };
+
+  const handleItemTaxDiscountChange = (
+    itemId: string,
+    patch: Partial<ItemTaxDiscountControlValues>
+  ) => {
+    if (validationError) setValidationError(null);
+    setSelectedItems((prev) =>
+      prev.map((entry) =>
+        entry.item.id === itemId ? { ...entry, ...patch } : entry
       )
     );
   };
@@ -559,7 +627,15 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
 
   // Automatic Supplier-Wise Grouping (respects Primary Vendor + per-item overrides + top-selected default)
   const supplierGroups = useMemo<SupplierOrderGroup[]>(() => {
-    const groupMap = new Map<string, SupplierOrderGroup>();
+    const rawMap = new Map<
+      string,
+      {
+        vendorId: string;
+        vendorName: string;
+        vendorPhone: string;
+        items: SupplierOrderGroup['items'];
+      }
+    >();
 
     for (const entry of syncedSelectedItems) {
       const vInfo = resolveEffectiveVendor(entry.item, entry.vendorOverrideId);
@@ -567,11 +643,27 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
 
       const parsedQty = Number(entry.qtyInput.trim());
       const validQty = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 0;
-      const estRate = getItemDefaultRate(entry.item);
-      const estAmount = Number((validQty * estRate).toFixed(2));
+      const parsedRate =
+        entry.rateInput.trim() === '' ? 0 : Number(entry.rateInput.trim());
+      const estRate =
+        Number.isFinite(parsedRate) && parsedRate >= 0
+          ? parsedRate
+          : getItemDefaultRate(entry.item);
 
-      if (!groupMap.has(vInfo.vendorId)) {
-        groupMap.set(vInfo.vendorId, {
+      const computed = computePurchaseLineTaxDiscount({
+        quantity: validQty,
+        rate: estRate,
+        supplyType,
+        discountEnabled: entry.discountEnabled,
+        discountType: entry.discountType,
+        discountValue: entry.discountValue,
+        gstEnabled: entry.gstEnabled,
+        gstPercent: entry.gstPercent,
+        hsnSac: entry.hsnSac,
+      });
+
+      if (!rawMap.has(vInfo.vendorId)) {
+        rawMap.set(vInfo.vendorId, {
           vendorId: vInfo.vendorId,
           vendorName: vInfo.vendorName,
           vendorPhone: vInfo.vendorPhone,
@@ -579,17 +671,59 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
         });
       }
 
-      groupMap.get(vInfo.vendorId)!.items.push({
+      rawMap.get(vInfo.vendorId)!.items.push({
         item: entry.item,
         orderedQty: validQty,
         unit: entry.item.unit,
         estimatedRate: estRate,
-        estimatedAmount: estAmount,
+        estimatedAmount: computed.finalAmount,
+        discountEnabled: entry.discountEnabled,
+        discountType: entry.discountType,
+        discountValue: entry.discountValue,
+        gstEnabled: entry.gstEnabled,
+        gstPercent: entry.gstPercent,
+        hsnSac: entry.hsnSac,
+        computed,
       });
     }
 
-    return Array.from(groupMap.values());
-  }, [syncedSelectedItems, vendors, selectedVendorObj]);
+    return Array.from(rawMap.values()).map((grp) => ({
+      ...grp,
+      totals: computePurchaseDocumentTotals(
+        grp.items.map((it) => it.computed),
+        { supplyType, roundOffMode, manualRoundOff }
+      ),
+    }));
+  }, [syncedSelectedItems, vendors, selectedVendorObj, supplyType, roundOffMode, manualRoundOff]);
+
+  const overallPoTotals = useMemo<ComputedDocumentTotals>(() => {
+    const computedLines = syncedSelectedItems.map((entry) => {
+      const parsedQty = Number(entry.qtyInput.trim());
+      const validQty = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 0;
+      const parsedRate =
+        entry.rateInput.trim() === '' ? 0 : Number(entry.rateInput.trim());
+      const estRate =
+        Number.isFinite(parsedRate) && parsedRate >= 0
+          ? parsedRate
+          : getItemDefaultRate(entry.item);
+      return computePurchaseLineTaxDiscount({
+        quantity: validQty,
+        rate: estRate,
+        supplyType,
+        discountEnabled: entry.discountEnabled,
+        discountType: entry.discountType,
+        discountValue: entry.discountValue,
+        gstEnabled: entry.gstEnabled,
+        gstPercent: entry.gstPercent,
+        hsnSac: entry.hsnSac,
+      });
+    });
+    return computePurchaseDocumentTotals(computedLines, {
+      supplyType,
+      roundOffMode,
+      manualRoundOff,
+    });
+  }, [syncedSelectedItems, supplyType, roundOffMode, manualRoundOff]);
 
   // Check if any selected item is currently routed to a different vendor than the top-selected vendor
   const itemsAssignedToOtherVendorsCount = useMemo(() => {
@@ -671,6 +805,12 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
           estimatedRate: it.estimatedRate,
           estimatedAmount: it.estimatedAmount,
           reason: 'Supplier PO replenishment',
+          discountEnabled: it.discountEnabled,
+          discountType: it.discountType,
+          discountValue: it.discountValue,
+          gstEnabled: it.gstEnabled,
+          gstPercent: it.gstPercent,
+          hsnSac: it.hsnSac,
         }));
 
         const createdPoId = await createPurchaseOrder(restaurantId, {
@@ -679,6 +819,9 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
           vendorName: group.vendorName,
           vendorPhone: phoneToUse,
           items: poItemsPayload,
+          supplyType,
+          roundOffMode,
+          manualRoundOff,
           actorUid: userUid,
           actorName: userName,
         });
@@ -765,6 +908,12 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
         estimatedRate: it.estimatedRate,
         estimatedAmount: it.estimatedAmount,
         reason: 'Supplier PO replenishment',
+        discountEnabled: it.discountEnabled,
+        discountType: it.discountType,
+        discountValue: it.discountValue,
+        gstEnabled: it.gstEnabled,
+        gstPercent: it.gstPercent,
+        hsnSac: it.hsnSac,
       }));
 
       createdPoId = await createPurchaseOrder(restaurantId, {
@@ -773,12 +922,15 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
         vendorName: group.vendorName,
         vendorPhone: phoneToUse,
         items: poItemsPayload,
+        supplyType,
+        roundOffMode,
+        manualRoundOff,
         actorUid: userUid,
         actorName: userName,
       });
 
       const nowIso = new Date().toISOString();
-      const totalEstimated = poItemsPayload.reduce((s, i) => s + i.estimatedAmount, 0);
+      const totalEstimated = group.totals.finalTotal;
       poObject = {
         id: createdPoId,
         poNumber,
@@ -786,19 +938,47 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
         vendorName: group.vendorName,
         vendorPhone: phoneToUse,
         status: 'DRAFT',
-        items: poItemsPayload.map((i) => ({
-          itemId: i.itemId,
-          itemName: i.itemName,
+        supplyType,
+        roundOffMode,
+        roundOff: group.totals.roundOff,
+        grossSubtotal: group.totals.grossSubtotal,
+        totalDiscount: group.totals.totalDiscount,
+        taxableValue: group.totals.taxableValue,
+        cgstTotal: group.totals.cgstTotal,
+        sgstTotal: group.totals.sgstTotal,
+        igstTotal: group.totals.igstTotal,
+        totalGst: group.totals.totalGst,
+        items: group.items.map((i) => ({
+          itemId: i.item.id,
+          itemName: i.item.name,
           unit: i.unit,
           orderedQty: i.orderedQty,
           recommendedQuantity: i.orderedQty,
           estimatedRate: i.estimatedRate,
-          estimatedAmount: i.estimatedAmount,
-          reason: i.reason,
+          estimatedAmount: i.computed.finalAmount,
+          reason: 'Supplier PO replenishment',
           receivedQty: 0,
           missingQty: i.orderedQty,
           previouslyReceivedQty: 0,
           itemStatus: 'MISSING',
+          hsnSac: i.computed.hsnSac,
+          grossAmount: i.computed.grossAmount,
+          discountEnabled: i.computed.discountEnabled,
+          discountType: i.computed.discountType,
+          discountValue: i.computed.discountValue,
+          discountAmount: i.computed.discountAmount,
+          taxableAmount: i.computed.taxableAmount,
+          gstEnabled: i.computed.gstEnabled,
+          gstPercent: i.computed.gstPercent,
+          cgstPercent: i.computed.cgstPercent,
+          cgstAmount: i.computed.cgstAmount,
+          sgstPercent: i.computed.sgstPercent,
+          sgstAmount: i.computed.sgstAmount,
+          igstPercent: i.computed.igstPercent,
+          igstAmount: i.computed.igstAmount,
+          gstAmount: i.computed.gstAmount,
+          finalAmount: i.computed.finalAmount,
+          effectiveUnitCost: i.computed.effectiveUnitCost,
         })),
         totalEstimatedAmount: totalEstimated,
         estimatedTotal: totalEstimated,
@@ -1543,26 +1723,34 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                 )}
               </section>
 
-              {/* 3. SELECTED ORDER ITEMS (WITH PER-ITEM VENDOR OVERRIDE & QTY) */}
+              {/* 3. SELECTED ORDER ITEMS (WITH PER-ITEM VENDOR, RATE, GST & DISCOUNT) */}
               <section className="bg-white rounded-xl border border-stone-200 overflow-hidden">
-                <div className="px-4 sm:px-5 py-3.5 border-b border-stone-200 flex items-center justify-between gap-2">
+                <div className="px-4 sm:px-5 py-3.5 border-b border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                   <div>
                     <h3 className="text-xs sm:text-sm font-bold text-stone-900">
                       Selected Order Items ({syncedSelectedItems.length})
                     </h3>
                     <p className="text-[11px] text-stone-500">
-                      Enter quantities manually. You can change the vendor for any item below.
+                      Enter quantities, estimated rates, and item-wise GST or Discount. WhatsApp POs remain price-free.
                     </p>
                   </div>
-                  {syncedSelectedItems.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedItems([])}
-                      className="min-h-[36px] px-2.5 text-xs font-semibold text-stone-500 hover:text-rose-600 transition-colors whitespace-nowrap"
-                    >
-                      Clear All
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SupplyTypeSelector
+                      value={supplyType}
+                      onChange={setSupplyType}
+                      compact
+                      idPrefix="create-po-supply"
+                    />
+                    {syncedSelectedItems.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedItems([])}
+                        className="min-h-[34px] px-2.5 text-xs font-semibold text-stone-500 hover:text-rose-600 transition-colors whitespace-nowrap"
+                      >
+                        Clear All
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {syncedSelectedItems.length === 0 ? (
@@ -1583,98 +1771,155 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                         <thead className="bg-stone-50 border-b border-stone-200 text-[11px] font-bold text-stone-600 uppercase tracking-wider">
                           <tr>
                             <th className="py-3 px-5">Item</th>
-                            <th className="py-3 px-4 w-64">Vendor</th>
-                            <th className="py-3 px-4 w-44">Order Qty</th>
-                            <th className="py-3 px-4 w-20">Unit</th>
+                            <th className="py-3 px-3 w-56">Vendor</th>
+                            <th className="py-3 px-3 w-36">Order Qty</th>
+                            <th className="py-3 px-3 w-36">Est. Rate ({currencySymbol})</th>
+                            <th className="py-3 px-3 w-20">Unit</th>
                             <th className="py-3 px-5 text-right w-24">Action</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-stone-100">
-                          {syncedSelectedItems.map(({ item, qtyInput, vendorOverrideId }) => {
+                        <tbody className="divide-y divide-stone-200">
+                          {syncedSelectedItems.map((entry) => {
+                            const { item, qtyInput, rateInput, vendorOverrideId } = entry;
                             const primaryVendor = resolvePrimaryVendor(item);
                             const effectiveVendor = resolveEffectiveVendor(item, vendorOverrideId);
                             const missingMasterPrimary = !primaryVendor.hasValidVendor;
+                            const parsedQty = Number(qtyInput.trim());
+                            const validQty = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 0;
+                            const parsedRate =
+                              rateInput.trim() === '' ? 0 : Number(rateInput.trim());
+                            const validRate =
+                              Number.isFinite(parsedRate) && parsedRate >= 0
+                                ? parsedRate
+                                : getItemDefaultRate(item);
+                            const lineComputed = computePurchaseLineTaxDiscount({
+                              quantity: validQty,
+                              rate: validRate,
+                              supplyType,
+                              discountEnabled: entry.discountEnabled,
+                              discountType: entry.discountType,
+                              discountValue: entry.discountValue,
+                              gstEnabled: entry.gstEnabled,
+                              gstPercent: entry.gstPercent,
+                              hsnSac: entry.hsnSac,
+                            });
 
                             return (
-                              <tr key={item.id} className="hover:bg-stone-50/70 transition-colors">
-                                <td className="py-3.5 px-5">
-                                  <p className="font-bold text-stone-900 text-sm">{item.name}</p>
-                                  <p className="text-[11px] text-stone-500 mt-0.5 font-mono tabular-nums">
-                                    Available Stock: {item.currentStock} {item.unit}
-                                  </p>
-                                </td>
-                                <td className="py-3.5 px-4">
-                                  <div className="space-y-1">
-                                    <select
-                                      id={`po-item-vendor-select-${item.id}`}
-                                      aria-label={`Vendor for ${item.name}`}
-                                      value={effectiveVendor.vendorId}
-                                      onChange={(e) =>
-                                        handleItemVendorChange(item.id, e.target.value)
-                                      }
-                                      className={`w-full min-h-[40px] px-2.5 py-1.5 text-xs font-semibold rounded-lg border bg-white focus:outline-none focus:border-amber-600 ${
-                                        effectiveVendor.hasValidVendor
-                                          ? 'border-stone-300 text-stone-900'
-                                          : 'border-rose-300 bg-rose-50/50 text-rose-700'
-                                      }`}
-                                    >
-                                      {!effectiveVendor.hasValidVendor && (
-                                        <option value="">Select Vendor...</option>
-                                      )}
-                                      {sortedVendors.map((v) => (
-                                        <option key={v.id} value={v.id}>
-                                          {v.name}
-                                          {primaryVendor.vendorId === v.id ? ' (Primary)' : ''}
-                                        </option>
-                                      ))}
-                                    </select>
-                                    {missingMasterPrimary && effectiveVendor.hasValidVendor && (
-                                      <button
-                                        type="button"
-                                        disabled={savingItemVendorId === item.id}
-                                        onClick={() =>
-                                          handleSaveAsPrimaryVendor(item.id, effectiveVendor.vendorId)
+                              <React.Fragment key={item.id}>
+                                <tr className="hover:bg-stone-50/70 transition-colors">
+                                  <td className="py-3 px-5">
+                                    <p className="font-bold text-stone-900 text-sm">{item.name}</p>
+                                    <p className="text-[11px] text-stone-500 mt-0.5 font-mono tabular-nums">
+                                      Available Stock: {item.currentStock} {item.unit}
+                                    </p>
+                                  </td>
+                                  <td className="py-3 px-3">
+                                    <div className="space-y-1">
+                                      <select
+                                        id={`po-item-vendor-select-${item.id}`}
+                                        aria-label={`Vendor for ${item.name}`}
+                                        value={effectiveVendor.vendorId}
+                                        onChange={(e) =>
+                                          handleItemVendorChange(item.id, e.target.value)
                                         }
-                                        className="text-[11px] font-medium text-amber-700 hover:text-amber-900 underline underline-offset-2 disabled:opacity-50"
+                                        className={`w-full min-h-[38px] px-2.5 py-1.5 text-xs font-semibold rounded-lg border bg-white focus:outline-none focus:border-amber-600 ${
+                                          effectiveVendor.hasValidVendor
+                                            ? 'border-stone-300 text-stone-900'
+                                            : 'border-rose-300 bg-rose-50/50 text-rose-700'
+                                        }`}
                                       >
-                                        {savingItemVendorId === item.id
-                                          ? 'Saving...'
-                                          : 'Save as item Primary Vendor'}
-                                      </button>
-                                    )}
-                                  </div>
-                                </td>
-                                <td className="py-3.5 px-4">
-                                  <input
-                                    ref={(el) => {
-                                      qtyInputRefs.current[item.id] = el;
-                                    }}
-                                    id={`po-qty-input-${item.id}`}
-                                    type="number"
-                                    inputMode="decimal"
-                                    min="0.01"
-                                    step="any"
-                                    placeholder="Enter qty"
-                                    value={qtyInput}
-                                    onChange={(e) => handleQtyChange(item.id, e.target.value)}
-                                    className="w-36 min-h-[40px] px-3 py-1.5 text-sm font-mono tabular-nums font-bold text-stone-900 border border-stone-300 rounded-lg bg-white focus:outline-none focus:border-amber-600 placeholder:font-sans placeholder:font-normal placeholder:text-stone-400"
-                                  />
-                                </td>
-                                <td className="py-3.5 px-4 font-semibold text-stone-700">
-                                  {item.unit}
-                                </td>
-                                <td className="py-3.5 px-5 text-right">
-                                  <button
-                                    id={`po-remove-item-${item.id}`}
-                                    type="button"
-                                    onClick={() => handleRemoveItem(item.id)}
-                                    className="min-h-[38px] px-2.5 py-1.5 rounded-lg text-rose-600 hover:bg-rose-50 font-semibold inline-flex items-center gap-1 transition-colors"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                    <span>Remove</span>
-                                  </button>
-                                </td>
-                              </tr>
+                                        {!effectiveVendor.hasValidVendor && (
+                                          <option value="">Select Vendor...</option>
+                                        )}
+                                        {sortedVendors.map((v) => (
+                                          <option key={v.id} value={v.id}>
+                                            {v.name}
+                                            {primaryVendor.vendorId === v.id ? ' (Primary)' : ''}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      {missingMasterPrimary && effectiveVendor.hasValidVendor && (
+                                        <button
+                                          type="button"
+                                          disabled={savingItemVendorId === item.id}
+                                          onClick={() =>
+                                            handleSaveAsPrimaryVendor(item.id, effectiveVendor.vendorId)
+                                          }
+                                          className="text-[11px] font-medium text-amber-700 hover:text-amber-900 underline underline-offset-2 disabled:opacity-50"
+                                        >
+                                          {savingItemVendorId === item.id
+                                            ? 'Saving...'
+                                            : 'Save as item Primary Vendor'}
+                                        </button>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="py-3 px-3">
+                                    <input
+                                      ref={(el) => {
+                                        qtyInputRefs.current[item.id] = el;
+                                      }}
+                                      id={`po-qty-input-${item.id}`}
+                                      type="number"
+                                      inputMode="decimal"
+                                      min="0.01"
+                                      step="any"
+                                      placeholder="Enter qty"
+                                      value={qtyInput}
+                                      onChange={(e) => handleQtyChange(item.id, e.target.value)}
+                                      className="w-32 min-h-[38px] px-2.5 py-1.5 text-sm font-mono tabular-nums font-bold text-stone-900 border border-stone-300 rounded-lg bg-white focus:outline-none focus:border-amber-600 placeholder:font-sans placeholder:font-normal placeholder:text-stone-400"
+                                    />
+                                  </td>
+                                  <td className="py-3 px-3">
+                                    <input
+                                      id={`po-rate-input-${item.id}`}
+                                      type="number"
+                                      inputMode="decimal"
+                                      min="0"
+                                      step="any"
+                                      placeholder="0.00"
+                                      value={rateInput}
+                                      onChange={(e) => handleRateChange(item.id, e.target.value)}
+                                      className="w-32 min-h-[38px] px-2.5 py-1.5 text-sm font-mono tabular-nums font-semibold text-stone-900 border border-stone-300 rounded-lg bg-white focus:outline-none focus:border-amber-600 placeholder:font-sans placeholder:font-normal placeholder:text-stone-400"
+                                    />
+                                  </td>
+                                  <td className="py-3 px-3 font-semibold text-stone-700">
+                                    {item.unit}
+                                  </td>
+                                  <td className="py-3 px-5 text-right">
+                                    <button
+                                      id={`po-remove-item-${item.id}`}
+                                      type="button"
+                                      onClick={() => handleRemoveItem(item.id)}
+                                      className="min-h-[36px] px-2.5 py-1.5 rounded-lg text-rose-600 hover:bg-rose-50 font-semibold inline-flex items-center gap-1 transition-colors"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                      <span>Remove</span>
+                                    </button>
+                                  </td>
+                                </tr>
+                                <tr className="bg-stone-50/40">
+                                  <td colSpan={6} className="px-5 pb-3 pt-1">
+                                    <ItemTaxDiscountControls
+                                      idPrefix={`po-item-${item.id}`}
+                                      currencySymbol={currencySymbol}
+                                      supplyType={supplyType}
+                                      values={{
+                                        discountEnabled: entry.discountEnabled,
+                                        discountType: entry.discountType,
+                                        discountValue: entry.discountValue,
+                                        gstEnabled: entry.gstEnabled,
+                                        gstPercent: entry.gstPercent,
+                                        hsnSac: entry.hsnSac,
+                                      }}
+                                      computed={lineComputed}
+                                      onChange={(patch) =>
+                                        handleItemTaxDiscountChange(item.id, patch)
+                                      }
+                                    />
+                                  </td>
+                                </tr>
+                              </React.Fragment>
                             );
                           })}
                         </tbody>
@@ -1683,10 +1928,30 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
 
                     {/* Mobile Touch-Friendly Stacked Item Cards */}
                     <div className="md:hidden divide-y divide-stone-200">
-                      {syncedSelectedItems.map(({ item, qtyInput, vendorOverrideId }) => {
+                      {syncedSelectedItems.map((entry) => {
+                        const { item, qtyInput, rateInput, vendorOverrideId } = entry;
                         const primaryVendor = resolvePrimaryVendor(item);
                         const effectiveVendor = resolveEffectiveVendor(item, vendorOverrideId);
                         const missingMasterPrimary = !primaryVendor.hasValidVendor;
+                        const parsedQty = Number(qtyInput.trim());
+                        const validQty = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 0;
+                        const parsedRate =
+                          rateInput.trim() === '' ? 0 : Number(rateInput.trim());
+                        const validRate =
+                          Number.isFinite(parsedRate) && parsedRate >= 0
+                            ? parsedRate
+                            : getItemDefaultRate(item);
+                        const lineComputed = computePurchaseLineTaxDiscount({
+                          quantity: validQty,
+                          rate: validRate,
+                          supplyType,
+                          discountEnabled: entry.discountEnabled,
+                          discountType: entry.discountType,
+                          discountValue: entry.discountValue,
+                          gstEnabled: entry.gstEnabled,
+                          gstPercent: entry.gstPercent,
+                          hsnSac: entry.hsnSac,
+                        });
 
                         return (
                           <div key={item.id} className="p-4 space-y-3">
@@ -1752,15 +2017,15 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                               )}
                             </div>
 
-                            {/* Quantity Input on Mobile */}
-                            <div>
-                              <label
-                                htmlFor={`mobile-po-qty-input-${item.id}`}
-                                className="block text-[11px] font-semibold text-stone-600 mb-1"
-                              >
-                                Order Quantity ({item.unit})
-                              </label>
-                              <div className="flex items-center gap-2">
+                            {/* Quantity & Est. Rate Inputs on Mobile */}
+                            <div className="grid grid-cols-2 gap-2.5">
+                              <div>
+                                <label
+                                  htmlFor={`mobile-po-qty-input-${item.id}`}
+                                  className="block text-[11px] font-semibold text-stone-600 mb-1"
+                                >
+                                  Order Qty ({item.unit})
+                                </label>
                                 <input
                                   ref={(el) => {
                                     mobileQtyInputRefs.current[item.id] = el;
@@ -1770,16 +2035,51 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                                   inputMode="decimal"
                                   min="0.01"
                                   step="any"
-                                  placeholder="Enter quantity"
+                                  placeholder="Enter qty"
                                   value={qtyInput}
                                   onChange={(e) => handleQtyChange(item.id, e.target.value)}
-                                  className="flex-1 min-h-[44px] px-3.5 py-2 text-sm font-mono tabular-nums font-bold text-stone-900 border border-stone-300 rounded-xl bg-white focus:outline-none focus:border-amber-600 placeholder:font-sans placeholder:font-normal placeholder:text-stone-400"
+                                  className="w-full min-h-[44px] px-3 py-2 text-sm font-mono tabular-nums font-bold text-stone-900 border border-stone-300 rounded-xl bg-white focus:outline-none focus:border-amber-600 placeholder:font-sans placeholder:font-normal placeholder:text-stone-400"
                                 />
-                                <span className="min-h-[44px] px-3.5 flex items-center justify-center rounded-xl bg-stone-100 text-stone-700 text-xs font-bold shrink-0">
-                                  {item.unit}
-                                </span>
+                              </div>
+                              <div>
+                                <label
+                                  htmlFor={`mobile-po-rate-input-${item.id}`}
+                                  className="block text-[11px] font-semibold text-stone-600 mb-1"
+                                >
+                                  Est. Rate ({currencySymbol})
+                                </label>
+                                <input
+                                  id={`mobile-po-rate-input-${item.id}`}
+                                  type="number"
+                                  inputMode="decimal"
+                                  min="0"
+                                  step="any"
+                                  placeholder="0.00"
+                                  value={rateInput}
+                                  onChange={(e) => handleRateChange(item.id, e.target.value)}
+                                  className="w-full min-h-[44px] px-3 py-2 text-sm font-mono tabular-nums font-semibold text-stone-900 border border-stone-300 rounded-xl bg-white focus:outline-none focus:border-amber-600 placeholder:font-sans placeholder:font-normal placeholder:text-stone-400"
+                                />
                               </div>
                             </div>
+
+                            {/* Per-item GST & Discount Controls on Mobile */}
+                            <ItemTaxDiscountControls
+                              idPrefix={`mobile-po-item-${item.id}`}
+                              currencySymbol={currencySymbol}
+                              supplyType={supplyType}
+                              values={{
+                                discountEnabled: entry.discountEnabled,
+                                discountType: entry.discountType,
+                                discountValue: entry.discountValue,
+                                gstEnabled: entry.gstEnabled,
+                                gstPercent: entry.gstPercent,
+                                hsnSac: entry.hsnSac,
+                              }}
+                              computed={lineComputed}
+                              onChange={(patch) =>
+                                handleItemTaxDiscountChange(item.id, patch)
+                              }
+                            />
                           </div>
                         );
                       })}
@@ -1787,6 +2087,20 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                   </>
                 )}
               </section>
+
+              {/* 3B. ESTIMATED PO SUMMARY WITH GST, DISCOUNT & ROUND OFF */}
+              {syncedSelectedItems.length > 0 && (
+                <PurchaseTotalsSummaryCard
+                  title="Estimated PO Summary"
+                  subtitle="Estimated calculation for planning — actual supplier invoice values are confirmed at Receive Order."
+                  finalTotalLabel="Estimated PO Amount"
+                  totals={overallPoTotals}
+                  currencySymbol={currencySymbol}
+                  editableRoundOff
+                  onRoundOffModeChange={setRoundOffMode}
+                  onManualRoundOffChange={setManualRoundOff}
+                />
+              )}
 
               {/* 4. AUTOMATIC SUPPLIER-WISE GROUPING (WITH GROUP VENDOR REASSIGNMENT) */}
               {supplierGroups.length > 0 && (
@@ -1820,6 +2134,18 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                               <p className="text-[11px] text-stone-500 mt-0.5 font-mono tabular-nums truncate">
                                 {group.vendorPhone || 'No phone saved'} · {group.items.length}{' '}
                                 {group.items.length === 1 ? 'item' : 'items'}
+                              </p>
+                            </div>
+                            <div className="text-right shrink-0">
+                              <p className="text-[10px] font-bold uppercase text-stone-500">
+                                Est. PO Amount
+                              </p>
+                              <p className="text-xs font-bold font-mono tabular-nums text-stone-900">
+                                {currencySymbol}
+                                {group.totals.finalTotal.toLocaleString('en-IN', {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                })}
                               </p>
                             </div>
                           </div>
@@ -1859,6 +2185,11 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                             >
                               <span className="font-sans text-stone-800 truncate">
                                 {it.item.name}
+                                {it.gstEnabled && it.gstPercent > 0 && (
+                                  <span className="ml-1 text-[10px] font-mono text-teal-700">
+                                    ({it.gstPercent}% GST)
+                                  </span>
+                                )}
                               </span>
                               <span
                                 className={`font-semibold shrink-0 ${
@@ -1870,6 +2201,22 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                             </li>
                           ))}
                         </ul>
+
+                        {(group.totals.totalDiscount > 0 || group.totals.totalGst > 0) && (
+                          <div className="pt-2 border-t border-stone-200/80 flex flex-wrap items-center justify-between gap-1 text-[11px] font-mono text-stone-600">
+                            <span>Taxable: {currencySymbol}{group.totals.taxableValue.toFixed(2)}</span>
+                            {group.totals.totalDiscount > 0 && (
+                              <span className="text-amber-800">
+                                Disc: -{currencySymbol}{group.totals.totalDiscount.toFixed(2)}
+                              </span>
+                            )}
+                            {group.totals.totalGst > 0 && (
+                              <span className="text-teal-800">
+                                GST: {currencySymbol}{group.totals.totalGst.toFixed(2)}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -2188,6 +2535,21 @@ export const SmartSupplierPoWorkspace: React.FC<SmartSupplierPoWorkspaceProps> =
                 Supplier POs:{' '}
                 <strong className="text-stone-900">{supplierGroups.length}</strong>
               </span>
+              {overallPoTotals.finalTotal > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono">
+                    Est. PO:{' '}
+                    <strong className="text-stone-900">
+                      {currencySymbol}
+                      {overallPoTotals.finalTotal.toLocaleString('en-IN', {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </strong>
+                  </span>
+                </>
+              )}
             </div>
             {itemsMissingVendor.length > 0 && (
               <span className="text-[11px] font-semibold text-rose-600">

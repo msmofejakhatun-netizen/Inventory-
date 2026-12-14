@@ -59,10 +59,29 @@ import {
   type CreatedPurchaseOrderSummary,
 } from '../components/purchaseOrders/SmartSupplierPoWorkspace';
 import { AddMorePoItemsModal } from '../components/purchaseOrders/AddMorePoItemsModal';
-import { buildUpdatedPoWhatsAppMessage } from '../services/procurementService';
+import {
+  buildUpdatedPoWhatsAppMessage,
+  validatePurchaseCalculationsApi,
+} from '../services/procurementService';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 import { getLocalDateKey } from '../utils/issueManagement';
+import {
+  computePoVsInvoiceReconciliation,
+  computePurchaseDocumentTotals,
+  computePurchaseLineTaxDiscount,
+  resolveLegacySafeLineTaxDiscount,
+  type DiscountType,
+  type GstSupplyType,
+  type RoundOffMode,
+} from '../utils/purchaseTaxDiscount';
+import {
+  ItemTaxDiscountControls,
+  PurchaseTotalsSummaryCard,
+  SupplyTypeSelector,
+  type ItemTaxDiscountControlValues,
+} from '../components/purchaseOrders/ItemTaxDiscountEditor';
+import type { ReceiveInvoicePricingMode } from '../types';
 
 export function normalizePurchaseOrderStatus(rawStatus: any): PurchaseOrderStatus {
   if (!rawStatus) return 'DRAFT';
@@ -100,27 +119,50 @@ interface WhatsAppModalState {
   successMessage?: string;
 }
 
+interface ReceiveModalItemRow {
+  itemId: string;
+  itemName: string;
+  unit: string;
+  orderedQty: number;
+  previouslyReceivedQty: number;
+  newlyReceivedQty: number;
+  estimatedRate: number;
+  actualRate: number;
+  // Original PO estimate reference values (never overwritten)
+  poDiscountEnabled: boolean;
+  poDiscountType: DiscountType;
+  poDiscountValue: number;
+  poGstEnabled: boolean;
+  poGstPercent: number;
+  poHsnSac: string;
+  // Actual Supplier Invoice editable values
+  discountEnabled: boolean;
+  discountType: DiscountType;
+  discountValue: number;
+  gstEnabled: boolean;
+  gstPercent: number;
+  hsnSac: string;
+}
+
 interface ReceiveModalState {
   isOpen: boolean;
   po: PurchaseOrder | null;
   billNumber: string;
   billDate: string;
   vendorInvoiceTotal: number;
-  items: {
-    itemId: string;
-    itemName: string;
-    unit: string;
-    orderedQty: number;
-    previouslyReceivedQty: number;
-    newlyReceivedQty: number;
-    estimatedRate: number;
-    actualRate: number;
-  }[];
+  vendorTotalManuallyEdited: boolean;
+  pricingMode: ReceiveInvoicePricingMode;
+  supplyType: GstSupplyType;
+  roundOffMode: RoundOffMode;
+  manualRoundOff: number;
+  items: ReceiveModalItemRow[];
   invoiceImageFile: File | null;
   invoiceImagePreview: string | null;
   isOverride: boolean;
   overrideReason: string;
   confirmDifference: boolean;
+  confirmPoDifference: boolean;
+  validationError: string | null;
   isSubmitting: boolean;
 }
 
@@ -151,10 +193,13 @@ export const PurchaseOrdersView: React.FC = () => {
     detail: string;
   } | null>(null);
 
-  // Edit Draft Purchase Order Modal state (tax-free: Qty x Rate = Amount, Grand Total = Sum)
+  // Edit Draft Purchase Order Modal state (with unified item-wise GST & Discount)
   const [editPoModal, setEditPoModal] = useState<{
     isOpen: boolean;
     po: PurchaseOrder | null;
+    supplyType: GstSupplyType;
+    roundOffMode: RoundOffMode;
+    manualRoundOff: number;
     items: {
       itemId: string;
       itemName: string;
@@ -162,12 +207,21 @@ export const PurchaseOrdersView: React.FC = () => {
       orderedQty: number;
       estimatedRate: number;
       reason?: string;
+      discountEnabled: boolean;
+      discountType: DiscountType;
+      discountValue: number;
+      gstEnabled: boolean;
+      gstPercent: number;
+      hsnSac: string;
     }[];
     isSaving: boolean;
     error: string | null;
   }>({
     isOpen: false,
     po: null,
+    supplyType: 'INTRA_STATE',
+    roundOffMode: 'AUTO',
+    manualRoundOff: 0,
     items: [],
     isSaving: false,
     error: null,
@@ -209,12 +263,19 @@ export const PurchaseOrdersView: React.FC = () => {
     billNumber: '',
     billDate: new Date().toISOString().slice(0, 10),
     vendorInvoiceTotal: 0,
+    vendorTotalManuallyEdited: false,
+    pricingMode: 'USE_PO_VALUES',
+    supplyType: 'INTRA_STATE',
+    roundOffMode: 'AUTO',
+    manualRoundOff: 0,
     items: [],
     invoiceImageFile: null,
     invoiceImagePreview: null,
     isOverride: false,
     overrideReason: '',
     confirmDifference: false,
+    confirmPoDifference: false,
+    validationError: null,
     isSubmitting: false,
   });
 
@@ -316,20 +377,47 @@ export const PurchaseOrdersView: React.FC = () => {
   };
 
   // -------------------------------------------------------------------------
-  // EDIT DRAFT PO WORKFLOW (TAX-FREE: QTY x RATE = AMOUNT)
+  // EDIT DRAFT PO WORKFLOW (WITH UNIFIED ITEM-WISE GST & DISCOUNT)
   // -------------------------------------------------------------------------
   const openEditPoModal = (po: PurchaseOrder) => {
+    const supplyType: GstSupplyType =
+      po.supplyType === 'INTER_STATE' ? 'INTER_STATE' : 'INTRA_STATE';
     setEditPoModal({
       isOpen: true,
       po,
-      items: (po.items || []).map((item) => ({
-        itemId: item.itemId,
-        itemName: item.itemName,
-        unit: item.unit,
-        orderedQty: Number(item.orderedQty ?? item.recommendedQuantity ?? 0) || 0,
-        estimatedRate: Number(item.estimatedRate ?? 0) || 0,
-        reason: item.reason,
-      })),
+      supplyType,
+      roundOffMode: po.roundOffMode || 'AUTO',
+      manualRoundOff: Number(po.roundOff || 0),
+      items: (po.items || []).map((item) => {
+        const resolved = resolveLegacySafeLineTaxDiscount({
+          quantity: Number(item.orderedQty ?? item.recommendedQuantity ?? 0) || 0,
+          rate: Number(item.estimatedRate ?? 0) || 0,
+          supplyType,
+          discountEnabled: item.discountEnabled,
+          discountType: item.discountType,
+          discountValue: item.discountValue,
+          discountAmount: item.discountAmount,
+          gstEnabled: item.gstEnabled,
+          gstPercent: item.gstPercent,
+          gstAmount: item.gstAmount,
+          hsnSac: item.hsnSac,
+          finalAmount: item.finalAmount ?? item.estimatedAmount,
+        });
+        return {
+          itemId: item.itemId,
+          itemName: item.itemName,
+          unit: item.unit,
+          orderedQty: Number(item.orderedQty ?? item.recommendedQuantity ?? 0) || 0,
+          estimatedRate: Number(item.estimatedRate ?? 0) || 0,
+          reason: item.reason,
+          discountEnabled: resolved.discountEnabled,
+          discountType: resolved.discountType,
+          discountValue: resolved.discountValue,
+          gstEnabled: resolved.gstEnabled,
+          gstPercent: resolved.gstPercent,
+          hsnSac: resolved.hsnSac,
+        };
+      }),
       isSaving: false,
       error: null,
     });
@@ -356,9 +444,23 @@ export const PurchaseOrdersView: React.FC = () => {
         editPoModal.po.poNumber,
         validItems,
         user?.uid || 'system',
-        userProfile?.name || user?.displayName || 'Authorized User'
+        userProfile?.name || user?.displayName || 'Authorized User',
+        {
+          supplyType: editPoModal.supplyType,
+          roundOffMode: editPoModal.roundOffMode,
+          manualRoundOff: editPoModal.manualRoundOff,
+        }
       );
-      setEditPoModal({ isOpen: false, po: null, items: [], isSaving: false, error: null });
+      setEditPoModal({
+        isOpen: false,
+        po: null,
+        supplyType: 'INTRA_STATE',
+        roundOffMode: 'AUTO',
+        manualRoundOff: 0,
+        items: [],
+        isSaving: false,
+        error: null,
+      });
     } catch (err: any) {
       console.error('Failed to update draft PO:', err);
       setEditPoModal((prev) => ({
@@ -683,7 +785,7 @@ Please confirm receipt and delivery schedule.`;
   };
 
   // -------------------------------------------------------------------------
-  // RECEIVE ORDER WORKFLOW
+  // RECEIVE ORDER WORKFLOW (OPTION A: USE PO VALUES / OPTION B: ACTUAL INVOICE)
   // -------------------------------------------------------------------------
   const openReceiveModal = (po: PurchaseOrder) => {
     const normalizedStatus = normalizePurchaseOrderStatus(
@@ -696,14 +798,56 @@ Please confirm receipt and delivery schedule.`;
       ? ''
       : `rec_${po.id}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
-    const modalItems = po.items.map((item) => {
+    const poSupplyType: GstSupplyType =
+      po.supplyType === 'INTER_STATE' ? 'INTER_STATE' : 'INTRA_STATE';
+    const poRoundOffMode: RoundOffMode = po.roundOffMode || 'AUTO';
+    const poManualRoundOff = Number(po.roundOff || 0);
+
+    const modalItems: ReceiveModalItemRow[] = po.items.map((item) => {
       const ordered = item.orderedQty || item.recommendedQuantity || 0;
       const prevRecv = item.previouslyReceivedQty || item.receivedQty || 0;
       const remainingNeeded = isReadOnlyReceived
         ? Number(item.receivedQty || prevRecv || 0)
         : Math.max(0, ordered - prevRecv);
-      const estRate = item.estimatedRate || 0;
-      const actualRate = item.actualRate || estRate;
+      const estRate = Number(item.estimatedRate || 0);
+
+      const poResolved = resolveLegacySafeLineTaxDiscount({
+        quantity: ordered,
+        rate: estRate,
+        supplyType: poSupplyType,
+        discountEnabled: item.discountEnabled,
+        discountType: item.discountType,
+        discountValue: item.discountValue,
+        discountAmount: item.discountAmount,
+        gstEnabled: item.gstEnabled,
+        gstPercent: item.gstPercent,
+        gstAmount: item.gstAmount,
+        hsnSac: item.hsnSac,
+        finalAmount: item.finalAmount ?? item.estimatedAmount,
+      });
+
+      const actualRate = isReadOnlyReceived
+        ? Number(item.actualRate ?? estRate)
+        : Number(item.actualRate ?? estRate);
+
+      const actualDiscountEnabled = isReadOnlyReceived
+        ? Boolean(item.actualDiscountEnabled ?? poResolved.discountEnabled)
+        : poResolved.discountEnabled;
+      const actualDiscountType: DiscountType = isReadOnlyReceived
+        ? (item.actualDiscountType ?? poResolved.discountType)
+        : poResolved.discountType;
+      const actualDiscountValue = isReadOnlyReceived
+        ? Number(item.actualDiscountValue ?? poResolved.discountValue)
+        : poResolved.discountValue;
+      const actualGstEnabled = isReadOnlyReceived
+        ? Boolean(item.actualGstEnabled ?? poResolved.gstEnabled)
+        : poResolved.gstEnabled;
+      const actualGstPercent = isReadOnlyReceived
+        ? Number(item.actualGstPercent ?? poResolved.gstPercent)
+        : poResolved.gstPercent;
+      const actualHsnSac = isReadOnlyReceived
+        ? String(item.actualHsnSac ?? poResolved.hsnSac ?? '')
+        : poResolved.hsnSac;
 
       return {
         itemId: item.itemId,
@@ -713,14 +857,40 @@ Please confirm receipt and delivery schedule.`;
         previouslyReceivedQty: prevRecv,
         newlyReceivedQty: remainingNeeded,
         estimatedRate: estRate,
-        actualRate: actualRate,
+        actualRate,
+        poDiscountEnabled: poResolved.discountEnabled,
+        poDiscountType: poResolved.discountType,
+        poDiscountValue: poResolved.discountValue,
+        poGstEnabled: poResolved.gstEnabled,
+        poGstPercent: poResolved.gstPercent,
+        poHsnSac: poResolved.hsnSac,
+        discountEnabled: actualDiscountEnabled,
+        discountType: actualDiscountType,
+        discountValue: actualDiscountValue,
+        gstEnabled: actualGstEnabled,
+        gstPercent: actualGstPercent,
+        hsnSac: actualHsnSac,
       };
     });
 
-    const initialSum = modalItems.reduce(
-      (sum, it) => sum + it.newlyReceivedQty * it.actualRate,
-      0
+    const initialLines = modalItems.map((it) =>
+      computePurchaseLineTaxDiscount({
+        quantity: it.newlyReceivedQty,
+        rate: it.actualRate,
+        supplyType: poSupplyType,
+        discountEnabled: it.discountEnabled,
+        discountType: it.discountType,
+        discountValue: it.discountValue,
+        gstEnabled: it.gstEnabled,
+        gstPercent: it.gstPercent,
+        hsnSac: it.hsnSac,
+      })
     );
+    const initialTotals = computePurchaseDocumentTotals(initialLines, {
+      supplyType: poSupplyType,
+      roundOffMode: poRoundOffMode,
+      manualRoundOff: poManualRoundOff,
+    });
 
     const todayLocal = getLocalDateKey(new Date(), activeRestaurant?.timezone);
 
@@ -733,15 +903,89 @@ Please confirm receipt and delivery schedule.`;
           ? getLocalDateKey(po.receivedAt, activeRestaurant?.timezone)
           : todayLocal,
       vendorInvoiceTotal: isReadOnlyReceived
-        ? Number(po.invoiceTotal ?? po.calculatedInvoiceTotal ?? initialSum)
-        : Number(initialSum.toFixed(2)),
+        ? Number(po.invoiceTotal ?? po.calculatedInvoiceTotal ?? initialTotals.finalTotal)
+        : initialTotals.finalTotal,
+      vendorTotalManuallyEdited: isReadOnlyReceived,
+      pricingMode: 'USE_PO_VALUES',
+      supplyType: poSupplyType,
+      roundOffMode: poRoundOffMode,
+      manualRoundOff: poManualRoundOff,
       items: modalItems,
       invoiceImageFile: null,
       invoiceImagePreview: isReadOnlyReceived && po.invoiceImageUrl ? po.invoiceImageUrl : null,
       isOverride: false,
       overrideReason: '',
       confirmDifference: false,
+      confirmPoDifference: false,
+      validationError: null,
       isSubmitting: false,
+    });
+  };
+
+  const recomputeReceiveFinalTotal = (
+    itemsList: ReceiveModalItemRow[],
+    supplyType: GstSupplyType,
+    roundOffMode: RoundOffMode,
+    manualRoundOff: number
+  ) => {
+    const lines = itemsList.map((it) =>
+      computePurchaseLineTaxDiscount({
+        quantity: it.newlyReceivedQty,
+        rate: it.actualRate,
+        supplyType,
+        discountEnabled: it.discountEnabled,
+        discountType: it.discountType,
+        discountValue: it.discountValue,
+        gstEnabled: it.gstEnabled,
+        gstPercent: it.gstPercent,
+        hsnSac: it.hsnSac,
+      })
+    );
+    return computePurchaseDocumentTotals(lines, {
+      supplyType,
+      roundOffMode,
+      manualRoundOff,
+    }).finalTotal;
+  };
+
+  const handleReceivePricingModeChange = (mode: ReceiveInvoicePricingMode) => {
+    setReceiveModal((prev) => {
+      const nextItems =
+        mode === 'USE_PO_VALUES'
+          ? prev.items.map((row) => ({
+              ...row,
+              actualRate: row.estimatedRate,
+              discountEnabled: row.poDiscountEnabled,
+              discountType: row.poDiscountType,
+              discountValue: row.poDiscountValue,
+              gstEnabled: row.poGstEnabled,
+              gstPercent: row.poGstPercent,
+              hsnSac: row.poHsnSac,
+            }))
+          : prev.items;
+
+      const nextSupplyType: GstSupplyType =
+        mode === 'USE_PO_VALUES' && prev.po?.supplyType === 'INTER_STATE'
+          ? 'INTER_STATE'
+          : mode === 'USE_PO_VALUES'
+          ? 'INTRA_STATE'
+          : prev.supplyType;
+
+      const nextFinal = recomputeReceiveFinalTotal(
+        nextItems,
+        nextSupplyType,
+        prev.roundOffMode,
+        prev.manualRoundOff
+      );
+
+      return {
+        ...prev,
+        pricingMode: mode,
+        supplyType: nextSupplyType,
+        items: nextItems,
+        vendorInvoiceTotal: prev.vendorTotalManuallyEdited ? prev.vendorInvoiceTotal : nextFinal,
+        validationError: null,
+      };
     });
   };
 
@@ -750,29 +994,52 @@ Please confirm receipt and delivery schedule.`;
     field: 'newlyReceivedQty' | 'actualRate',
     val: number
   ) => {
-    const updated = [...receiveModal.items];
-    const row = updated[idx];
-    if (field === 'newlyReceivedQty') {
-      row.newlyReceivedQty = Math.max(0, Number(val) || 0);
-    } else if (field === 'actualRate') {
-      row.actualRate = Math.max(0, Number(val) || 0);
-    }
-    updated[idx] = row;
+    setReceiveModal((prev) => {
+      const updated = prev.items.map((row, i) => {
+        if (i !== idx) return row;
+        if (field === 'newlyReceivedQty') {
+          return { ...row, newlyReceivedQty: Math.max(0, Number(val) || 0) };
+        }
+        return { ...row, actualRate: Math.max(0, Number(val) || 0) };
+      });
+      const nextFinal = recomputeReceiveFinalTotal(
+        updated,
+        prev.supplyType,
+        prev.roundOffMode,
+        prev.manualRoundOff
+      );
+      return {
+        ...prev,
+        items: updated,
+        pricingMode: field === 'actualRate' ? 'ACTUAL_SUPPLIER_INVOICE' : prev.pricingMode,
+        vendorInvoiceTotal: prev.vendorTotalManuallyEdited ? prev.vendorInvoiceTotal : nextFinal,
+        validationError: null,
+      };
+    });
+  };
 
-    const recalculatedTotal = updated.reduce(
-      (sum, it) => sum + it.newlyReceivedQty * it.actualRate,
-      0
-    );
-
-    setReceiveModal((prev) => ({
-      ...prev,
-      items: updated,
-      // If user hasn't typed a custom bill total, keep it synced
-      vendorInvoiceTotal:
-        prev.vendorInvoiceTotal === 0 || prev.vendorInvoiceTotal === undefined
-          ? Number(recalculatedTotal.toFixed(2))
-          : prev.vendorInvoiceTotal,
-    }));
+  const updateReceiveItemTaxDiscount = (
+    idx: number,
+    patch: Partial<ItemTaxDiscountControlValues>
+  ) => {
+    setReceiveModal((prev) => {
+      const updated = prev.items.map((row, i) =>
+        i === idx ? { ...row, ...patch } : row
+      );
+      const nextFinal = recomputeReceiveFinalTotal(
+        updated,
+        prev.supplyType,
+        prev.roundOffMode,
+        prev.manualRoundOff
+      );
+      return {
+        ...prev,
+        pricingMode: 'ACTUAL_SUPPLIER_INVOICE',
+        items: updated,
+        vendorInvoiceTotal: prev.vendorTotalManuallyEdited ? prev.vendorInvoiceTotal : nextFinal,
+        validationError: null,
+      };
+    });
   };
 
   // Image Upload Handling
@@ -802,20 +1069,66 @@ Please confirm receipt and delivery schedule.`;
     }
   };
 
-  // Calculations inside Receive Modal
-  const calculatedInvoiceTotal = Number(
-    receiveModal.items
-      .reduce((sum, it) => sum + it.newlyReceivedQty * it.actualRate, 0)
-      .toFixed(2)
+  // Unified GST & Discount Calculations inside Receive Modal
+  const receiveActualComputedLines = receiveModal.items.map((it) =>
+    computePurchaseLineTaxDiscount({
+      quantity: it.newlyReceivedQty,
+      rate: it.actualRate,
+      supplyType: receiveModal.supplyType,
+      discountEnabled: it.discountEnabled,
+      discountType: it.discountType,
+      discountValue: it.discountValue,
+      gstEnabled: it.gstEnabled,
+      gstPercent: it.gstPercent,
+      hsnSac: it.hsnSac,
+    })
   );
 
+  const receiveActualTotals = computePurchaseDocumentTotals(receiveActualComputedLines, {
+    supplyType: receiveModal.supplyType,
+    roundOffMode: receiveModal.roundOffMode,
+    manualRoundOff: receiveModal.manualRoundOff,
+  });
+
+  const receivePoEstimatedLines = receiveModal.items.map((it) =>
+    computePurchaseLineTaxDiscount({
+      quantity: it.orderedQty,
+      rate: it.estimatedRate,
+      supplyType: receiveModal.po?.supplyType === 'INTER_STATE' ? 'INTER_STATE' : 'INTRA_STATE',
+      discountEnabled: it.poDiscountEnabled,
+      discountType: it.poDiscountType,
+      discountValue: it.poDiscountValue,
+      gstEnabled: it.poGstEnabled,
+      gstPercent: it.poGstPercent,
+      hsnSac: it.poHsnSac,
+    })
+  );
+
+  const receivePoEstimatedTotals = computePurchaseDocumentTotals(receivePoEstimatedLines, {
+    supplyType: receiveModal.po?.supplyType === 'INTER_STATE' ? 'INTER_STATE' : 'INTRA_STATE',
+    roundOffMode: receiveModal.po?.roundOffMode || 'AUTO',
+    manualRoundOff: Number(receiveModal.po?.roundOff || 0),
+  });
+
+  const receivePoEstimateTotalValue =
+    receiveModal.po?.estimatedTotal ??
+    receiveModal.po?.totalEstimatedAmount ??
+    receivePoEstimatedTotals.finalTotal;
+
+  const receiveReconciliation = computePoVsInvoiceReconciliation({
+    poEstimatedTotal: receivePoEstimateTotalValue,
+    invoiceTotals: receiveActualTotals,
+    enteredVendorInvoiceTotal: receiveModal.vendorInvoiceTotal,
+  });
+
+  const calculatedInvoiceTotal = receiveActualTotals.finalTotal;
   const invoiceDifference = Number(
     Math.abs(calculatedInvoiceTotal - receiveModal.vendorInvoiceTotal).toFixed(2)
   );
-
   const hasInvoiceTotalMismatch = invoiceDifference > 0.05;
+  const hasPoVsActualDifference = Math.abs(receiveReconciliation.poVsActualDifference) > 0.01;
 
-  // Price hike check
+  // Price hike check (using effective unit rate / actual rate vs PO estimated rate)
   const priceHikedItems = receiveModal.items.filter((it) => {
     if (it.estimatedRate <= 0 || it.newlyReceivedQty <= 0) return false;
     const pct = ((it.actualRate - it.estimatedRate) / it.estimatedRate) * 100;
@@ -838,41 +1151,73 @@ Please confirm receipt and delivery schedule.`;
       return;
     }
 
+    const setErr = (msg: string) =>
+      setReceiveModal((prev) => ({ ...prev, validationError: msg }));
+
     if (!receiveModal.billNumber.trim()) {
-      alert('Please enter the Vendor Invoice / Bill Number.');
+      setErr('Please enter the Vendor Invoice / Bill Number.');
       return;
     }
 
     if (receiveModal.vendorInvoiceTotal <= 0) {
-      alert('Please enter the Vendor Invoice Total as stated on the physical bill.');
+      setErr('Please enter the Vendor Invoice Total as stated on the physical bill.');
       return;
     }
 
     const itemsReceiving = receiveModal.items.filter((it) => it.newlyReceivedQty > 0);
     if (itemsReceiving.length === 0) {
-      alert('Please specify a received quantity greater than 0 for at least one item.');
+      setErr('Please specify a received quantity greater than 0 for at least one item.');
       return;
     }
 
     if (hasPriceHike && !receiveModal.overrideReason.trim()) {
-      alert(
+      setErr(
         `Price hike detected (+${priceHikeThreshold}%). A manager safeguard override reason is required.`
       );
       return;
     }
 
     if (hasInvoiceTotalMismatch && !receiveModal.confirmDifference) {
-      alert(
-        `Invoice total mismatch of ${currencySymbol}${invoiceDifference.toFixed(
+      setErr(
+        `Printed bill mismatch of ${currencySymbol}${invoiceDifference.toFixed(
           2
-        )}. Please verify line totals or check "Confirm Invoice Difference" to proceed.`
+        )}. Please verify line values or check "Confirm Invoice Discrepancy" to proceed.`
+      );
+      return;
+    }
+
+    if (hasPoVsActualDifference && !receiveModal.confirmPoDifference) {
+      setErr(
+        'Actual Supplier Invoice differs from the PO Estimate. Please review the Bill Received Final Summary and check the confirmation box before receiving.'
       );
       return;
     }
 
     try {
       receiveSubmitLockRef.current = true;
-      setReceiveModal((prev) => ({ ...prev, isSubmitting: true }));
+      setReceiveModal((prev) => ({ ...prev, isSubmitting: true, validationError: null }));
+
+      // Backend authoritative validation of GST, Discount, HSN/SAC, and totals
+      await validatePurchaseCalculationsApi({
+        restaurantId: activeRestaurantId,
+        supplyType: receiveModal.supplyType,
+        roundOffMode: receiveModal.roundOffMode,
+        manualRoundOff: receiveModal.manualRoundOff,
+        poEstimatedTotal: receivePoEstimateTotalValue,
+        vendorInvoiceTotal: receiveModal.vendorInvoiceTotal,
+        items: itemsReceiving.map((it) => ({
+          itemId: it.itemId,
+          itemName: it.itemName,
+          quantity: it.newlyReceivedQty,
+          rate: it.actualRate,
+          discountEnabled: it.discountEnabled,
+          discountType: it.discountType,
+          discountValue: it.discountValue,
+          gstEnabled: it.gstEnabled,
+          gstPercent: it.gstPercent,
+          hsnSac: it.hsnSac,
+        })),
+      });
 
       // Upload invoice image if provided
       let invoiceImageUrl = '';
@@ -889,7 +1234,7 @@ Please confirm receipt and delivery schedule.`;
       }
 
       // Format payload for atomic receive transaction
-      const lineItems: ReceiveOrderLineItem[] = receiveModal.items.map((it) => {
+      const lineItems: ReceiveOrderLineItem[] = receiveModal.items.map((it, idx) => {
         const totalAfter = it.previouslyReceivedQty + it.newlyReceivedQty;
         const itemStatus: 'RECEIVED' | 'PARTIALLY_RECEIVED' | 'MISSING' =
           totalAfter >= it.orderedQty
@@ -897,6 +1242,7 @@ Please confirm receipt and delivery schedule.`;
             : totalAfter > 0
             ? 'PARTIALLY_RECEIVED'
             : 'MISSING';
+        const poLineComputed = receivePoEstimatedLines[idx];
 
         return {
           itemId: it.itemId,
@@ -906,8 +1252,14 @@ Please confirm receipt and delivery schedule.`;
           newlyReceivedQty: it.newlyReceivedQty,
           actualRate: it.actualRate,
           estimatedRate: it.estimatedRate,
-          estimatedAmount: Number((it.orderedQty * it.estimatedRate).toFixed(2)),
+          estimatedAmount: poLineComputed.finalAmount,
           itemStatus,
+          discountEnabled: it.discountEnabled,
+          discountType: it.discountType,
+          discountValue: it.discountValue,
+          gstEnabled: it.gstEnabled,
+          gstPercent: it.gstPercent,
+          hsnSac: it.hsnSac,
         };
       });
 
@@ -917,6 +1269,10 @@ Please confirm receipt and delivery schedule.`;
         billNumber: receiveModal.billNumber.trim(),
         billDate: receiveModal.billDate,
         vendorInvoiceTotal: receiveModal.vendorInvoiceTotal,
+        invoicePricingMode: receiveModal.pricingMode,
+        supplyType: receiveModal.supplyType,
+        roundOffMode: receiveModal.roundOffMode,
+        manualRoundOff: receiveModal.manualRoundOff,
         isOverride: hasPriceHike || hasInvoiceTotalMismatch,
         overrideReason:
           receiveModal.overrideReason ||
@@ -937,8 +1293,12 @@ Please confirm receipt and delivery schedule.`;
       setReceiveModal((prev) => ({ ...prev, isOpen: false, isSubmitting: false }));
     } catch (err: any) {
       console.error('Failed to receive purchase order:', err);
-      alert(err?.message || 'Failed to complete goods inward transaction. Please try again.');
-      setReceiveModal((prev) => ({ ...prev, isSubmitting: false }));
+      setReceiveModal((prev) => ({
+        ...prev,
+        isSubmitting: false,
+        validationError:
+          err?.message || 'Failed to complete goods inward transaction. Please try again.',
+      }));
     } finally {
       receiveSubmitLockRef.current = false;
     }
@@ -1347,8 +1707,28 @@ Please confirm receipt and delivery schedule.`;
                         const isReceivedStatus =
                           status === 'RECEIVED' || status === 'PARTIALLY_RECEIVED';
                         const lineAmount = isReceivedStatus
-                          ? Number((received * actualRate).toFixed(2))
-                          : Number((ordered * estRate).toFixed(2));
+                          ? Number(
+                              (
+                                item.actualFinalAmount ??
+                                Number((received * actualRate).toFixed(2))
+                              ).toFixed(2)
+                            )
+                          : Number(
+                              (
+                                item.finalAmount ??
+                                item.estimatedAmount ??
+                                Number((ordered * estRate).toFixed(2))
+                              ).toFixed(2)
+                            );
+                        const itemGstPct = isReceivedStatus
+                          ? Number(item.actualGstPercent ?? item.gstPercent ?? 0)
+                          : Number(item.gstPercent ?? 0);
+                        const itemDiscAmt = isReceivedStatus
+                          ? Number(item.actualDiscountAmount ?? item.discountAmount ?? 0)
+                          : Number(item.discountAmount ?? 0);
+                        const itemHsn = isReceivedStatus
+                          ? item.actualHsnSac || item.hsnSac || ''
+                          : item.hsnSac || '';
 
                         return (
                           <tr
@@ -1360,6 +1740,21 @@ Please confirm receipt and delivery schedule.`;
                             <td className="py-2 px-2 font-medium text-stone-800">
                               <div className="flex items-center gap-1.5 flex-wrap">
                                 <span>{item.itemName}</span>
+                                {itemHsn && (
+                                  <span className="text-[10px] font-mono text-stone-500 bg-stone-100 px-1.5 py-0.5 rounded">
+                                    HSN {itemHsn}
+                                  </span>
+                                )}
+                                {itemDiscAmt > 0 && (
+                                  <span className="text-[10px] font-mono font-semibold text-amber-800 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
+                                    Disc -{currencySymbol}{itemDiscAmt.toFixed(2)}
+                                  </span>
+                                )}
+                                {itemGstPct > 0 && (
+                                  <span className="text-[10px] font-mono font-semibold text-teal-800 bg-teal-50 px-1.5 py-0.5 rounded border border-teal-200">
+                                    GST {itemGstPct}%
+                                  </span>
+                                )}
                                 {item.isAddedAfterCreation && (
                                   <span
                                     title={
@@ -1454,6 +1849,21 @@ Please confirm receipt and delivery schedule.`;
                   <div className="flex flex-wrap items-center gap-3 text-[11px]">
                     <span>Created: {new Date(po.createdAt).toLocaleDateString()}</span>
                     <span>• {(po.items || []).length} items</span>
+                    {po.supplyType && (
+                      <span className="text-stone-600 font-semibold">
+                        • {po.supplyType === 'INTER_STATE' ? 'Inter-State (IGST)' : 'Intra-State (CGST+SGST)'}
+                      </span>
+                    )}
+                    {Number(po.totalDiscount || 0) > 0 && (
+                      <span className="text-amber-700 font-mono">
+                        • Disc: -{currencySymbol}{Number(po.totalDiscount).toFixed(2)}
+                      </span>
+                    )}
+                    {Number(po.totalGst || 0) > 0 && (
+                      <span className="text-teal-700 font-mono">
+                        • GST: {currencySymbol}{Number(po.totalGst).toFixed(2)}
+                      </span>
+                    )}
                     {po.lastItemsAddedAt && (
                       <span className="text-indigo-700 font-semibold">
                         • Updated: {new Date(po.lastItemsAddedAt).toLocaleDateString()} by{' '}
@@ -1474,21 +1884,16 @@ Please confirm receipt and delivery schedule.`;
                   </div>
 
                   <div className="flex items-center gap-4">
-                    <span className="text-stone-400">
-                      Est. Total: {currencySymbol}
+                    <span className="text-stone-500 font-mono">
+                      Est. PO Amount: {currencySymbol}
                       {totalEst.toFixed(2)}
                     </span>
                     {po.actualReceivedTotal ? (
-                      <span className="font-bold text-teal-800 text-sm">
-                        Inward Value: {currencySymbol}
+                      <span className="font-bold text-teal-800 text-sm font-mono">
+                        Actual Bill: {currencySymbol}
                         {po.actualReceivedTotal.toFixed(2)}
                       </span>
-                    ) : (
-                      <span className="font-bold text-stone-900 text-sm">
-                        Value: {currencySymbol}
-                        {totalEst.toFixed(2)}
-                      </span>
-                    )}
+                    ) : null}
                   </div>
                 </div>
 
@@ -1864,7 +2269,7 @@ Please confirm receipt and delivery schedule.`;
       </Modal>
 
       {/* ------------------------------------------------------------------- */}
-      {/* MODAL 4: RECEIVE ORDER & INVOICE VERIFICATION                       */}
+      {/* MODAL 4: RECEIVE ORDER & ACTUAL SUPPLIER INVOICE VERIFICATION       */}
       {/* ------------------------------------------------------------------- */}
       {(() => {
         const isReadOnlyReceived =
@@ -1873,6 +2278,7 @@ Please confirm receipt and delivery schedule.`;
               (receiveModal.po as any)?.poStatus ??
               (receiveModal.po as any)?.orderStatus
           ) === 'RECEIVED';
+        const isUsingPoValues = receiveModal.pricingMode === 'USE_PO_VALUES';
 
         return (
           <Modal
@@ -1881,14 +2287,14 @@ Please confirm receipt and delivery schedule.`;
             title={
               isReadOnlyReceived
                 ? `Received Order Details — ${receiveModal.po?.poNumber || ''}`
-                : 'Receive Order & Inward Invoice'
+                : 'Receive Order & Supplier Bill Verification'
             }
             subtitle={
               isReadOnlyReceived
                 ? `Completed delivery from ${receiveModal.po?.vendorName || ''} (view-only — stock & bill already recorded)`
-                : `Verify goods delivery for ${receiveModal.po?.poNumber} (${receiveModal.po?.vendorName})`
+                : `Verify goods delivery and supplier GST/discount invoice for ${receiveModal.po?.poNumber} (${receiveModal.po?.vendorName})`
             }
-            maxWidth="3xl"
+            maxWidth="4xl"
           >
             <form onSubmit={handleConfirmReceiveOrder} className="space-y-4">
               {isReadOnlyReceived && (
@@ -1898,6 +2304,100 @@ Please confirm receipt and delivery schedule.`;
                     This Purchase Order has already been received and recorded in <strong>Bill Records</strong>
                     {receiveModal.po?.billNumber ? ` (Bill #${receiveModal.po.billNumber})` : ''}. Reopening this screen does not duplicate the bill or alter stock.
                   </span>
+                </div>
+              )}
+
+              {receiveModal.validationError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2 text-xs text-rose-800">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{receiveModal.validationError}</span>
+                </div>
+              )}
+
+              {/* Option A vs Option B Mode Switcher + Supply Type */}
+              {!isReadOnlyReceived && (
+                <div className="p-3.5 bg-stone-50 rounded-xl border border-stone-200 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-bold text-stone-900">
+                        Supplier Invoice Pricing Mode
+                      </p>
+                      <p className="text-[11px] text-stone-500">
+                        Original Purchase Order estimates are always preserved separately from the actual supplier bill.
+                      </p>
+                    </div>
+                    <SupplyTypeSelector
+                      value={receiveModal.supplyType}
+                      onChange={(nextSupply) =>
+                        setReceiveModal((prev) => {
+                          const nextFinal = recomputeReceiveFinalTotal(
+                            prev.items,
+                            nextSupply,
+                            prev.roundOffMode,
+                            prev.manualRoundOff
+                          );
+                          return {
+                            ...prev,
+                            supplyType: nextSupply,
+                            pricingMode: 'ACTUAL_SUPPLIER_INVOICE',
+                            vendorInvoiceTotal: prev.vendorTotalManuallyEdited
+                              ? prev.vendorInvoiceTotal
+                              : nextFinal,
+                          };
+                        })
+                      }
+                      compact
+                      idPrefix="receive-po-supply"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      id="receive-mode-use-po"
+                      onClick={() => handleReceivePricingModeChange('USE_PO_VALUES')}
+                      className={`p-3 rounded-xl border text-left transition-colors ${
+                        isUsingPoValues
+                          ? 'bg-teal-50 border-teal-600 ring-1 ring-teal-600/20'
+                          : 'bg-white border-stone-200 hover:bg-stone-50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-stone-900">
+                          Option A: Use Purchase Order Values
+                        </span>
+                        {isUsingPoValues && (
+                          <CheckCircle2 className="w-4 h-4 text-teal-600 shrink-0" />
+                        )}
+                      </div>
+                      <p className="text-[11px] text-stone-500 mt-0.5">
+                        Auto-fill item rates, discounts, and GST directly from the Purchase Order.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="receive-mode-actual-invoice"
+                      onClick={() => handleReceivePricingModeChange('ACTUAL_SUPPLIER_INVOICE')}
+                      className={`p-3 rounded-xl border text-left transition-colors ${
+                        !isUsingPoValues
+                          ? 'bg-amber-50 border-amber-600 ring-1 ring-amber-600/20'
+                          : 'bg-white border-stone-200 hover:bg-stone-50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-stone-900">
+                          Option B: Enter Actual Supplier Invoice Values
+                        </span>
+                        {!isUsingPoValues && (
+                          <CheckCircle2 className="w-4 h-4 text-amber-600 shrink-0" />
+                        )}
+                      </div>
+                      <p className="text-[11px] text-stone-500 mt-0.5">
+                        Modify received qty, actual rate, discount (% or {currencySymbol}), GST %, HSN/SAC, and round off.
+                      </p>
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -1913,7 +2413,13 @@ Please confirm receipt and delivery schedule.`;
                     disabled={isReadOnlyReceived}
                     placeholder="e.g. INV-45821"
                     value={receiveModal.billNumber}
-                    onChange={(e) => setReceiveModal((prev) => ({ ...prev, billNumber: e.target.value }))}
+                    onChange={(e) =>
+                      setReceiveModal((prev) => ({
+                        ...prev,
+                        billNumber: e.target.value,
+                        validationError: null,
+                      }))
+                    }
                     className="w-full px-3 py-1.5 text-xs border border-stone-300 rounded-lg bg-white font-mono font-bold focus:outline-none focus:border-teal-500 disabled:bg-stone-100 disabled:text-stone-600"
                   />
                 </div>
@@ -1927,15 +2433,34 @@ Please confirm receipt and delivery schedule.`;
                     required
                     disabled={isReadOnlyReceived}
                     value={receiveModal.billDate}
-                    onChange={(e) => setReceiveModal((prev) => ({ ...prev, billDate: e.target.value }))}
+                    onChange={(e) =>
+                      setReceiveModal((prev) => ({ ...prev, billDate: e.target.value }))
+                    }
                     className="w-full px-3 py-1.5 text-xs border border-stone-300 rounded-lg bg-white focus:outline-none focus:border-teal-500 disabled:bg-stone-100 disabled:text-stone-600"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-bold text-stone-700 uppercase tracking-wider mb-1">
-                    Vendor Bill Total ({currencySymbol}) *
-                  </label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-[11px] font-bold text-stone-700 uppercase tracking-wider">
+                      Printed Bill Total ({currencySymbol}) *
+                    </label>
+                    {!isReadOnlyReceived && hasInvoiceTotalMismatch && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setReceiveModal((prev) => ({
+                            ...prev,
+                            vendorInvoiceTotal: calculatedInvoiceTotal,
+                            vendorTotalManuallyEdited: false,
+                          }))
+                        }
+                        className="text-[10px] font-bold text-teal-700 hover:underline"
+                      >
+                        Match {currencySymbol}{calculatedInvoiceTotal.toFixed(2)}
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="number"
                     step="0.01"
@@ -1947,6 +2472,8 @@ Please confirm receipt and delivery schedule.`;
                       setReceiveModal((prev) => ({
                         ...prev,
                         vendorInvoiceTotal: Number(e.target.value) || 0,
+                        vendorTotalManuallyEdited: true,
+                        validationError: null,
                       }))
                     }
                     className="w-full px-3 py-1.5 text-xs border border-stone-300 rounded-lg bg-white font-mono font-bold text-right focus:outline-none focus:border-teal-500 disabled:bg-stone-100 disabled:text-stone-600"
@@ -2010,153 +2537,258 @@ Please confirm receipt and delivery schedule.`;
                 </div>
               ) : null}
 
-              {/* Items Inward Verification Table */}
+              {/* Items Inward Verification List with Per-Item Actual GST & Discount */}
               <div className="border border-stone-200 rounded-xl overflow-hidden">
-                <div className="p-2.5 bg-stone-50 border-b border-stone-200 flex justify-between items-center text-xs">
+                <div className="p-2.5 bg-stone-50 border-b border-stone-200 flex flex-wrap justify-between items-center gap-2 text-xs">
                   <span className="font-bold text-stone-800 uppercase tracking-wider">
-                    Delivered Items &amp; Rates
+                    Delivered Items — PO Estimate vs Actual Supplier Invoice
                   </span>
                   <span className="text-stone-500 text-[11px]">
                     {isReadOnlyReceived
-                      ? 'Recorded quantities and rates'
-                      : 'Enter received quantities and actual invoice rates'}
+                      ? 'Recorded quantities, rates, discounts & GST'
+                      : isUsingPoValues
+                      ? 'Using PO values (switch to Option B or edit any item to override)'
+                      : 'Editing actual supplier invoice values'}
                   </span>
                 </div>
 
-                <div className="overflow-x-auto max-h-72 overflow-y-auto">
-                  <table className="w-full text-left text-xs text-stone-600">
-                    <thead className="bg-stone-100/70 border-b border-stone-200 text-[10px] uppercase text-stone-500 sticky top-0">
-                      <tr>
-                        <th className="py-2 px-3">Item</th>
-                        <th className="py-2 px-2 text-right">Ordered</th>
-                        <th className="py-2 px-2 text-right text-teal-800">Recv Qty</th>
-                        <th className="py-2 px-2 text-right text-amber-800">Missing</th>
-                        <th className="py-2 px-2 text-right">Est. Rate</th>
-                        <th className="py-2 px-2 text-right text-teal-800">Invoice Rate</th>
-                        <th className="py-2 px-2 text-right">Line Total</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-stone-100">
-                      {receiveModal.items.map((it, idx) => {
-                        const missing = isReadOnlyReceived
-                          ? Math.max(0, it.orderedQty - it.newlyReceivedQty)
-                          : Math.max(
-                              0,
-                              it.orderedQty - (it.previouslyReceivedQty + it.newlyReceivedQty)
-                            );
-                        const lineTotal = Number((it.newlyReceivedQty * it.actualRate).toFixed(2));
-                        const priceDiff = it.actualRate - it.estimatedRate;
-                        const priceDiffPct =
-                          it.estimatedRate > 0 ? (priceDiff / it.estimatedRate) * 100 : 0;
-                        const isHiked = priceDiffPct >= priceHikeThreshold;
-
-                        return (
-                          <tr key={it.itemId} className="hover:bg-stone-50">
-                            <td className="py-2.5 px-3 font-medium text-stone-900">
-                              <div>
-                                <span>{it.itemName}</span>
-                                {!isReadOnlyReceived && it.previouslyReceivedQty > 0 && (
-                                  <span className="block text-[10px] text-stone-400">
-                                    Prev received: {it.previouslyReceivedQty} {it.unit}
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-
-                            <td className="py-2.5 px-2 text-right font-semibold text-stone-700">
-                              {it.orderedQty} {it.unit}
-                            </td>
-
-                            <td className="py-2.5 px-2 text-right">
-                              <input
-                                type="number"
-                                min={0}
-                                step="any"
-                                disabled={isReadOnlyReceived}
-                                value={it.newlyReceivedQty}
-                                onChange={(e) =>
-                                  updateReceiveItemField(idx, 'newlyReceivedQty', Number(e.target.value))
-                                }
-                                className="w-20 px-2 py-1 text-xs border border-stone-300 rounded text-right font-bold text-teal-800 focus:outline-none focus:border-teal-500 disabled:bg-stone-100"
-                              />
-                            </td>
-
-                            <td className="py-2.5 px-2 text-right font-bold text-amber-700">
-                              {missing > 0 ? `${missing} ${it.unit}` : '0'}
-                            </td>
-
-                            <td className="py-2.5 px-2 text-right text-stone-500 font-mono">
-                              {currencySymbol}
-                              {it.estimatedRate.toFixed(2)}
-                            </td>
-
-                            <td className="py-2.5 px-2 text-right">
-                              <div className="flex flex-col items-end">
-                                <input
-                                  type="number"
-                                  min={0.01}
-                                  step="0.01"
-                                  disabled={isReadOnlyReceived}
-                                  value={it.actualRate}
-                                  onChange={(e) =>
-                                    updateReceiveItemField(idx, 'actualRate', Number(e.target.value))
-                                  }
-                                  className={`w-20 px-2 py-1 text-xs border rounded text-right font-mono font-bold focus:outline-none disabled:bg-stone-100 ${
-                                    isHiked
-                                      ? 'border-amber-400 bg-amber-50 text-amber-900'
-                                      : 'border-stone-300 text-stone-900 focus:border-teal-500'
-                                  }`}
-                                />
-                                {priceDiff !== 0 && (
-                                  <span
-                                    className={`text-[10px] font-mono mt-0.5 ${
-                                      priceDiff > 0 ? 'text-rose-600' : 'text-emerald-600'
-                                    }`}
-                                  >
-                                    {priceDiff > 0 ? '+' : ''}
-                                    {currencySymbol}
-                                    {priceDiff.toFixed(2)} ({priceDiffPct.toFixed(1)}%)
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-
-                            <td className="py-2.5 px-2 text-right font-bold text-stone-900 font-mono">
-                              {currencySymbol}
-                              {lineTotal.toFixed(2)}
-                            </td>
-                          </tr>
+                <div className="divide-y divide-stone-200 max-h-[380px] overflow-y-auto">
+                  {receiveModal.items.map((it, idx) => {
+                    const missing = isReadOnlyReceived
+                      ? Math.max(0, it.orderedQty - it.newlyReceivedQty)
+                      : Math.max(
+                          0,
+                          it.orderedQty - (it.previouslyReceivedQty + it.newlyReceivedQty)
                         );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                    const actualComputed = receiveActualComputedLines[idx];
+                    const poComputed = receivePoEstimatedLines[idx];
+                    const priceDiff = it.actualRate - it.estimatedRate;
+                    const priceDiffPct =
+                      it.estimatedRate > 0 ? (priceDiff / it.estimatedRate) * 100 : 0;
+                    const isHiked = priceDiffPct >= priceHikeThreshold;
+                    const lineDiff = Number(
+                      (actualComputed.finalAmount - poComputed.finalAmount).toFixed(2)
+                    );
 
-                {/* Total Comparison Row */}
-                <div className="p-3 bg-stone-50 border-t border-stone-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
-                  <div>
-                    <span className="text-stone-500">Calculated Items Total: </span>
-                    <span className="font-bold text-stone-900 font-mono text-sm">
-                      {currencySymbol}
-                      {calculatedInvoiceTotal.toFixed(2)}
-                    </span>
-                  </div>
+                    return (
+                      <div key={it.itemId} className="p-3 space-y-2.5 bg-white">
+                        <div className="grid grid-cols-12 gap-2 items-center text-xs">
+                          <div className="col-span-12 sm:col-span-4">
+                            <p className="font-bold text-stone-900">{it.itemName}</p>
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-stone-500 mt-0.5 font-mono">
+                              <span>
+                                PO: {it.orderedQty} {it.unit} @ {currencySymbol}{it.estimatedRate.toFixed(2)}
+                              </span>
+                              {poComputed.gstEnabled && poComputed.gstPercent > 0 && (
+                                <span className="text-teal-700">({poComputed.gstPercent}% GST)</span>
+                              )}
+                              {!isReadOnlyReceived && it.previouslyReceivedQty > 0 && (
+                                <span className="text-stone-400">
+                                  · Prev: {it.previouslyReceivedQty}
+                                </span>
+                              )}
+                            </div>
+                          </div>
 
-                  <div>
-                    {!hasInvoiceTotalMismatch ? (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-100 text-emerald-800 font-semibold text-[11px] border border-emerald-200">
-                        <CheckCircle2 className="w-3.5 h-3.5" /> Invoice Total Verified
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-100 text-amber-800 font-semibold text-[11px] border border-amber-200">
-                        <AlertTriangle className="w-3.5 h-3.5" /> Total Mismatch: Difference{' '}
-                        {currencySymbol}
-                        {invoiceDifference.toFixed(2)}
-                      </span>
-                    )}
-                  </div>
+                          <div className="col-span-4 sm:col-span-2">
+                            <label className="block text-[10px] font-bold uppercase text-teal-800 mb-0.5">
+                              Recv Qty ({it.unit})
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              step="any"
+                              disabled={isReadOnlyReceived}
+                              value={it.newlyReceivedQty}
+                              onChange={(e) =>
+                                updateReceiveItemField(
+                                  idx,
+                                  'newlyReceivedQty',
+                                  Number(e.target.value)
+                                )
+                              }
+                              className="w-full px-2 py-1 text-xs border border-stone-300 rounded text-right font-mono font-bold text-teal-800 focus:outline-none focus:border-teal-500 disabled:bg-stone-100"
+                            />
+                            {missing > 0 && (
+                              <span className="block text-[10px] text-amber-700 font-semibold text-right mt-0.5">
+                                Pending: {missing}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="col-span-4 sm:col-span-3">
+                            <label className="block text-[10px] font-bold uppercase text-stone-600 mb-0.5">
+                              Actual Rate ({currencySymbol})
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              step="any"
+                              disabled={isReadOnlyReceived}
+                              value={it.actualRate}
+                              onChange={(e) =>
+                                updateReceiveItemField(idx, 'actualRate', Number(e.target.value))
+                              }
+                              className={`w-full px-2 py-1 text-xs border rounded text-right font-mono font-bold focus:outline-none disabled:bg-stone-100 ${
+                                isHiked
+                                  ? 'border-amber-400 bg-amber-50 text-amber-900'
+                                  : 'border-stone-300 text-stone-900 focus:border-teal-500'
+                              }`}
+                            />
+                            {priceDiff !== 0 && (
+                              <span
+                                className={`block text-[10px] font-mono text-right mt-0.5 ${
+                                  priceDiff > 0 ? 'text-rose-600' : 'text-emerald-600'
+                                }`}
+                              >
+                                {priceDiff > 0 ? '+' : ''}
+                                {currencySymbol}
+                                {priceDiff.toFixed(2)} ({priceDiffPct.toFixed(1)}%)
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="col-span-4 sm:col-span-3 text-right font-mono">
+                            <span className="block text-[10px] font-bold uppercase text-stone-500">
+                              Actual Final
+                            </span>
+                            <span className="text-sm font-bold text-stone-900">
+                              {currencySymbol}
+                              {actualComputed.finalAmount.toFixed(2)}
+                            </span>
+                            {Math.abs(lineDiff) > 0.01 && (
+                              <span
+                                className={`block text-[10px] ${
+                                  lineDiff > 0 ? 'text-rose-600' : 'text-emerald-600'
+                                }`}
+                              >
+                                vs PO: {lineDiff > 0 ? '+' : ''}
+                                {currencySymbol}
+                                {lineDiff.toFixed(2)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <ItemTaxDiscountControls
+                          idPrefix={`receive-item-${it.itemId}`}
+                          currencySymbol={currencySymbol}
+                          supplyType={receiveModal.supplyType}
+                          disabled={isReadOnlyReceived}
+                          values={{
+                            discountEnabled: it.discountEnabled,
+                            discountType: it.discountType,
+                            discountValue: it.discountValue,
+                            gstEnabled: it.gstEnabled,
+                            gstPercent: it.gstPercent,
+                            hsnSac: it.hsnSac,
+                          }}
+                          computed={actualComputed}
+                          onChange={(patch) => updateReceiveItemTaxDiscount(idx, patch)}
+                        />
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
+
+              {/* BILL RECEIVED FINAL SUMMARY & PO VS ACTUAL RECONCILIATION */}
+              <PurchaseTotalsSummaryCard
+                title="Bill Received Final Summary"
+                subtitle={
+                  !hasInvoiceTotalMismatch
+                    ? 'Calculated supplier invoice matches printed bill total.'
+                    : `Printed bill differs from calculated invoice by ${currencySymbol}${invoiceDifference.toFixed(2)}.`
+                }
+                finalTotalLabel="Final Supplier Invoice Total"
+                totals={receiveActualTotals}
+                currencySymbol={currencySymbol}
+                editableRoundOff={!isReadOnlyReceived}
+                onRoundOffModeChange={(mode) =>
+                  setReceiveModal((prev) => {
+                    const nextFinal = recomputeReceiveFinalTotal(
+                      prev.items,
+                      prev.supplyType,
+                      mode,
+                      prev.manualRoundOff
+                    );
+                    return {
+                      ...prev,
+                      roundOffMode: mode,
+                      vendorInvoiceTotal: prev.vendorTotalManuallyEdited
+                        ? prev.vendorInvoiceTotal
+                        : nextFinal,
+                    };
+                  })
+                }
+                onManualRoundOffChange={(val) =>
+                  setReceiveModal((prev) => {
+                    const nextFinal = recomputeReceiveFinalTotal(
+                      prev.items,
+                      prev.supplyType,
+                      prev.roundOffMode,
+                      val
+                    );
+                    return {
+                      ...prev,
+                      manualRoundOff: val,
+                      vendorInvoiceTotal: prev.vendorTotalManuallyEdited
+                        ? prev.vendorInvoiceTotal
+                        : nextFinal,
+                    };
+                  })
+                }
+                extraTopRows={[
+                  {
+                    label: 'PO Estimated Total',
+                    value: `${currencySymbol}${receiveReconciliation.poEstimatedTotal.toLocaleString(
+                      'en-IN',
+                      { minimumFractionDigits: 2, maximumFractionDigits: 2 }
+                    )}`,
+                  },
+                  {
+                    label: 'Difference (Actual Invoice vs PO Estimate)',
+                    value: `${
+                      receiveReconciliation.poVsActualDifference > 0 ? '+' : ''
+                    }${currencySymbol}${receiveReconciliation.poVsActualDifference.toFixed(2)}`,
+                    tone:
+                      Math.abs(receiveReconciliation.poVsActualDifference) <= 0.01
+                        ? 'emerald'
+                        : receiveReconciliation.poVsActualDifference > 0
+                        ? 'rose'
+                        : 'amber',
+                  },
+                ]}
+              />
+
+              {/* Explicit Confirmation Gate when PO vs Actual differs */}
+              {!isReadOnlyReceived && hasPoVsActualDifference && (
+                <div className="p-3 bg-indigo-50 rounded-xl border border-indigo-200 space-y-1 text-xs">
+                  <label className="flex items-start gap-2 cursor-pointer font-semibold text-indigo-950">
+                    <input
+                      id="receive-confirm-po-diff"
+                      type="checkbox"
+                      checked={receiveModal.confirmPoDifference}
+                      onChange={(e) =>
+                        setReceiveModal((prev) => ({
+                          ...prev,
+                          confirmPoDifference: e.target.checked,
+                          validationError: null,
+                        }))
+                      }
+                      className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span>
+                      I have reviewed the Bill Received Final Summary and confirm saving the actual supplier invoice ({currencySymbol}
+                      {receiveActualTotals.finalTotal.toFixed(2)}) which differs from the PO estimate ({currencySymbol}
+                      {receiveReconciliation.poEstimatedTotal.toFixed(2)}) by{' '}
+                      {receiveReconciliation.poVsActualDifference > 0 ? '+' : ''}
+                      {currencySymbol}
+                      {receiveReconciliation.poVsActualDifference.toFixed(2)}.
+                    </span>
+                  </label>
+                </div>
+              )}
 
               {/* Warning & Override section for Price Hike */}
               {!isReadOnlyReceived && hasPriceHike && (
@@ -2193,13 +2825,14 @@ Please confirm receipt and delivery schedule.`;
                         setReceiveModal((prev) => ({
                           ...prev,
                           confirmDifference: e.target.checked,
+                          validationError: null,
                         }))
                       }
                       className="rounded text-rose-600 focus:ring-rose-500"
                     />
                     Confirm Invoice Discrepancy of {currencySymbol}
-                    {invoiceDifference.toFixed(2)} (Bill {currencySymbol}
-                    {receiveModal.vendorInvoiceTotal.toFixed(2)} vs Items {currencySymbol}
+                    {invoiceDifference.toFixed(2)} (Printed Bill {currencySymbol}
+                    {receiveModal.vendorInvoiceTotal.toFixed(2)} vs Calculated {currencySymbol}
                     {calculatedInvoiceTotal.toFixed(2)})
                   </label>
                   <p className="text-[10px] text-rose-700 pl-5">
@@ -2224,7 +2857,9 @@ Please confirm receipt and delivery schedule.`;
                     className="px-5 py-2 bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold rounded-lg shadow-xs disabled:opacity-50 transition-colors flex items-center gap-1.5"
                   >
                     <PackageCheck className="w-4 h-4" />
-                    {receiveModal.isSubmitting ? 'Updating Inventory...' : 'Receive Order & Update Stock'}
+                    {receiveModal.isSubmitting
+                      ? 'Validating & Updating Stock...'
+                      : 'Confirm Bill Received & Update Stock'}
                   </button>
                 )}
               </div>
@@ -2234,14 +2869,25 @@ Please confirm receipt and delivery schedule.`;
       })()}
 
       {/* ------------------------------------------------------------------- */}
-      {/* MODAL 5: EDIT DRAFT PURCHASE ORDER (TAX-FREE: QTY x RATE = AMOUNT)  */}
+      {/* MODAL 5: EDIT DRAFT PURCHASE ORDER (WITH GST & DISCOUNT)            */}
       {/* ------------------------------------------------------------------- */}
       <Modal
         isOpen={editPoModal.isOpen}
-        onClose={() => setEditPoModal({ isOpen: false, po: null, items: [], isSaving: false, error: null })}
+        onClose={() =>
+          setEditPoModal({
+            isOpen: false,
+            po: null,
+            supplyType: 'INTRA_STATE',
+            roundOffMode: 'AUTO',
+            manualRoundOff: 0,
+            items: [],
+            isSaving: false,
+            error: null,
+          })
+        }
         title={`Edit Purchase Order ${editPoModal.po?.poNumber || ''}`}
-        subtitle={`Supplier: ${editPoModal.po?.vendorName || ''} · Line Amount = Quantity × Rate`}
-        maxWidth="2xl"
+        subtitle={`Supplier: ${editPoModal.po?.vendorName || ''} · Item-wise GST & Discount Estimate`}
+        maxWidth="3xl"
       >
         <form onSubmit={handleSaveEditPo} className="space-y-4">
           {editPoModal.error && (
@@ -2251,110 +2897,185 @@ Please confirm receipt and delivery schedule.`;
             </div>
           )}
 
-          <div className="border border-stone-200 rounded-xl overflow-hidden">
-            <div className="overflow-x-auto max-h-80 overflow-y-auto">
-              <table className="w-full text-left text-xs text-stone-600">
-                <thead className="bg-stone-50 border-b border-stone-200 text-[10px] uppercase font-bold text-stone-500 sticky top-0">
-                  <tr>
-                    <th className="py-2.5 px-3">Item Name</th>
-                    <th className="py-2.5 px-2 text-right">Quantity</th>
-                    <th className="py-2.5 px-2 text-center">UOM</th>
-                    <th className="py-2.5 px-2 text-right">Rate ({currencySymbol})</th>
-                    <th className="py-2.5 px-3 text-right">Amount</th>
-                    <th className="py-2.5 px-2 text-center">Remove</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-stone-100">
-                  {editPoModal.items.map((row, idx) => {
-                    const lineAmount = Number(((Number(row.orderedQty) || 0) * (Number(row.estimatedRate) || 0)).toFixed(2));
-                    return (
-                      <tr key={`${row.itemId}-${idx}`} className="hover:bg-stone-50/60">
-                        <td className="py-2 px-3 font-medium text-stone-900">{row.itemName}</td>
-                        <td className="py-2 px-2 text-right">
-                          <input
-                            type="number"
-                            min={0.01}
-                            step="any"
-                            required
-                            value={row.orderedQty}
-                            onChange={(e) => {
-                              const val = Math.max(0, Number(e.target.value) || 0);
-                              setEditPoModal((prev) => ({
-                                ...prev,
-                                items: prev.items.map((it, i) => (i === idx ? { ...it, orderedQty: val } : it)),
-                              }));
-                            }}
-                            className="w-20 px-2 py-1 text-xs border border-stone-300 rounded text-right font-bold"
-                          />
-                        </td>
-                        <td className="py-2 px-2 text-center text-stone-500">{row.unit}</td>
-                        <td className="py-2 px-2 text-right">
-                          <input
-                            type="number"
-                            min={0}
-                            step="any"
-                            value={row.estimatedRate}
-                            onChange={(e) => {
-                              const val = Math.max(0, Number(e.target.value) || 0);
-                              setEditPoModal((prev) => ({
-                                ...prev,
-                                items: prev.items.map((it, i) => (i === idx ? { ...it, estimatedRate: val } : it)),
-                              }));
-                            }}
-                            className="w-24 px-2 py-1 text-xs border border-stone-300 rounded text-right font-mono font-bold"
-                          />
-                        </td>
-                        <td className="py-2 px-3 text-right font-mono font-bold text-stone-900">
-                          {currencySymbol}{lineAmount.toFixed(2)}
-                        </td>
-                        <td className="py-2 px-2 text-center">
-                          <button
-                            type="button"
-                            disabled={editPoModal.items.length <= 1}
-                            onClick={() =>
-                              setEditPoModal((prev) => ({
-                                ...prev,
-                                items: prev.items.filter((_, i) => i !== idx),
-                              }))
-                            }
-                            className="p-1 text-stone-400 hover:text-rose-600 disabled:opacity-30"
-                            title="Remove item"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold text-stone-700">GST Supply Type</span>
+            <SupplyTypeSelector
+              value={editPoModal.supplyType}
+              onChange={(nextSupply) =>
+                setEditPoModal((prev) => ({ ...prev, supplyType: nextSupply }))
+              }
+              compact
+              idPrefix="edit-po-supply"
+            />
+          </div>
 
-            {(() => {
-              const grandTotal = Number(
-                editPoModal.items
-                  .reduce((sum, r) => sum + Number(((Number(r.orderedQty) || 0) * (Number(r.estimatedRate) || 0)).toFixed(2)), 0)
-                  .toFixed(2)
-              );
+          <div className="border border-stone-200 rounded-xl overflow-hidden divide-y divide-stone-200 max-h-[380px] overflow-y-auto">
+            {editPoModal.items.map((row, idx) => {
+              const rowComputed = computePurchaseLineTaxDiscount({
+                quantity: Number(row.orderedQty) || 0,
+                rate: Number(row.estimatedRate) || 0,
+                supplyType: editPoModal.supplyType,
+                discountEnabled: row.discountEnabled,
+                discountType: row.discountType,
+                discountValue: row.discountValue,
+                gstEnabled: row.gstEnabled,
+                gstPercent: row.gstPercent,
+                hsnSac: row.hsnSac,
+              });
               return (
-                <div className="p-3.5 bg-stone-50 border-t border-stone-200 flex flex-col items-end gap-1 text-xs">
-                  <div className="flex justify-between w-52 text-stone-600">
-                    <span>Subtotal:</span>
-                    <span className="font-mono">{currencySymbol}{grandTotal.toFixed(2)}</span>
+                <div key={`${row.itemId}-${idx}`} className="p-3 space-y-2 bg-white">
+                  <div className="grid grid-cols-12 gap-2 items-center text-xs">
+                    <div className="col-span-12 sm:col-span-4 font-bold text-stone-900">
+                      {row.itemName}{' '}
+                      <span className="text-[11px] font-normal text-stone-500">({row.unit})</span>
+                    </div>
+                    <div className="col-span-4 sm:col-span-2">
+                      <label className="block text-[10px] font-bold uppercase text-stone-500 mb-0.5">
+                        Qty
+                      </label>
+                      <input
+                        type="number"
+                        min={0.01}
+                        step="any"
+                        required
+                        value={row.orderedQty}
+                        onChange={(e) => {
+                          const val = Math.max(0, Number(e.target.value) || 0);
+                          setEditPoModal((prev) => ({
+                            ...prev,
+                            items: prev.items.map((it, i) =>
+                              i === idx ? { ...it, orderedQty: val } : it
+                            ),
+                          }));
+                        }}
+                        className="w-full px-2 py-1 text-xs border border-stone-300 rounded text-right font-mono font-bold"
+                      />
+                    </div>
+                    <div className="col-span-4 sm:col-span-3">
+                      <label className="block text-[10px] font-bold uppercase text-stone-500 mb-0.5">
+                        Est. Rate ({currencySymbol})
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step="any"
+                        value={row.estimatedRate}
+                        onChange={(e) => {
+                          const val = Math.max(0, Number(e.target.value) || 0);
+                          setEditPoModal((prev) => ({
+                            ...prev,
+                            items: prev.items.map((it, i) =>
+                              i === idx ? { ...it, estimatedRate: val } : it
+                            ),
+                          }));
+                        }}
+                        className="w-full px-2 py-1 text-xs border border-stone-300 rounded text-right font-mono font-bold"
+                      />
+                    </div>
+                    <div className="col-span-3 sm:col-span-2 text-right font-mono">
+                      <span className="block text-[10px] font-bold uppercase text-stone-500">
+                        Est. Final
+                      </span>
+                      <span className="font-bold text-stone-900">
+                        {currencySymbol}
+                        {rowComputed.finalAmount.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="col-span-1 text-right">
+                      <button
+                        type="button"
+                        disabled={editPoModal.items.length <= 1}
+                        onClick={() =>
+                          setEditPoModal((prev) => ({
+                            ...prev,
+                            items: prev.items.filter((_, i) => i !== idx),
+                          }))
+                        }
+                        className="p-1 text-stone-400 hover:text-rose-600 disabled:opacity-30"
+                        title="Remove item"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex justify-between w-52 text-stone-900 font-bold text-sm pt-1.5 border-t border-stone-200">
-                    <span>Grand Total:</span>
-                    <span className="font-mono">{currencySymbol}{grandTotal.toFixed(2)}</span>
-                  </div>
+                  <ItemTaxDiscountControls
+                    idPrefix={`edit-po-${row.itemId}-${idx}`}
+                    currencySymbol={currencySymbol}
+                    supplyType={editPoModal.supplyType}
+                    values={{
+                      discountEnabled: row.discountEnabled,
+                      discountType: row.discountType,
+                      discountValue: row.discountValue,
+                      gstEnabled: row.gstEnabled,
+                      gstPercent: row.gstPercent,
+                      hsnSac: row.hsnSac,
+                    }}
+                    computed={rowComputed}
+                    onChange={(patch) =>
+                      setEditPoModal((prev) => ({
+                        ...prev,
+                        items: prev.items.map((it, i) =>
+                          i === idx ? { ...it, ...patch } : it
+                        ),
+                      }))
+                    }
+                  />
                 </div>
               );
-            })()}
+            })}
           </div>
+
+          {(() => {
+            const editLines = editPoModal.items.map((row) =>
+              computePurchaseLineTaxDiscount({
+                quantity: Number(row.orderedQty) || 0,
+                rate: Number(row.estimatedRate) || 0,
+                supplyType: editPoModal.supplyType,
+                discountEnabled: row.discountEnabled,
+                discountType: row.discountType,
+                discountValue: row.discountValue,
+                gstEnabled: row.gstEnabled,
+                gstPercent: row.gstPercent,
+                hsnSac: row.hsnSac,
+              })
+            );
+            const editTotals = computePurchaseDocumentTotals(editLines, {
+              supplyType: editPoModal.supplyType,
+              roundOffMode: editPoModal.roundOffMode,
+              manualRoundOff: editPoModal.manualRoundOff,
+            });
+            return (
+              <PurchaseTotalsSummaryCard
+                title="Estimated PO Summary"
+                finalTotalLabel="Estimated PO Amount"
+                totals={editTotals}
+                currencySymbol={currencySymbol}
+                editableRoundOff
+                onRoundOffModeChange={(mode) =>
+                  setEditPoModal((prev) => ({ ...prev, roundOffMode: mode }))
+                }
+                onManualRoundOffChange={(val) =>
+                  setEditPoModal((prev) => ({ ...prev, manualRoundOff: val }))
+                }
+              />
+            );
+          })()}
 
           <div className="pt-2 flex justify-end gap-2 border-t border-stone-100">
             <button
               type="button"
-              onClick={() => setEditPoModal({ isOpen: false, po: null, items: [], isSaving: false, error: null })}
+              onClick={() =>
+                setEditPoModal({
+                  isOpen: false,
+                  po: null,
+                  supplyType: 'INTRA_STATE',
+                  roundOffMode: 'AUTO',
+                  manualRoundOff: 0,
+                  items: [],
+                  isSaving: false,
+                  error: null,
+                })
+              }
               className="px-4 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 rounded-lg"
             >
               Cancel

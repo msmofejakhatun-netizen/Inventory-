@@ -68,6 +68,8 @@ export interface WhatsAppMessageRecord {
   status: WhatsAppMessageStatus;
   messageBody?: string;
   mediaType?: 'image' | 'text';
+  messageKind?: 'INITIAL_PO' | 'RESEND_PO' | 'UPDATED_PO' | 'ORIGINAL_PO' | 'TEST';
+  poRevisionTag?: string;
   mediaId?: string;
   imageUrl?: string;
   createdAt: string;

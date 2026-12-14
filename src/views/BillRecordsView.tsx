@@ -57,6 +57,7 @@ import {
   getLocalDateKey,
   resolveSafeTimeZone,
 } from '../utils/issueManagement';
+import { resolveLegacySafeLineTaxDiscount } from '../utils/purchaseTaxDiscount';
 
 const DATE_PRESETS: { id: BillDatePreset; label: string }[] = [
   { id: 'ALL', label: 'All Bills' },
@@ -233,10 +234,18 @@ export const BillRecordsView: React.FC = () => {
       'Entry Date',
       'Source',
       'PO Number',
+      'Supply Type',
       'Items Count',
+      'Gross Subtotal',
+      'Total Discount',
+      'Taxable Value',
+      'CGST',
+      'SGST',
+      'IGST',
+      'Total GST',
+      'Round Off',
       'Stock Subtotal',
       'Non-Stock Subtotal',
-      'Tax / GST',
       'Grand Total',
       'Payment Status',
     ];
@@ -252,10 +261,18 @@ export const BillRecordsView: React.FC = () => {
         formatDateTimeInTimeZone(bill.receivedAt || bill.createdAt, timeZone),
         source === 'PURCHASE_ORDER' ? 'Purchase Order' : 'Purchase Inward',
         bill.poNumber || '',
+        breakdown.supplyType === 'INTER_STATE' ? 'Inter-State (IGST)' : 'Intra-State (CGST+SGST)',
         Array.isArray(bill.items) ? bill.items.length : 0,
+        breakdown.grossSubtotal.toFixed(2),
+        breakdown.totalDiscount.toFixed(2),
+        breakdown.taxableValue.toFixed(2),
+        breakdown.cgstTotal.toFixed(2),
+        breakdown.sgstTotal.toFixed(2),
+        breakdown.igstTotal.toFixed(2),
+        breakdown.totalGst.toFixed(2),
+        breakdown.roundOff.toFixed(2),
         breakdown.stockSubtotal.toFixed(2),
         breakdown.nonStockSubtotal.toFixed(2),
-        breakdown.taxAmount.toFixed(2),
         breakdown.grandTotal.toFixed(2),
         payInfo.displayStatus,
       ];
@@ -401,8 +418,10 @@ export const BillRecordsView: React.FC = () => {
           title="Total Purchase Amount"
           value={formatMoney(summary.totalPurchaseAmount)}
           subtitle={
-            summary.taxRecordedTotal > 0
-              ? `Includes ${formatMoney(summary.taxRecordedTotal)} historical GST`
+            summary.totalGstRecorded > 0 || summary.totalDiscountRecorded > 0
+              ? `${summary.totalGstRecorded > 0 ? `GST: ${formatMoney(summary.totalGstRecorded)}` : ''}${
+                  summary.totalGstRecorded > 0 && summary.totalDiscountRecorded > 0 ? ' · ' : ''
+                }${summary.totalDiscountRecorded > 0 ? `Disc: -${formatMoney(summary.totalDiscountRecorded)}` : ''}`
               : 'Stock + Non-Stock combined'
           }
           icon={IndianRupee}
@@ -731,6 +750,21 @@ export const BillRecordsView: React.FC = () => {
                         </td>
                         <td className="py-3 px-4 text-right font-mono font-bold text-stone-900 tabular-nums whitespace-nowrap">
                           <span>{formatMoney(effectiveTotal)}</span>
+                          {(breakdown.totalDiscount > 0 || breakdown.totalGst > 0) && (
+                            <span className="block text-[10px] font-normal text-stone-500">
+                              {breakdown.totalDiscount > 0 && (
+                                <span className="text-emerald-700">
+                                  Disc -{formatMoney(breakdown.totalDiscount)}
+                                </span>
+                              )}
+                              {breakdown.totalDiscount > 0 && breakdown.totalGst > 0 && ' · '}
+                              {breakdown.totalGst > 0 && (
+                                <span className="text-sky-700">
+                                  GST {formatMoney(breakdown.totalGst)}
+                                </span>
+                              )}
+                            </span>
+                          )}
                           {hasCorrections && Math.abs(effectiveTotal - breakdown.grandTotal) > 0.009 && (
                             <span className="block text-[10px] font-normal text-stone-400 line-through">
                               Orig: {formatMoney(breakdown.grandTotal)}
@@ -868,6 +902,13 @@ export const BillRecordsView: React.FC = () => {
                       <span className="text-base font-bold font-mono text-stone-900 tabular-nums">
                         {formatMoney(effectiveTotal)}
                       </span>
+                      {(breakdown.totalDiscount > 0 || breakdown.totalGst > 0) && (
+                        <span className="block text-[10px] font-mono text-stone-500">
+                          {breakdown.totalDiscount > 0 && `Disc -${formatMoney(breakdown.totalDiscount)}`}
+                          {breakdown.totalDiscount > 0 && breakdown.totalGst > 0 && ' · '}
+                          {breakdown.totalGst > 0 && `GST ${formatMoney(breakdown.totalGst)}`}
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2">
@@ -917,16 +958,26 @@ export const BillRecordsView: React.FC = () => {
           subtitle={`Vendor: ${viewingBill.vendorName || 'Supplier'} · Invoice Date: ${formatDateKeyReadable(
             normalizeBillDateKey(viewingBill, timeZone)
           )}`}
-          maxWidth="2xl"
+          maxWidth="4xl"
         >
           {(() => {
             const itemsList = Array.isArray(viewingBill.items) ? viewingBill.items : [];
             const breakdown = computeBillFinancialBreakdown(viewingBill);
             const source = resolveBillSource(viewingBill);
             const payInfo = getPurchasePaymentInfo(viewingBill);
+            const resolvedRows = itemsList.map((item) => ({
+              raw: item,
+              calc: resolveLegacySafeLineTaxDiscount(item, breakdown.supplyType),
+            }));
+            const showDiscount =
+              breakdown.totalDiscount > 0 ||
+              resolvedRows.some((r) => r.calc.discountAmount > 0 || r.calc.discountEnabled);
             const showTax =
+              breakdown.totalGst > 0 ||
               breakdown.taxAmount > 0 ||
-              itemsList.some((it) => (Number(it.taxPercent) || 0) > 0);
+              resolvedRows.some((r) => r.calc.gstPercent > 0 || r.calc.gstEnabled);
+            const showHsn = resolvedRows.some((r) => Boolean(r.calc.hsnSac));
+            const showTaxBreakdownCols = showDiscount || showTax;
             const entryTimestamp = viewingBill.receivedAt || viewingBill.createdAt;
             const locked = isBillLockedForEditing(viewingBill);
             const billCorrectionList = correctionsByBillId.get(viewingBill.id) || [];
@@ -935,6 +986,8 @@ export const BillRecordsView: React.FC = () => {
               viewingBill.correctedTotalAmount !== undefined && viewingBill.correctedTotalAmount !== null
                 ? Number(viewingBill.correctedTotalAmount)
                 : breakdown.grandTotal;
+            const tableColCount =
+              6 + (showHsn ? 1 : 0) + (showDiscount ? 1 : 0) + (showTaxBreakdownCols ? 1 : 0) + (showTax ? 1 : 0);
 
             return (
               <div className="space-y-4 text-xs">
@@ -957,7 +1010,7 @@ export const BillRecordsView: React.FC = () => {
                             : 'RECEIVED – BILL LOCKED'}
                         </p>
                         <p className="text-[11px] text-teal-800 mt-0.5">
-                          Original received items, quantities, rates, vendor, and invoice details are permanently locked against direct edits or deletion.
+                          Original received items, quantities, rates, discount, GST, vendor, and invoice details are permanently locked against direct edits or deletion.
                           {viewingBill.lockedAt &&
                             ` Locked on ${formatDateTimeInTimeZone(viewingBill.lockedAt, timeZone)}.`}
                         </p>
@@ -966,8 +1019,55 @@ export const BillRecordsView: React.FC = () => {
                   </div>
                 )}
 
+                {/* PO vs Actual Supplier Invoice Reconciliation Banner */}
+                {breakdown.poEstimatedTotal !== undefined && (
+                  <div
+                    className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-3 ${
+                      Math.abs(breakdown.poVsActualDifference || 0) > 0.009
+                        ? 'bg-amber-50 border-amber-200 text-amber-950'
+                        : 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+                    }`}
+                  >
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-wide">
+                        Purchase Order vs Actual Supplier Invoice
+                      </p>
+                      <p className="text-[11px] opacity-85 mt-0.5">
+                        {viewingBill.receivePricingMode === 'ACTUAL_SUPPLIER_INVOICE'
+                          ? 'Received using Actual Supplier Invoice Values'
+                          : 'Received using Purchase Order Estimated Values'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-4 font-mono text-xs">
+                      <div>
+                        <span className="block text-[10px] uppercase opacity-70">Est. PO Total</span>
+                        <span className="font-bold">{formatMoney(breakdown.poEstimatedTotal)}</span>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] uppercase opacity-70">Actual Bill</span>
+                        <span className="font-bold">{formatMoney(breakdown.grandTotal)}</span>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] uppercase opacity-70">Difference</span>
+                        <span
+                          className={`font-bold ${
+                            (breakdown.poVsActualDifference || 0) > 0.009
+                              ? 'text-amber-800'
+                              : (breakdown.poVsActualDifference || 0) < -0.009
+                              ? 'text-emerald-700'
+                              : ''
+                          }`}
+                        >
+                          {(breakdown.poVsActualDifference || 0) >= 0 ? '+' : ''}
+                          {formatMoney(breakdown.poVsActualDifference || 0)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {/* Bill Metadata Summary */}
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 p-3.5 bg-stone-50 rounded-xl border border-stone-200">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 p-3.5 bg-stone-50 rounded-xl border border-stone-200">
                   <div>
                     <span className="text-[10px] font-bold uppercase text-stone-500 block">
                       Vendor
@@ -996,6 +1096,16 @@ export const BillRecordsView: React.FC = () => {
                   </div>
                   <div>
                     <span className="text-[10px] font-bold uppercase text-stone-500 block">
+                      Tax Regime
+                    </span>
+                    <span className="font-semibold text-stone-900">
+                      {breakdown.supplyType === 'INTER_STATE'
+                        ? 'Inter-State (IGST)'
+                        : 'Intra-State (CGST + SGST)'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-bold uppercase text-stone-500 block">
                       Bill Date
                     </span>
                     <span className="font-medium text-stone-800">
@@ -1010,7 +1120,7 @@ export const BillRecordsView: React.FC = () => {
                       {formatDateTimeInTimeZone(entryTimestamp, timeZone)}
                     </span>
                   </div>
-                  <div>
+                  <div className="col-span-2">
                     <span className="text-[10px] font-bold uppercase text-stone-500 block">
                       Payment Status
                     </span>
@@ -1040,37 +1150,31 @@ export const BillRecordsView: React.FC = () => {
                       <thead className="bg-stone-50 border-b border-stone-200 text-[10px] uppercase font-bold text-stone-500">
                         <tr>
                           <th className="py-2.5 px-3">Item</th>
-                          <th className="py-2.5 px-3">Treatment</th>
-                          <th className="py-2.5 px-3 text-right">Qty</th>
-                          <th className="py-2.5 px-3 text-center">UOM</th>
-                          <th className="py-2.5 px-3 text-right">Rate</th>
-                          {showTax && <th className="py-2.5 px-3 text-right">GST %</th>}
-                          <th className="py-2.5 px-3 text-right">Amount</th>
+                          {showHsn && <th className="py-2.5 px-2.5">HSN/SAC</th>}
+                          <th className="py-2.5 px-2.5">Treatment</th>
+                          <th className="py-2.5 px-2.5 text-right">Qty</th>
+                          <th className="py-2.5 px-2 text-center">UOM</th>
+                          <th className="py-2.5 px-2.5 text-right">Rate</th>
+                          {showDiscount && <th className="py-2.5 px-2.5 text-right">Discount</th>}
+                          {showTaxBreakdownCols && <th className="py-2.5 px-2.5 text-right">Taxable</th>}
+                          {showTax && (
+                            <th className="py-2.5 px-2.5 text-right">
+                              {breakdown.supplyType === 'INTER_STATE' ? 'IGST' : 'GST (CGST+SGST)'}
+                            </th>
+                          )}
+                          <th className="py-2.5 px-3 text-right">Final Amount</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-stone-100">
-                        {itemsList.length === 0 ? (
+                        {resolvedRows.length === 0 ? (
                           <tr>
-                            <td colSpan={showTax ? 7 : 6} className="py-6 text-center text-stone-400">
+                            <td colSpan={tableColCount} className="py-6 text-center text-stone-400">
                               No itemized lines recorded on this historical bill.
                             </td>
                           </tr>
                         ) : (
-                          itemsList.map((item, idx) => {
-                            const qty = Number(item.quantity) || 0;
-                            const rate = Number(item.purchaseRate ?? item.rate ?? 0) || 0;
-                            const lineAmount =
-                              item.total !== undefined &&
-                              item.total !== null &&
-                              Number.isFinite(Number(item.total))
-                                ? Number(item.total)
-                                : item.amount !== undefined &&
-                                  item.amount !== null &&
-                                  Number.isFinite(Number(item.amount))
-                                ? Number(item.amount)
-                                : Number((qty * rate).toFixed(2));
+                          resolvedRows.map(({ raw: item, calc }, idx) => {
                             const treatment = getBillItemStockTreatment(item);
-
                             return (
                               <tr key={`${item.itemId || idx}-${idx}`} className="hover:bg-stone-50/60">
                                 <td className="py-2.5 px-3 font-medium text-stone-900">
@@ -1081,7 +1185,12 @@ export const BillRecordsView: React.FC = () => {
                                     </span>
                                   )}
                                 </td>
-                                <td className="py-2.5 px-3 text-[11px] whitespace-nowrap">
+                                {showHsn && (
+                                  <td className="py-2.5 px-2.5 font-mono text-[11px] text-stone-600">
+                                    {calc.hsnSac || '—'}
+                                  </td>
+                                )}
+                                <td className="py-2.5 px-2.5 text-[11px] whitespace-nowrap">
                                   <span
                                     className={
                                       treatment === 'BILL_RECORD_ONLY'
@@ -1090,26 +1199,58 @@ export const BillRecordsView: React.FC = () => {
                                     }
                                   >
                                     {treatment === 'BILL_RECORD_ONLY'
-                                      ? 'Bill Record Only'
-                                      : 'Add to Inventory'}
+                                      ? 'Bill Only'
+                                      : 'Inventory'}
                                   </span>
                                 </td>
-                                <td className="py-2.5 px-3 text-right font-bold text-stone-900 tabular-nums">
-                                  {qty}
+                                <td className="py-2.5 px-2.5 text-right font-bold text-stone-900 tabular-nums">
+                                  {calc.quantity}
                                 </td>
-                                <td className="py-2.5 px-3 text-center text-stone-500">
+                                <td className="py-2.5 px-2 text-center text-stone-500">
                                   {item.unit || '—'}
                                 </td>
-                                <td className="py-2.5 px-3 text-right font-mono tabular-nums text-stone-700">
-                                  {formatMoney(rate)}
+                                <td className="py-2.5 px-2.5 text-right font-mono tabular-nums text-stone-700">
+                                  {formatMoney(calc.rate)}
                                 </td>
-                                {showTax && (
-                                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-stone-500">
-                                    {Number(item.taxPercent) || 0}%
+                                {showDiscount && (
+                                  <td className="py-2.5 px-2.5 text-right font-mono tabular-nums text-emerald-700 whitespace-nowrap">
+                                    {calc.discountAmount > 0 ? (
+                                      <div>
+                                        <span>-{formatMoney(calc.discountAmount)}</span>
+                                        {calc.discountType === 'PERCENT' && calc.discountValue > 0 && (
+                                          <span className="block text-[10px] text-emerald-600">
+                                            ({calc.discountValue}%)
+                                          </span>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <span className="text-stone-400">—</span>
+                                    )}
                                   </td>
                                 )}
-                                <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-stone-900">
-                                  {formatMoney(lineAmount)}
+                                {showTaxBreakdownCols && (
+                                  <td className="py-2.5 px-2.5 text-right font-mono tabular-nums text-stone-800 whitespace-nowrap">
+                                    {formatMoney(calc.taxableAmount)}
+                                  </td>
+                                )}
+                                {showTax && (
+                                  <td className="py-2.5 px-2.5 text-right font-mono tabular-nums text-sky-800 whitespace-nowrap">
+                                    {calc.gstEnabled && calc.gstPercent > 0 ? (
+                                      <div>
+                                        <span className="font-semibold">{formatMoney(calc.gstAmount)}</span>
+                                        <span className="block text-[10px] text-stone-500">
+                                          {breakdown.supplyType === 'INTER_STATE'
+                                            ? `IGST ${calc.gstPercent}%`
+                                            : `${calc.cgstPercent}% + ${calc.sgstPercent}%`}
+                                        </span>
+                                      </div>
+                                    ) : (
+                                      <span className="text-stone-400">0%</span>
+                                    )}
+                                  </td>
+                                )}
+                                <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-stone-900 whitespace-nowrap">
+                                  {formatMoney(calc.finalAmount)}
                                 </td>
                               </tr>
                             );
@@ -1123,13 +1264,13 @@ export const BillRecordsView: React.FC = () => {
                   <div className="p-3.5 bg-stone-50 border-t border-stone-200 flex flex-col items-end gap-1">
                     {breakdown.nonStockSubtotal > 0 && (
                       <>
-                        <div className="flex justify-between w-64 text-emerald-800">
+                        <div className="flex justify-between w-72 text-emerald-800">
                           <span>Stock Purchases:</span>
                           <span className="font-mono tabular-nums">
                             {formatMoney(breakdown.stockSubtotal)}
                           </span>
                         </div>
-                        <div className="flex justify-between w-64 text-stone-600">
+                        <div className="flex justify-between w-72 text-stone-600">
                           <span>Non-Stock (Bill Only):</span>
                           <span className="font-mono tabular-nums">
                             {formatMoney(breakdown.nonStockSubtotal)}
@@ -1137,35 +1278,86 @@ export const BillRecordsView: React.FC = () => {
                         </div>
                       </>
                     )}
-                    <div className="flex justify-between w-64 text-stone-600">
-                      <span>Original Bill Total:</span>
+                    {showTaxBreakdownCols && (
+                      <div className="flex justify-between w-72 text-stone-600">
+                        <span>Gross Subtotal:</span>
+                        <span className="font-mono tabular-nums">
+                          {formatMoney(breakdown.grossSubtotal)}
+                        </span>
+                      </div>
+                    )}
+                    {breakdown.totalDiscount > 0 && (
+                      <div className="flex justify-between w-72 text-emerald-700 font-medium">
+                        <span>Total Discount:</span>
+                        <span className="font-mono tabular-nums">
+                          -{formatMoney(breakdown.totalDiscount)}
+                        </span>
+                      </div>
+                    )}
+                    {showTaxBreakdownCols && (
+                      <div className="flex justify-between w-72 text-stone-800 font-semibold">
+                        <span>Taxable Value:</span>
+                        <span className="font-mono tabular-nums">
+                          {formatMoney(breakdown.taxableValue)}
+                        </span>
+                      </div>
+                    )}
+                    {showTax && breakdown.supplyType === 'INTRA_STATE' && (
+                      <>
+                        <div className="flex justify-between w-72 text-sky-800">
+                          <span>Total CGST:</span>
+                          <span className="font-mono tabular-nums">
+                            {formatMoney(breakdown.cgstTotal)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between w-72 text-sky-800">
+                          <span>Total SGST:</span>
+                          <span className="font-mono tabular-nums">
+                            {formatMoney(breakdown.sgstTotal)}
+                          </span>
+                        </div>
+                      </>
+                    )}
+                    {showTax && breakdown.supplyType === 'INTER_STATE' && (
+                      <div className="flex justify-between w-72 text-sky-800">
+                        <span>Total IGST:</span>
+                        <span className="font-mono tabular-nums">
+                          {formatMoney(breakdown.igstTotal)}
+                        </span>
+                      </div>
+                    )}
+                    {Math.abs(breakdown.roundOff) > 0.001 && (
+                      <div className="flex justify-between w-72 text-stone-600">
+                        <span>Round Off:</span>
+                        <span className="font-mono tabular-nums">
+                          {breakdown.roundOff >= 0 ? '+' : ''}
+                          {formatMoney(breakdown.roundOff)}
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex justify-between w-72 text-stone-700 font-semibold pt-1 border-t border-stone-200">
+                      <span>Original Final Invoice Total:</span>
                       <span className="font-mono tabular-nums">
                         {formatMoney(breakdown.grandTotal)}
                       </span>
                     </div>
-                    {showTax && (
-                      <div className="flex justify-between w-64 text-stone-600">
-                        <span>GST / Tax (Historical):</span>
-                        <span className="font-mono tabular-nums">
-                          {formatMoney(breakdown.taxAmount)}
-                        </span>
-                      </div>
-                    )}
                     {hasCorrections && (
-                      <div className="flex justify-between w-64 text-amber-800 font-semibold">
-                        <span>Correction Adjustment:</span>
-                        <span className="font-mono tabular-nums">
-                          {(viewingBill.correctionAdjustmentTotal || 0) >= 0 ? '+' : ''}
-                          {formatMoney(viewingBill.correctionAdjustmentTotal || 0)}
-                        </span>
-                      </div>
+                      <>
+                        <div className="flex justify-between w-72 text-amber-800 font-semibold">
+                          <span>Correction Adjustment:</span>
+                          <span className="font-mono tabular-nums">
+                            {(viewingBill.correctionAdjustmentTotal || 0) >= 0 ? '+' : ''}
+                            {formatMoney(viewingBill.correctionAdjustmentTotal || 0)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between w-72 text-stone-900 font-bold text-sm pt-1.5 border-t border-stone-200">
+                          <span>Adjusted Net Total:</span>
+                          <span className="font-mono tabular-nums">
+                            {formatMoney(effectiveTotal)}
+                          </span>
+                        </div>
+                      </>
                     )}
-                    <div className="flex justify-between w-64 text-stone-900 font-bold text-sm pt-1.5 border-t border-stone-200">
-                      <span>{hasCorrections ? 'Adjusted Net Total:' : 'Grand Total:'}</span>
-                      <span className="font-mono tabular-nums">
-                        {formatMoney(effectiveTotal)}
-                      </span>
-                    </div>
                   </div>
                 </div>
 
@@ -1219,7 +1411,15 @@ export const BillRecordsView: React.FC = () => {
 
                           <div className="space-y-1">
                             {(corr.itemDeltas || [])
-                              .filter((d) => d.quantityDelta !== 0 || d.rateDelta !== 0)
+                              .filter(
+                                (d) =>
+                                  d.quantityDelta !== 0 ||
+                                  d.rateDelta !== 0 ||
+                                  d.amountDelta !== 0 ||
+                                  (d.previousGstPercent ?? 0) !== (d.correctedGstPercent ?? 0) ||
+                                  (d.previousDiscountAmount ?? 0) !== (d.correctedDiscountAmount ?? 0) ||
+                                  (d.previousHsnSac || '') !== (d.correctedHsnSac || '')
+                              )
                               .map((delta, dIdx) => (
                                 <div
                                   key={`${corr.id}_${delta.itemId}_${dIdx}`}
@@ -1232,6 +1432,20 @@ export const BillRecordsView: React.FC = () => {
                                     Qty: {delta.previousQuantity} → <strong>{delta.correctedQuantity}</strong> {delta.unit}
                                     {' · '}
                                     Rate: {formatMoney(delta.previousRate)} → <strong>{formatMoney(delta.correctedRate)}</strong>
+                                    {((delta.previousDiscountAmount ?? 0) !== (delta.correctedDiscountAmount ?? 0)) && (
+                                      <>
+                                        {' · '}
+                                        Disc: {formatMoney(delta.previousDiscountAmount ?? 0)} →{' '}
+                                        <strong>{formatMoney(delta.correctedDiscountAmount ?? 0)}</strong>
+                                      </>
+                                    )}
+                                    {((delta.previousGstPercent ?? 0) !== (delta.correctedGstPercent ?? 0)) && (
+                                      <>
+                                        {' · '}
+                                        GST: {delta.previousGstPercent ?? 0}% →{' '}
+                                        <strong>{delta.correctedGstPercent ?? 0}%</strong>
+                                      </>
+                                    )}
                                     {delta.stockAdjusted && (
                                       <span className="ml-1.5 text-indigo-700 font-sans font-semibold">
                                         [Stock Adjusted]
