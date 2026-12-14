@@ -1,4 +1,8 @@
-import { CountryDialOption, SUPPORTED_COUNTRIES, normalizeAndValidatePhoneNumber } from './phoneNormalization';
+import {
+  SUPPORTED_COUNTRIES,
+  normalizeAndValidatePhoneNumber,
+  type CountryDialOption,
+} from './phoneNormalization.js';
 
 export type MemberIdentifierKind = 'EMAIL' | 'PHONE' | 'UID';
 

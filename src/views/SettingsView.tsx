@@ -76,6 +76,7 @@ import {
   clearTeamMemberOtpRecaptcha,
   confirmTeamMemberPhoneOtp,
   formatTeamPhoneOtpError,
+  isExpiredOtpError,
   sendTeamMemberPhoneOtp,
 } from '../services/teamMemberOtpService';
 
@@ -206,6 +207,10 @@ export const SettingsView: React.FC = () => {
     displayName: string | null;
   } | null>(null);
   const [otpInfoBanner, setOtpInfoBanner] = useState<string | null>(null);
+  const otpConfirmationRef = useRef<ConfirmationResult | null>(null);
+  const otpSendInFlightRef = useRef(false);
+  const otpVerifyInFlightRef = useRef(false);
+  const pendingConfirmedPhoneRef = useRef<{ phone: string; token: string } | null>(null);
   const phoneOtpProofTokenRef = useRef<string | null>(null);
   const [memberSaving, setMemberSaving] = useState(false);
   const [memberError, setMemberError] = useState<string | null>(null);
@@ -238,6 +243,15 @@ export const SettingsView: React.FC = () => {
     type: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      clearTeamMemberOtpRecaptcha('add-member-recaptcha-container');
+      otpConfirmationRef.current = null;
+      pendingConfirmedPhoneRef.current = null;
+      phoneOtpProofTokenRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isEditingOwnName) {
@@ -575,6 +589,10 @@ export const SettingsView: React.FC = () => {
 
   const clearPhoneOtpState = () => {
     clearTeamMemberOtpRecaptcha('add-member-recaptcha-container');
+    otpConfirmationRef.current = null;
+    otpSendInFlightRef.current = false;
+    otpVerifyInFlightRef.current = false;
+    pendingConfirmedPhoneRef.current = null;
     phoneOtpProofTokenRef.current = null;
     setOtpSending(false);
     setOtpVerifying(false);
@@ -638,7 +656,7 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleSendMemberPhoneOtp = async () => {
-    if (!activeRestaurantId) return;
+    if (!activeRestaurantId || otpSendInFlightRef.current || otpVerifyInFlightRef.current) return;
     setMemberError(null);
     setMemberSuccess(null);
     setOtpInfoBanner(null);
@@ -649,8 +667,16 @@ export const SettingsView: React.FC = () => {
       return;
     }
 
+    otpSendInFlightRef.current = true;
     try {
       setOtpSending(true);
+
+      // Clear any previous ConfirmationResult and pending proofs so Resend OTP always starts fresh
+      otpConfirmationRef.current = null;
+      pendingConfirmedPhoneRef.current = null;
+      phoneOtpProofTokenRef.current = null;
+      setOtpConfirmation(null);
+      setVerifiedPhoneMeta(null);
 
       // Pre-OTP duplicate & existing STOQO account check (avoids unnecessary SMS)
       const phoneLookup = await lookupTeamMemberCandidate(activeRestaurantId, {
@@ -697,6 +723,7 @@ export const SettingsView: React.FC = () => {
         validation.e164,
         'add-member-recaptcha-container'
       );
+      otpConfirmationRef.current = confirmation;
       setOtpConfirmation(confirmation);
       setOtpSentToE164(validation.e164);
       setOtpCodeInput('');
@@ -706,28 +733,41 @@ export const SettingsView: React.FC = () => {
         `OTP sent to ${validation.e164}. Enter the 6-digit SMS code below to verify before granting access.`
       );
     } catch (err: any) {
+      otpConfirmationRef.current = null;
       setOtpConfirmation(null);
       setOtpSentToE164(null);
       setMemberError(formatTeamPhoneOtpError(err));
     } finally {
+      otpSendInFlightRef.current = false;
       setOtpSending(false);
     }
   };
 
   const handleVerifyMemberPhoneOtp = async () => {
-    if (!activeRestaurantId || !otpConfirmation || !otpSentToE164) {
+    if (otpVerifyInFlightRef.current || otpSendInFlightRef.current) return;
+
+    const activeConfirmation = otpConfirmationRef.current || otpConfirmation;
+    const pendingProofForPhone =
+      pendingConfirmedPhoneRef.current &&
+      otpSentToE164 &&
+      pendingConfirmedPhoneRef.current.phone === otpSentToE164
+        ? pendingConfirmedPhoneRef.current.token
+        : null;
+
+    if (!activeRestaurantId || !otpSentToE164 || (!activeConfirmation && !pendingProofForPhone)) {
       setMemberError('Please send an OTP to the mobile number first.');
       return;
     }
 
     const cleanedOtp = otpCodeInput.replace(/\D/g, '');
-    if (cleanedOtp.length !== 6) {
+    if (!pendingProofForPhone && !/^\d{6}$/.test(cleanedOtp)) {
       setMemberError('Please enter the 6-digit OTP code.');
       return;
     }
 
     setMemberError(null);
     setMemberSuccess(null);
+    otpVerifyInFlightRef.current = true;
 
     try {
       setOtpVerifying(true);
@@ -736,11 +776,15 @@ export const SettingsView: React.FC = () => {
         e164Phone: otpSentToE164,
         countryCode: memberCountry,
         otpCode: cleanedOtp,
-        confirmationResult: otpConfirmation,
+        confirmationResult: activeConfirmation,
         fullName: memberName.trim() || undefined,
+        alreadyConfirmedProofToken: pendingProofForPhone,
       });
 
       phoneOtpProofTokenRef.current = verified.proofToken;
+      pendingConfirmedPhoneRef.current = null;
+      otpConfirmationRef.current = null;
+      clearTeamMemberOtpRecaptcha('add-member-recaptcha-container');
       setVerifiedPhoneMeta({
         phone: verified.verifiedPhone,
         uid: verified.verifiedUid,
@@ -766,17 +810,36 @@ export const SettingsView: React.FC = () => {
     } catch (err: any) {
       phoneOtpProofTokenRef.current = null;
       setVerifiedPhoneMeta(null);
+
+      // If Firebase already confirmed the OTP before a transient network/server error, retain
+      // the verified token in memory so clicking Verify OTP again retries cleanly.
+      if (typeof err?.confirmedProofToken === 'string' && otpSentToE164) {
+        pendingConfirmedPhoneRef.current = {
+          phone: otpSentToE164,
+          token: err.confirmedProofToken,
+        };
+      }
+
       if (err?.code === 'ALREADY_IN_RESTAURANT') {
+        otpConfirmationRef.current = null;
+        pendingConfirmedPhoneRef.current = null;
+        setOtpConfirmation(null);
         setLookupResult({
           success: true,
           lookupCase: 'ALREADY_IN_RESTAURANT',
           message: 'Member already exists',
         });
         setMemberError('Member already exists');
+      } else if (isExpiredOtpError(err)) {
+        otpConfirmationRef.current = null;
+        pendingConfirmedPhoneRef.current = null;
+        setOtpConfirmation(null);
+        setMemberError(formatTeamPhoneOtpError(err));
       } else {
         setMemberError(formatTeamPhoneOtpError(err));
       }
     } finally {
+      otpVerifyInFlightRef.current = false;
       setOtpVerifying(false);
     }
   };

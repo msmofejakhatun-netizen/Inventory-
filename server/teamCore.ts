@@ -45,6 +45,7 @@ function loadFirebaseConfig(): FirebaseAppletConfig | null {
   try {
     const currentFile = fileURLToPath(import.meta.url);
     candidates.push(path.resolve(path.dirname(currentFile), '..', 'firebase-applet-config.json'));
+    candidates.push(path.resolve(path.dirname(currentFile), '..', '..', 'firebase-applet-config.json'));
   } catch {
     // Ignore when import.meta.url is unavailable
   }
@@ -678,11 +679,12 @@ export function createTeamCore(deps: TeamCoreDependencies = {}) {
       }
 
       const nowIso = new Date(nowMs()).toISOString();
+      const canonicalVerifiedPhone = verifiedMember.phoneNumber || phoneCheck.e164;
       const inspection = await persistPhoneVerificationProofAndInspectUser({
         memberDb,
         ownerDb: authRes.ownerDb,
         verifiedUser: verifiedMember,
-        verifiedPhone: phoneCheck.e164,
+        verifiedPhone: canonicalVerifiedPhone,
         restaurantId,
         fallbackName: typeof fullName === 'string' ? fullName : undefined,
         nowIso,
@@ -692,14 +694,25 @@ export function createTeamCore(deps: TeamCoreDependencies = {}) {
         ok: true,
         verified: true,
         verifiedUid: verifiedMember.uid,
-        verifiedPhone: phoneCheck.e164,
+        verifiedPhone: canonicalVerifiedPhone,
         displayName: inspection.existingDisplayName,
         isExistingAccount: inspection.isExistingAccount,
         belongsToOtherRestaurant: inspection.belongsToOtherRestaurant,
         verifiedAt: nowIso,
       });
     } catch (err) {
-      console.error('POST /api/team/verify-phone-otp error:', err instanceof Error ? err.message : 'Unknown error');
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      const isPermissionDenied = msg.includes('(403)') || msg.includes('PERMISSION_DENIED');
+      console.error(
+        'POST /api/team/verify-phone-otp error:',
+        isPermissionDenied ? 'FIRESTORE_PERMISSION_DENIED' : msg.slice(0, 240)
+      );
+      if (isPermissionDenied) {
+        return res.status(403).json({
+          code: 'OTP_PROOF_PERMISSION_DENIED',
+          error: 'Unable to record mobile OTP verification proof due to Firestore permissions.',
+        });
+      }
       return res.status(500).json({
         code: 'OTP_PROOF_FAILED',
         error: 'Unable to confirm mobile OTP verification. Please try again.',
