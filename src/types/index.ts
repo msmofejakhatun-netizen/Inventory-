@@ -1,3 +1,7 @@
+import type { PermissionKey, CustomPermissionsMap } from '../utils/rbac';
+
+export type { PermissionKey, CustomPermissionsMap };
+
 export type UserRole = 'OWNER' | 'MANAGER' | 'STOREKEEPER' | 'DEPARTMENT_STAFF';
 
 export interface UserProfile {
@@ -14,10 +18,21 @@ export interface UserProfile {
   restaurantIds: string[];
 }
 
+export interface AccountDirectoryEntry {
+  lookupId: string;
+  uid: string;
+  displayName: string;
+  hasAccount: boolean;
+  belongsToAnyRestaurant: boolean;
+  restaurantCount: number;
+  updatedAt: string;
+}
+
 export interface Restaurant {
   id: string;
   name: string;
   address?: string;
+  phone?: string;
   country: string;
   currency: string;
   currencySymbol: string;
@@ -27,6 +42,15 @@ export interface Restaurant {
   ownerUid: string;
   priceHikeThresholdPercent?: number; // e.g. 2.0%
   defaultTargetDays?: number; // e.g. 5 days
+  accountStatus?: 'ACTIVE' | 'DELETED';
+  isDeleted?: boolean;
+  deletedAt?: string | null;
+  deletedByUid?: string | null;
+  deletedByEmail?: string | null;
+  deletionReason?: string | null;
+  retentionUntil?: string | null;
+  operationalDataPurgedAt?: string | null;
+  operationalDataPurgedByUid?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -38,15 +62,17 @@ export interface RestaurantUser {
   email?: string;
   phone?: string;
   role: UserRole;
+  permissions?: CustomPermissionsMap;
   departmentId?: string | null;
   departmentName?: string | null;
   restaurantId: string;
-  status: 'active' | 'inactive' | 'ACTIVE' | 'INACTIVE';
+  status: 'active' | 'inactive' | 'ACTIVE' | 'INVITED' | 'INACTIVE' | 'SUSPENDED';
   accountStatus?: 'ACTIVE' | 'SUSPENDED';
   authorizedByUid?: string;
   authorizedByName?: string;
   authorizedAt?: string;
   authorizationId?: string;
+  lastLoginAt?: string;
   createdAt: string;
 }
 
@@ -55,17 +81,22 @@ export interface StaffAuthorization {
   restaurantId: string;
   restaurantName?: string;
   email: string;
+  phone?: string;
+  targetUid?: string | null;
   fullName: string;
   nameUpdatedAt?: string;
   role: UserRole;
+  permissions?: CustomPermissionsMap;
   departmentId?: string | null;
   departmentName?: string | null;
-  status: 'ACTIVE' | 'INACTIVE';
+  status: 'ACTIVE' | 'INVITED' | 'INACTIVE' | 'SUSPENDED';
   accountStatus: 'ACTIVE' | 'SUSPENDED';
   authorizedByUid: string;
   authorizedByName?: string;
   authorizedByRole?: UserRole;
   authorizedAt: string;
+  invitedAt?: string;
+  lastLoginAt?: string;
   attachedUid?: string | null;
 }
 
@@ -74,8 +105,10 @@ export interface StaffInvitation {
   restaurantId: string;
   restaurantName?: string;
   email: string;
+  phone?: string;
   fullName: string;
   requestedRole: UserRole;
+  permissions?: CustomPermissionsMap;
   departmentId?: string | null;
   departmentName?: string | null;
   invitedByUid: string;
@@ -592,12 +625,150 @@ export interface AdminTenantSummary {
   paymentMethod: string | null;
   razorpaySubscriptionId: string | null;
   razorpayPaymentId: string | null;
+  razorpaySubscriptionStatus?: string | null;
+  autoPayAuthorized?: boolean;
+  cancelAtPeriodEnd?: boolean;
+  nextBillingDate?: string | null;
+  planName?: string | null;
   manualActivationCount: number;
   lastManualPaymentAt: string | null;
   lastManualPaymentMethod: string | null;
   lastManualAmount: number | null;
   currency: string;
   subscriptionAmount: number;
+  accountStatus: 'ACTIVE' | 'DELETED';
+  isDeleted: boolean;
+  deletedAt: string | null;
+  deletedByEmail: string | null;
+  deletionReason: string | null;
+  retentionUntil: string | null;
+  operationalDataPurgedAt: string | null;
+}
+
+export type AdminDeletionAuditAction =
+  | 'SUBSCRIPTION_CANCELLED'
+  | 'SUBSCRIPTION_CANCEL_FAILED'
+  | 'RESTAURANT_ACCOUNT_DELETED'
+  | 'RESTAURANT_ACCOUNT_RESTORED'
+  | 'RESTAURANT_OPERATIONAL_DATA_PURGED';
+
+export interface AdminDeletionAuditLog {
+  id: string;
+  action: AdminDeletionAuditAction;
+  adminUid: string;
+  adminEmail: string;
+  tenantId: string;
+  restaurantName: string;
+  timestamp: string;
+  previousSubscriptionStatus: string;
+  hadActiveSubscription: boolean;
+  razorpaySubscriptionId: string | null;
+  razorpaySubscriptionStatus: string | null;
+  cancellationRequested: boolean;
+  cancellationMode: 'IMMEDIATE' | 'END_OF_CYCLE' | null;
+  cancellationResult: 'NOT_REQUESTED' | 'SUCCEEDED' | 'ALREADY_CANCELLED' | 'FAILED';
+  cancellationError: string | null;
+  deactivationStatus: 'NONE' | 'DEACTIVATED_STAGED' | 'RESTORED' | 'PURGED';
+  permanentDeletionStatus: 'NOT_DELETED' | 'SCHEDULED_AFTER_RETENTION' | 'RESTORED' | 'OPERATIONAL_DATA_PURGED';
+  retentionUntil: string | null;
+  deletionReason: string;
+  acknowledgedActiveSubscriptionWarning: boolean;
+  acknowledgedContinuedBillingRisk: boolean;
+  revokedUsersCount: number;
+  purgedOperationalDocsCount: number;
+  preservedFinancialRecords: boolean;
+}
+
+export interface AdminDeletionPreviewResponse {
+  tenantId: string;
+  restaurantName: string;
+  accountStatus: 'ACTIVE' | 'DELETED';
+  isDeleted: boolean;
+  deletedAt: string | null;
+  retentionUntil: string | null;
+  operationalDataPurgedAt: string | null;
+  ownerUid: string;
+  ownerName: string;
+  ownerEmail: string;
+  ownerPhone: string;
+  staffCount: number;
+  activeStaffCount: number;
+  hasActiveSubscription: boolean;
+  hasActiveRecurringRazorpay: boolean;
+  razorpayLiveChecked: boolean;
+  razorpayLiveError: string | null;
+  subscriptionStatus: string;
+  planName: string;
+  amount: number;
+  currency: string;
+  paymentSource: 'RAZORPAY' | 'MANUAL' | 'TRIAL' | 'NONE';
+  nextBillingDate: string | null;
+  currentPeriodEnd: string | null;
+  trialEndDate: string | null;
+  razorpaySubscriptionId: string | null;
+  razorpaySubscriptionStatus: string | null;
+  autoPayAuthorized: boolean;
+  cancelAtPeriodEnd: boolean;
+  canCancelRazorpaySubscription: boolean;
+  retentionDays: number;
+  checkedAt: string;
+}
+
+export interface AdminCancelSubscriptionResponse {
+  ok: boolean;
+  alreadyCancelled: boolean;
+  tenantId: string;
+  razorpaySubscriptionId: string;
+  cancelMode: 'IMMEDIATE' | 'END_OF_CYCLE';
+  razorpaySubscriptionStatus: string;
+  subscriptionStatus: string;
+  cancelAtPeriodEnd: boolean;
+  autoPayAuthorized: boolean;
+  currentPeriodEnd: string | null;
+  message: string;
+  auditLogId: string;
+}
+
+export interface AdminDeleteRestaurantResponse {
+  ok: boolean;
+  alreadyDeleted: boolean;
+  tenantId: string;
+  restaurantName: string;
+  accountStatus: 'DELETED';
+  deletedAt: string;
+  retentionUntil: string;
+  revokedUsersCount: number;
+  revokedAuthorizationsCount: number;
+  revokedInvitationsCount: number;
+  removedAccountLinksCount: number;
+  updatedRootUsersCount: number;
+  hadActiveSubscription: boolean;
+  subscriptionStillActive: boolean;
+  preservedFinancialRecords: boolean;
+  auditLogId: string;
+  message: string;
+}
+
+export interface AdminRestoreRestaurantResponse {
+  ok: boolean;
+  tenantId: string;
+  restaurantName: string;
+  accountStatus: 'ACTIVE';
+  restoredAt: string;
+  auditLogId: string;
+  message: string;
+}
+
+export interface AdminPurgeRestaurantResponse {
+  ok: boolean;
+  alreadyPurged: boolean;
+  tenantId: string;
+  restaurantName: string;
+  operationalDataPurgedAt: string;
+  purgedOperationalDocsCount: number;
+  preservedFinancialRecords: boolean;
+  auditLogId: string;
+  message: string;
 }
 
 export interface AdminMonthlyRevenuePoint {
@@ -623,6 +794,7 @@ export interface AdminOverviewResponse {
     freeTrialCount: number;
     expiredCount: number;
     manualActiveCount: number;
+    deletedCount: number;
     totalManualActivations: number;
     totalManualRevenueInr: number;
     currentMonthManualRevenueInr: number;
@@ -630,7 +802,9 @@ export interface AdminOverviewResponse {
   };
   monthlyRevenue: AdminMonthlyRevenuePoint[];
   tenants: AdminTenantSummary[];
+  deletedTenants: AdminTenantSummary[];
   manualPayments: ManualSubscriptionPayment[];
+  deletionAuditLogs: AdminDeletionAuditLog[];
 }
 
 export interface StoreHealthScoreBreakdown {

@@ -71,7 +71,11 @@ interface InwardDraftRow {
 }
 
 export const PurchasesView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId, user, userProfile } = useAuth();
+  const { activeRestaurant, activeRestaurantId, user, userProfile, hasPermission } = useAuth();
+
+  const canCreateInward = hasPermission('create_inward');
+  const canViewVendorPayments = hasPermission('view_vendor_payments');
+  const canManageVendorPayments = hasPermission('manage_vendor_payments');
 
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [items, setItems] = useState<Item[]>([]);
@@ -133,7 +137,18 @@ export const PurchasesView: React.FC = () => {
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
   useEffect(() => {
-    if (!activeRestaurantId) return;
+    setPurchases([]);
+    setItems([]);
+    setVendors([]);
+    setPayments([]);
+
+    if (!activeRestaurantId) {
+      setLoading(false);
+      setItemsLoading(false);
+      return;
+    }
+
+    setLoading(true);
     setItemsLoading(true);
 
     const unsubPurchases = onSnapshot(
@@ -145,6 +160,10 @@ export const PurchasesView: React.FC = () => {
             return { ...data, id: d.id };
           })
         );
+        setLoading(false);
+      },
+      (err) => {
+        console.error('Failed to load inward purchases:', err);
         setLoading(false);
       }
     );
@@ -167,17 +186,25 @@ export const PurchasesView: React.FC = () => {
       }
     );
 
-    const unsubVendors = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'vendors'), (snap) => {
-      const list = snap.docs.map((d) => d.data() as Vendor);
-      setVendors(list);
-    });
-
-    const unsubPayments = onSnapshot(
-      query(collection(db, 'restaurants', activeRestaurantId, 'vendorPayments'), orderBy('createdAt', 'desc'), limit(100)),
+    const unsubVendors = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'vendors'),
       (snap) => {
-        setPayments(snap.docs.map((d) => d.data() as VendorPayment));
-      }
+        const list = snap.docs.map((d) => d.data() as Vendor);
+        setVendors(list);
+      },
+      (err) => console.error('Failed to load vendors:', err)
     );
+
+    let unsubPayments = () => {};
+    if (canViewVendorPayments) {
+      unsubPayments = onSnapshot(
+        query(collection(db, 'restaurants', activeRestaurantId, 'vendorPayments'), orderBy('createdAt', 'desc'), limit(100)),
+        (snap) => {
+          setPayments(snap.docs.map((d) => d.data() as VendorPayment));
+        },
+        (err) => console.error('Failed to load vendor payments:', err)
+      );
+    }
 
     return () => {
       unsubPurchases();
@@ -185,7 +212,7 @@ export const PurchasesView: React.FC = () => {
       unsubVendors();
       unsubPayments();
     };
-  }, [activeRestaurantId]);
+  }, [activeRestaurantId, canViewVendorPayments]);
 
   // Pre-compute complete active inventory list & lookup map once for high-performance searching across large catalogs
   const activeItems = useMemo(() => getAllActiveInventoryItems(items), [items]);
@@ -866,13 +893,15 @@ export const PurchasesView: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            id="new-purchase-btn"
-            onClick={openNewPurchaseModal}
-            className="flex items-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
-          >
-            <Plus className="w-4 h-4" /> Record Inward Bill
-          </button>
+          {canCreateInward && (
+            <button
+              id="new-purchase-btn"
+              onClick={openNewPurchaseModal}
+              className="flex items-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
+            >
+              <Plus className="w-4 h-4" /> Record Inward Bill
+            </button>
+          )}
           <button
             onClick={handleExportCsv}
             className="flex items-center gap-1 px-3 py-2 border border-stone-200 hover:bg-stone-50 text-stone-700 rounded-lg text-xs font-semibold"
@@ -1043,13 +1072,17 @@ export const PurchasesView: React.FC = () => {
                             <Printer className="w-3 h-3" /> PDF
                           </button>
                           {payInfo.status !== 'PAID' ? (
-                            <button
-                              id={`pay-bill-${p.billNumber}`}
-                              onClick={() => openPayModal(p)}
-                              className="px-2.5 py-1 text-[11px] font-semibold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-md border border-emerald-200 transition-colors"
-                            >
-                              Pay Bill
-                            </button>
+                            canManageVendorPayments ? (
+                              <button
+                                id={`pay-bill-${p.billNumber}`}
+                                onClick={() => openPayModal(p)}
+                                className="px-2.5 py-1 text-[11px] font-semibold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-md border border-emerald-200 transition-colors"
+                              >
+                                Pay Bill
+                              </button>
+                            ) : (
+                              <span className="text-[11px] text-amber-700 font-medium px-1">Due</span>
+                            )
                           ) : (
                             <span className="text-[11px] text-emerald-700 font-medium px-1">Paid</span>
                           )}

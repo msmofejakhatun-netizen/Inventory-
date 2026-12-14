@@ -117,7 +117,10 @@ interface ReceiveModalState {
 }
 
 export const PurchaseOrdersView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId, user, userProfile, activeRole } = useAuth();
+  const { activeRestaurant, activeRestaurantId, user, userProfile, activeRole, hasPermission } = useAuth();
+
+  const canManagePo = hasPermission('manage_po');
+  const canReceivePo = hasPermission('receive_po');
 
   const [orders, setOrders] = useState<PurchaseOrder[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
@@ -209,7 +212,16 @@ export const PurchaseOrdersView: React.FC = () => {
   const priceHikeThreshold = activeRestaurant?.priceHikeThresholdPercent ?? 2.0;
 
   useEffect(() => {
-    if (!activeRestaurantId) return;
+    setOrders([]);
+    setVendors([]);
+    setItems([]);
+
+    if (!activeRestaurantId) {
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
 
     const unsubOrders = onSnapshot(
       query(
@@ -229,6 +241,10 @@ export const PurchaseOrdersView: React.FC = () => {
         });
         setOrders(loadedOrders);
         setLoading(false);
+      },
+      (err) => {
+        console.error('Failed to load purchase orders:', err);
+        setLoading(false);
       }
     );
 
@@ -236,14 +252,16 @@ export const PurchaseOrdersView: React.FC = () => {
       collection(db, 'restaurants', activeRestaurantId, 'vendors'),
       (snap) => {
         setVendors(snap.docs.map((d) => ({ ...d.data(), id: d.id }) as Vendor));
-      }
+      },
+      (err) => console.error('Failed to load vendors for PO:', err)
     );
 
     const unsubItems = onSnapshot(
       collection(db, 'restaurants', activeRestaurantId, 'items'),
       (snap) => {
         setItems(snap.docs.map((d) => ({ ...d.data(), id: d.id }) as Item));
-      }
+      },
+      (err) => console.error('Failed to load items for PO:', err)
     );
 
     return () => {
@@ -923,13 +941,15 @@ Please confirm receipt and delivery schedule.`;
             </span>
           </div>
 
-          <button
-            id="create-po-btn"
-            onClick={openCreateModal}
-            className="flex items-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
-          >
-            <Plus className="w-4 h-4" /> Create Purchase Order
-          </button>
+          {canManagePo && (
+            <button
+              id="create-po-btn"
+              onClick={openCreateModal}
+              className="flex items-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
+            >
+              <Plus className="w-4 h-4" /> Create Purchase Order
+            </button>
+          )}
         </div>
       </div>
 
@@ -1099,7 +1119,7 @@ Please confirm receipt and delivery schedule.`;
                     </button>
 
                     {/* DRAFT actions: Edit PO, WhatsApp Order, Cancel */}
-                    {status === 'DRAFT' && (
+                    {status === 'DRAFT' && canManagePo && (
                       <>
                         <button
                           id={`btn-edit-po-${po.id}`}
@@ -1138,7 +1158,7 @@ Please confirm receipt and delivery schedule.`;
                     )}
 
                     {/* SENT actions: show "Receive Order" */}
-                    {status === 'SENT' && (
+                    {status === 'SENT' && canReceivePo && (
                       <button
                         id={`btn-receive-order-${po.id}`}
                         onClick={() => openReceiveModal(po)}
@@ -1149,7 +1169,7 @@ Please confirm receipt and delivery schedule.`;
                     )}
 
                     {/* PARTIALLY_RECEIVED actions: show "Receive Order" */}
-                    {status === 'PARTIALLY_RECEIVED' && (
+                    {status === 'PARTIALLY_RECEIVED' && canReceivePo && (
                       <button
                         id={`btn-receive-order-partial-${po.id}`}
                         onClick={() => openReceiveModal(po)}

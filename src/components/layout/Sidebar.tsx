@@ -23,7 +23,7 @@ import {
   Receipt,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
-import { UserRole } from '../../types';
+import { canAccessNavTab } from '../../utils/navPermissions';
 import { SidebarInstallButton } from '../pwa/SidebarInstallButton';
 import { StoqoLogo } from '../brand/StoqoLogo';
 import { navigateToRoute } from './LegalFooter';
@@ -62,7 +62,6 @@ interface NavItem {
   id: NavTab;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
-  allowedRoles?: UserRole[];
   badge?: string;
   isAi?: boolean;
 }
@@ -73,7 +72,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isOpenMobile,
   onCloseMobile,
 }) => {
-  const { hasRole, activeRole, activeRestaurant, entitlement } = useAuth();
+  const { activeRole, activeDepartmentName, activeRestaurant, entitlement, hasPermission } = useAuth();
 
   const navSections: { title: string; items: NavItem[] }[] = [
     {
@@ -81,45 +80,45 @@ export const Sidebar: React.FC<SidebarProps> = ({
       items: [
         { id: 'dashboard', label: 'Boss Dashboard', icon: LayoutDashboard },
         { id: 'stock', label: 'Current Stock', icon: Boxes },
-        { id: 'where_money_went', label: 'Where Did My Money Go?', icon: PieChart, allowedRoles: ['OWNER', 'MANAGER'] },
+        { id: 'where_money_went', label: 'Where Did My Money Go?', icon: PieChart },
       ],
     },
     {
       title: 'Procurement & Vendors',
       items: [
-        { id: 'purchases', label: 'Purchases (Inward)', icon: ShoppingCart, allowedRoles: ['OWNER', 'MANAGER', 'STOREKEEPER'] },
-        { id: 'purchase_orders', label: 'Purchase Orders (PO)', icon: FileSpreadsheet, allowedRoles: ['OWNER', 'MANAGER', 'STOREKEEPER'] },
-        { id: 'bill_records', label: 'Bill Records', icon: Receipt, allowedRoles: ['OWNER', 'MANAGER', 'STOREKEEPER'] },
-        { id: 'vendors', label: 'Vendors Master', icon: Building2, allowedRoles: ['OWNER', 'MANAGER'] },
-        { id: 'vendor_payments', label: 'Vendor Payments', icon: CreditCard, allowedRoles: ['OWNER', 'MANAGER'] },
+        { id: 'purchases', label: 'Purchases (Inward)', icon: ShoppingCart },
+        { id: 'purchase_orders', label: 'Purchase Orders (PO)', icon: FileSpreadsheet },
+        { id: 'bill_records', label: 'Bill Records', icon: Receipt },
+        { id: 'vendors', label: 'Vendors Master', icon: Building2 },
+        { id: 'vendor_payments', label: 'Vendor Payments', icon: CreditCard },
       ],
     },
     {
       title: 'Kitchen Issues & Wastage',
       items: [
-        { id: 'smart_preshift', label: 'Smart Pre-Shift Issue', icon: Clock, allowedRoles: ['OWNER', 'MANAGER', 'STOREKEEPER'] },
-        { id: 'issues', label: 'Department Issue', icon: ArrowRightLeft, allowedRoles: ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'] },
-        { id: 'emergency_issues', label: 'Emergency Issue', icon: AlertTriangle, allowedRoles: ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'] },
-        { id: 'wastage', label: 'Wastage Register', icon: Trash2, allowedRoles: ['OWNER', 'MANAGER', 'STOREKEEPER'] },
-        { id: 'physical_audit', label: 'Physical Count / Audit', icon: ClipboardCheck, allowedRoles: ['OWNER', 'MANAGER', 'STOREKEEPER'] },
+        { id: 'smart_preshift', label: 'Smart Pre-Shift Issue', icon: Clock },
+        { id: 'issues', label: 'Department Issue', icon: ArrowRightLeft },
+        { id: 'emergency_issues', label: 'Emergency Issue', icon: AlertTriangle },
+        { id: 'wastage', label: 'Wastage Register', icon: Trash2 },
+        { id: 'physical_audit', label: 'Physical Count / Audit', icon: ClipboardCheck },
       ],
     },
     {
       title: 'AI Intelligence',
       items: [
         { id: 'ai_assistant', label: 'AI Store Assistant', icon: Bot, isAi: true },
-        { id: '15day_planner', label: '15-Day Purchase Planner', icon: BrainCircuit, isAi: true, allowedRoles: ['OWNER', 'MANAGER'] },
+        { id: '15day_planner', label: '15-Day Purchase Planner', icon: BrainCircuit, isAi: true },
       ],
     },
     {
       title: 'Analytics & Management',
       items: [
-        { id: 'reports', label: 'Reports & Exports', icon: BarChart3, allowedRoles: ['OWNER', 'MANAGER'] },
-        { id: 'pos_integration', label: 'POS Integration (Petpooja/eZee)', icon: ArrowRightLeft, allowedRoles: ['OWNER', 'MANAGER'] },
-        { id: 'staff', label: 'Staff & Roles', icon: Users, allowedRoles: ['OWNER', 'MANAGER'] },
-        { id: 'audit_logs', label: 'Audit Trail', icon: History, allowedRoles: ['OWNER', 'MANAGER'] },
-        { id: 'subscription', label: 'Subscription (₹699/mo)', icon: ShieldCheck, allowedRoles: ['OWNER'] },
-        { id: 'settings', label: 'Settings', icon: Settings, allowedRoles: ['OWNER', 'MANAGER'] },
+        { id: 'reports', label: 'Reports & Exports', icon: BarChart3 },
+        { id: 'pos_integration', label: 'POS Integration (Petpooja/eZee)', icon: ArrowRightLeft },
+        { id: 'staff', label: 'Staff & Roles', icon: Users },
+        { id: 'audit_logs', label: 'Audit Trail', icon: History },
+        { id: 'subscription', label: 'Subscription (₹699/mo)', icon: ShieldCheck },
+        { id: 'settings', label: 'Settings', icon: Settings },
       ],
     },
   ];
@@ -151,18 +150,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {/* Tenant Active Badge */}
         {activeRestaurant && (
-          <div className="px-4 py-2.5 bg-stone-950/60 border-b border-stone-800/80 flex items-center justify-between">
-            <div className="truncate">
-              <span className="text-[10px] font-semibold text-stone-500 uppercase tracking-wider block">
-                Restaurant
+          <div className="px-4 py-2.5 bg-stone-950/60 border-b border-stone-800/80 space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <div className="truncate">
+                <span className="text-[10px] font-semibold text-stone-500 uppercase tracking-wider block">
+                  Restaurant
+                </span>
+                <p className="text-xs font-medium text-stone-200 truncate">
+                  {activeRestaurant.name}
+                </p>
+              </div>
+              <span className="text-[10px] bg-stone-800 text-amber-300 font-semibold px-2 py-0.5 rounded-full border border-stone-700 shrink-0">
+                {activeRole || 'STAFF'}
               </span>
-              <p className="text-xs font-medium text-stone-200 truncate">
-                {activeRestaurant.name}
-              </p>
             </div>
-            <span className="text-[10px] bg-stone-800 text-amber-300 font-semibold px-2 py-0.5 rounded-full border border-stone-700">
-              {activeRole || 'STAFF'}
-            </span>
+            {activeDepartmentName && (
+              <div className="text-[10px] text-stone-400 truncate">
+                Dept: <span className="text-stone-200 font-medium">{activeDepartmentName}</span>
+              </div>
+            )}
           </div>
         )}
 
@@ -170,7 +176,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="flex-1 overflow-y-auto px-3 py-4 space-y-6">
           {navSections.map((section, idx) => {
             const filteredItems = section.items.filter((item) =>
-              item.allowedRoles ? hasRole(item.allowedRoles) : true
+              canAccessNavTab(item.id, activeRole, hasPermission)
             );
 
             if (filteredItems.length === 0) return null;

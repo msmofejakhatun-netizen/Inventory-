@@ -41,6 +41,8 @@ export const Header: React.FC<HeaderProps> = ({
     userRestaurants,
     switchRestaurant,
     activeRole,
+    activeDepartmentName,
+    roleLoading,
     logout,
     isFirebaseOffline,
     entitlement,
@@ -89,8 +91,9 @@ export const Header: React.FC<HeaderProps> = ({
           <div className="relative">
             <button
               id="restaurant-switcher-btn"
+              disabled={roleLoading}
               onClick={() => setIsStoreMenuOpen(!isStoreMenuOpen)}
-              className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-stone-200 hover:border-stone-300 bg-stone-50/60 hover:bg-stone-100 transition-colors"
+              className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-stone-200 hover:border-stone-300 bg-stone-50/60 hover:bg-stone-100 transition-colors disabled:opacity-60"
             >
               <Store className="w-4 h-4 text-amber-600 shrink-0" />
               <div className="text-left">
@@ -98,7 +101,11 @@ export const Header: React.FC<HeaderProps> = ({
                   {activeRestaurant ? activeRestaurant.name : 'Select Restaurant'}
                 </span>
                 <span className="text-[10px] text-stone-500 block leading-none">
-                  {activeRestaurant ? `${activeRestaurant.currency} • ${activeRestaurant.taxSystem}` : ''}
+                  {activeRestaurant
+                    ? `${activeRestaurant.currency} • ${activeRestaurant.taxSystem}${
+                        activeDepartmentName ? ` • ${activeDepartmentName}` : ''
+                      }`
+                    : ''}
                 </span>
               </div>
               <ChevronDown className="w-3.5 h-3.5 text-stone-400 shrink-0 ml-1" />
@@ -213,6 +220,7 @@ export const Header: React.FC<HeaderProps> = ({
                 </p>
                 <p className="text-[10px] text-amber-700 font-medium leading-none mt-0.5">
                   {activeRole || 'STAFF'}
+                  {activeDepartmentName ? ` • ${activeDepartmentName}` : ''}
                 </p>
               </div>
               <ChevronDown className="w-3.5 h-3.5 text-stone-400" />
@@ -228,6 +236,7 @@ export const Header: React.FC<HeaderProps> = ({
                   <p className="text-[11px] text-stone-500 truncate">{user?.email || user?.phoneNumber}</p>
                   <span className="inline-block mt-1 text-[10px] bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-medium">
                     Role: {activeRole || 'STAFF'}
+                    {activeDepartmentName ? ` (${activeDepartmentName})` : ''}
                   </span>
                 </div>
                 <div className="py-1">

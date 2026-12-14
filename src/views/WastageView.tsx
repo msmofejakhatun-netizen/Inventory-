@@ -20,7 +20,18 @@ import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 
 export const WastageView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId, user, userProfile } = useAuth();
+  const {
+    activeRestaurant,
+    activeRestaurantId,
+    user,
+    userProfile,
+    activeRole,
+    activeDepartmentId,
+    hasPermission,
+  } = useAuth();
+
+  const canManageWastage = hasPermission('manage_wastage');
+  const isDeptScoped = activeRole === 'DEPARTMENT_STAFF' && Boolean(activeDepartmentId);
 
   const [wastages, setWastages] = useState<Wastage[]>([]);
   const [items, setItems] = useState<Item[]>([]);
@@ -45,23 +56,44 @@ export const WastageView: React.FC = () => {
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
   useEffect(() => {
-    if (!activeRestaurantId) return;
+    setWastages([]);
+    setItems([]);
+    setDepartments([]);
+
+    if (!activeRestaurantId) {
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
 
     const unsubWastage = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'wastage'), orderBy('createdAt', 'desc'), limit(100)),
       (snap) => {
         setWastages(snap.docs.map((d) => d.data() as Wastage));
         setLoading(false);
+      },
+      (err) => {
+        console.error('Failed to load wastage records:', err);
+        setLoading(false);
       }
     );
 
-    const unsubItems = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'items'), (snap) => {
-      setItems(snap.docs.map((d) => d.data() as Item));
-    });
+    const unsubItems = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'items'),
+      (snap) => {
+        setItems(snap.docs.map((d) => d.data() as Item));
+      },
+      (err) => console.error('Failed to load wastage items:', err)
+    );
 
-    const unsubDepts = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'departments'), (snap) => {
-      setDepartments(snap.docs.map((d) => d.data() as Department));
-    });
+    const unsubDepts = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'departments'),
+      (snap) => {
+        setDepartments(snap.docs.map((d) => d.data() as Department));
+      },
+      (err) => console.error('Failed to load wastage departments:', err)
+    );
 
     return () => {
       unsubWastage();
@@ -71,7 +103,8 @@ export const WastageView: React.FC = () => {
   }, [activeRestaurantId]);
 
   const openWastageModal = () => {
-    setSelectedDeptId(departments[0]?.id || '');
+    if (!canManageWastage) return;
+    setSelectedDeptId(isDeptScoped && activeDepartmentId ? activeDepartmentId : departments[0]?.id || '');
     setSelectedItemId(items[0]?.id || '');
     setQuantity(1);
     setReason('Preparation Spoilage');
@@ -199,13 +232,15 @@ export const WastageView: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            id="record-wastage-btn"
-            onClick={openWastageModal}
-            className="flex items-center gap-1.5 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
-          >
-            <Plus className="w-4 h-4" /> Log Wastage
-          </button>
+          {canManageWastage && (
+            <button
+              id="record-wastage-btn"
+              onClick={openWastageModal}
+              className="flex items-center gap-1.5 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
+            >
+              <Plus className="w-4 h-4" /> Log Wastage
+            </button>
+          )}
           <button
             onClick={handleExportCsv}
             className="flex items-center gap-1 px-3 py-2 border border-stone-200 hover:bg-stone-50 text-stone-700 rounded-lg text-xs font-semibold"

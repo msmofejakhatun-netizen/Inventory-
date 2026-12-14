@@ -15,6 +15,7 @@ import {
   verifyMetaWebhookSignature,
   extractBearerToken,
   verifyRestaurantOwnerAccess,
+  verifyRestaurantTeamPermission,
   getMetaAppCredentials,
   getMetaEmbeddedSignupConfig,
   exchangeEmbeddedSignupCode,
@@ -598,6 +599,15 @@ whatsappRouter.get('/status', async (req: Request, res: Response) => {
       });
     }
 
+    const permCheck = await verifyRestaurantTeamPermission({
+      restaurantId,
+      idToken,
+      anyPermissionOf: ['manage_integrations', 'manage_po', 'receive_po', 'view_purchases'],
+    });
+    if (!permCheck.authorized) {
+      return res.status(permCheck.status).json({ error: permCheck.reason });
+    }
+
     const health = await checkWhatsAppHealth(restaurantId, idToken);
     const config = await getRestaurantWhatsAppConfig(restaurantId, idToken);
 
@@ -725,6 +735,15 @@ whatsappRouter.get('/po-image/:restaurantId/:purchaseOrderId.png', async (req: R
       return res.status(400).send('Invalid restaurantId or purchaseOrderId');
     }
 
+    const permCheck = await verifyRestaurantTeamPermission({
+      restaurantId,
+      idToken,
+      anyPermissionOf: ['manage_po', 'receive_po'],
+    });
+    if (!permCheck.authorized) {
+      return res.status(permCheck.status).send(permCheck.reason || 'Forbidden');
+    }
+
     const po = (await firestoreRestGetDoc(
       `restaurants/${restaurantId}/purchaseOrders/${purchaseOrderId}`,
       idToken
@@ -773,6 +792,16 @@ whatsappRouter.post('/send-po', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'restaurantId and purchaseOrderId are required' });
     }
 
+    const permCheck = await verifyRestaurantTeamPermission({
+      restaurantId,
+      idToken,
+      anyPermissionOf: ['manage_po'],
+    });
+    if (!permCheck.authorized) {
+      return res.status(permCheck.status).json({ error: permCheck.reason });
+    }
+
+    const verifiedActorUid = permCheck.uid || userUid || 'system';
     const config = await getRestaurantWhatsAppConfig(restaurantId, idToken);
     if (!config || !config.connected) {
       return res.status(400).json({
@@ -845,7 +874,7 @@ whatsappRouter.post('/send-po', async (req: Request, res: Response) => {
 
     await recordWhatsAppAuditLog({
       restaurantId,
-      actorUid: userUid || 'system',
+      actorUid: verifiedActorUid,
       actorName: userName || 'Staff',
       action: 'PO_WHATSAPP_SEND_REQUESTED',
       entityId: po.id,
@@ -1125,8 +1154,13 @@ whatsappRouter.get('/history', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Valid restaurantId is required' });
     }
 
-    if (!idToken) {
-      return res.status(401).json({ error: 'Authentication required' });
+    const permCheck = await verifyRestaurantTeamPermission({
+      restaurantId,
+      idToken,
+      anyPermissionOf: ['manage_po', 'manage_integrations', 'receive_po'],
+    });
+    if (!permCheck.authorized) {
+      return res.status(permCheck.status).json({ error: permCheck.reason });
     }
 
     const docs = (await firestoreRestListCollection(

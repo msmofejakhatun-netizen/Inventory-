@@ -7,9 +7,10 @@ import { LegalFooter } from '../components/layout/LegalFooter';
 
 interface OnboardingViewProps {
   onComplete?: () => void;
+  onCancel?: () => void;
 }
 
-export const OnboardingView: React.FC<OnboardingViewProps> = ({ onComplete }) => {
+export const OnboardingView: React.FC<OnboardingViewProps> = ({ onComplete, onCancel }) => {
   const { user, userProfile, refreshRestaurants } = useAuth();
 
   const [step, setStep] = useState<1 | 2>(1);
@@ -150,7 +151,17 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({ onComplete }) =>
       </div>
 
       <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-xl">
-        <div className="bg-white py-8 px-6 shadow-sm rounded-2xl border border-stone-200 sm:px-10">
+        <div className="bg-white py-8 px-6 shadow-sm rounded-2xl border border-stone-200 sm:px-10 relative">
+          {onCancel && (
+            <button
+              type="button"
+              onClick={onCancel}
+              aria-label="Cancel creating outlet"
+              className="absolute top-4 right-4 p-1.5 rounded-lg text-stone-400 hover:text-stone-700 hover:bg-stone-100 transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
           {/* Step Indicator */}
           <div className="flex items-center justify-between mb-8 pb-4 border-b border-stone-100">
             <div className="flex items-center gap-2">

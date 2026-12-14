@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { ShieldAlert, RefreshCw, LogOut, Store } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { AuthView } from './views/AuthView';
 import { OnboardingView } from './views/OnboardingView';
@@ -36,6 +37,7 @@ import { LoadingScreen } from './components/loading/LoadingScreen';
 import { OfflineBanner } from './components/pwa/OfflineBanner';
 import { ExpiredTrialScreen } from './components/subscription/ExpiredTrialScreen';
 import { AdminPanelView } from './views/AdminPanelView';
+import { canAccessNavTab, getFirstAllowedNavTab } from './utils/navPermissions';
 
 function getPublicLegalRoute(): 'privacy' | 'terms' | null {
   if (typeof window === 'undefined') return null;
@@ -106,6 +108,13 @@ const AppContent: React.FC = () => {
     retryInitialization,
     userRestaurants,
     activeRestaurant,
+    activeRestaurantId,
+    activeRole,
+    hasPermission,
+    roleLoading,
+    accessSuspendedNotice,
+    refreshRestaurants,
+    logout,
     subscriptionLoading,
     entitlement,
   } = useAuth();
@@ -113,12 +122,14 @@ const AppContent: React.FC = () => {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isNotifsOpen, setIsNotifsOpen] = useState(false);
   const [isTransitionDone, setIsTransitionDone] = useState(false);
+  const [showCreateOutletModal, setShowCreateOutletModal] = useState(false);
+  const [bypassSuspendedOnboarding, setBypassSuspendedOnboarding] = useState(false);
   const [publicLegalRoute, setPublicLegalRoute] = useState<'privacy' | 'terms' | null>(
     getPublicLegalRoute
   );
   const [isAdminRoute, setIsAdminRoute] = useState<boolean>(getIsAdminRoute);
 
-  React.useEffect(() => {
+  useEffect(() => {
     try {
       window.sessionStorage.setItem(ACTIVE_TAB_STORAGE_KEY, activeTab);
     } catch {
@@ -126,7 +137,21 @@ const AppContent: React.FC = () => {
     }
   }, [activeTab]);
 
-  React.useEffect(() => {
+  useEffect(() => {
+    if (!activeRestaurantId || !activeRole || roleLoading) return;
+    if (!canAccessNavTab(activeTab, activeRole, hasPermission)) {
+      const fallback = getFirstAllowedNavTab(activeRole, hasPermission);
+      if (fallback !== activeTab) {
+        setActiveTab(fallback);
+      }
+    }
+  }, [activeTab, activeRestaurantId, activeRole, roleLoading, hasPermission]);
+
+  useEffect(() => {
+    setBypassSuspendedOnboarding(false);
+  }, [user?.uid, userRestaurants.length]);
+
+  useEffect(() => {
     const syncRoute = () => {
       setPublicLegalRoute(getPublicLegalRoute());
       setIsAdminRoute(getIsAdminRoute());
@@ -209,24 +234,73 @@ const AppContent: React.FC = () => {
     );
   }
 
-  // Signed in, but no restaurant created yet -> Onboarding
+  // Signed in, but no active restaurant membership
   const hasRestaurants = (userRestaurants?.length ?? 0) > 0;
   if (!hasRestaurants || !activeRestaurant) {
+    if (accessSuspendedNotice && !bypassSuspendedOnboarding) {
+      return (
+        <div className="min-h-screen bg-stone-100 flex items-center justify-center p-6">
+          <OfflineBanner />
+          <div className="max-w-md w-full bg-white rounded-2xl border border-rose-200 shadow-sm p-6 text-center space-y-4">
+            <div className="w-12 h-12 mx-auto rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center">
+              <ShieldAlert className="w-6 h-6" />
+            </div>
+            <div>
+              <h2 className="text-lg font-bold text-stone-900">Access Suspended or Revoked</h2>
+              <p className="text-xs text-stone-600 mt-1.5 leading-relaxed">{accessSuspendedNotice}</p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => void refreshRestaurants()}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-stone-900 hover:bg-stone-800 text-white text-xs font-semibold transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Check Access Again
+              </button>
+              <button
+                type="button"
+                onClick={() => setBypassSuspendedOnboarding(true)}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition-colors"
+              >
+                <Store className="w-3.5 h-3.5" />
+                Create My Restaurant
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-stone-500 hover:text-rose-600 pt-1"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Sign Out
+            </button>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <>
         <OfflineBanner />
-        <OnboardingView />
+        <OnboardingView
+          onCancel={accessSuspendedNotice ? () => setBypassSuspendedOnboarding(false) : undefined}
+        />
       </>
     );
   }
 
-  // Wait for active restaurant's subscription status before rendering protected app
-  if (subscriptionLoading) {
+  // Wait for active restaurant's membership role/permissions & subscription status before rendering protected app
+  if (roleLoading || subscriptionLoading) {
     return (
       <div className="min-h-screen bg-stone-100 flex items-center justify-center p-6">
         <div className="bg-white rounded-xl border border-stone-200 px-6 py-5 shadow-xs flex items-center gap-3 text-xs font-semibold text-stone-700">
           <div className="w-4 h-4 rounded-full border-2 border-stone-300 border-t-[#FF5A1F] animate-spin" />
-          <span>Verifying STOQO subscription status...</span>
+          <span>
+            {roleLoading
+              ? 'Loading restaurant permissions & workspace...'
+              : 'Verifying STOQO subscription status...'}
+          </span>
         </div>
       </div>
     );
@@ -242,6 +316,8 @@ const AppContent: React.FC = () => {
     );
   }
 
+  const isTabAuthorized = canAccessNavTab(activeTab, activeRole, hasPermission);
+
   // Main SaaS layout
   return (
     <div className="flex h-screen bg-stone-100/70 text-stone-900 overflow-hidden font-sans">
@@ -250,8 +326,10 @@ const AppContent: React.FC = () => {
       <Sidebar
         currentTab={activeTab}
         onSelectTab={(tab) => {
-          setActiveTab(tab);
-          setIsMobileMenuOpen(false);
+          if (canAccessNavTab(tab, activeRole, hasPermission)) {
+            setActiveTab(tab);
+            setIsMobileMenuOpen(false);
+          }
         }}
         isOpenMobile={isMobileMenuOpen}
         onCloseMobile={() => setIsMobileMenuOpen(false)}
@@ -261,34 +339,63 @@ const AppContent: React.FC = () => {
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <Header
           onToggleMobileMenu={() => setIsMobileMenuOpen((prev) => !prev)}
-          onOpenNewRestaurantModal={() => {}}
-          onOpenSubscription={() => setActiveTab('subscription')}
+          onOpenNewRestaurantModal={() => setShowCreateOutletModal(true)}
+          onOpenSubscription={() => {
+            if (activeRole === 'OWNER') setActiveTab('subscription');
+          }}
           onOpenAdminPanel={openAdminPanel}
         />
 
         <main className="flex-1 overflow-y-auto p-4 md:p-6 lg:p-8">
-          <div className="max-w-7xl mx-auto pb-12">
-            {activeTab === 'dashboard' && <DashboardView onNavigate={setActiveTab} />}
-            {activeTab === 'stock' && <StockView />}
-            {activeTab === 'where_money_went' && <WhereDidMoneyGoView />}
-            {activeTab === 'purchases' && <PurchasesView />}
-            {activeTab === 'purchase_orders' && <PurchaseOrdersView />}
-            {activeTab === 'bill_records' && <BillRecordsView />}
-            {activeTab === 'issues' && <IssuesView />}
-            {activeTab === 'emergency_issues' && <EmergencyIssuesView />}
-            {activeTab === 'smart_preshift' && <SmartPreShiftView />}
-            {activeTab === '15day_planner' && <FifteenDayPlannerView />}
-            {activeTab === 'vendors' && <VendorsView />}
-            {activeTab === 'vendor_payments' && <VendorsView />}
-            {activeTab === 'wastage' && <WastageView />}
-            {activeTab === 'physical_audit' && <PhysicalAuditView />}
-            {activeTab === 'reports' && <ReportsView />}
-            {activeTab === 'pos_integration' && <POSIntegrationView />}
-            {activeTab === 'ai_assistant' && <AIAssistantView />}
-            {activeTab === 'subscription' && <SubscriptionView />}
-            {activeTab === 'audit_logs' && <AuditLogsView />}
-            {activeTab === 'staff' && <SettingsView />}
-            {activeTab === 'settings' && <SettingsView />}
+          <div key={activeRestaurantId || 'none'} className="max-w-7xl mx-auto pb-12">
+            {accessSuspendedNotice && (
+              <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>{accessSuspendedNotice}</span>
+              </div>
+            )}
+
+            {!isTabAuthorized ? (
+              <div className="bg-white rounded-2xl border border-stone-200 p-8 text-center max-w-lg mx-auto my-8 space-y-3">
+                <ShieldAlert className="w-8 h-8 text-amber-600 mx-auto" />
+                <h3 className="text-base font-bold text-stone-900">Access Restricted for Your Role</h3>
+                <p className="text-xs text-stone-600">
+                  Your current role ({activeRole || 'STAFF'}) does not have permission to open this section in{' '}
+                  {activeRestaurant.name}.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab(getFirstAllowedNavTab(activeRole, hasPermission))}
+                  className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold"
+                >
+                  Go to Permitted Workspace
+                </button>
+              </div>
+            ) : (
+              <>
+                {activeTab === 'dashboard' && <DashboardView onNavigate={setActiveTab} />}
+                {activeTab === 'stock' && <StockView />}
+                {activeTab === 'where_money_went' && <WhereDidMoneyGoView />}
+                {activeTab === 'purchases' && <PurchasesView />}
+                {activeTab === 'purchase_orders' && <PurchaseOrdersView />}
+                {activeTab === 'bill_records' && <BillRecordsView />}
+                {activeTab === 'issues' && <IssuesView />}
+                {activeTab === 'emergency_issues' && <EmergencyIssuesView />}
+                {activeTab === 'smart_preshift' && <SmartPreShiftView />}
+                {activeTab === '15day_planner' && <FifteenDayPlannerView />}
+                {activeTab === 'vendors' && <VendorsView />}
+                {activeTab === 'vendor_payments' && <VendorsView />}
+                {activeTab === 'wastage' && <WastageView />}
+                {activeTab === 'physical_audit' && <PhysicalAuditView />}
+                {activeTab === 'reports' && <ReportsView />}
+                {activeTab === 'pos_integration' && <POSIntegrationView />}
+                {activeTab === 'ai_assistant' && <AIAssistantView />}
+                {activeTab === 'subscription' && <SubscriptionView />}
+                {activeTab === 'audit_logs' && <AuditLogsView />}
+                {activeTab === 'staff' && <SettingsView />}
+                {activeTab === 'settings' && <SettingsView />}
+              </>
+            )}
 
             <LegalFooter variant="compact" />
           </div>
@@ -297,6 +404,16 @@ const AppContent: React.FC = () => {
 
       {/* Real-Time Price Hike & Notification Drawer */}
       <NotificationDrawer isOpen={isNotifsOpen} onClose={() => setIsNotifsOpen(false)} />
+
+      {/* Multi-Outlet Owner: Create Additional Restaurant Outlet */}
+      {showCreateOutletModal && (
+        <div className="fixed inset-0 z-50 overflow-y-auto bg-stone-900/50 backdrop-blur-xs">
+          <OnboardingView
+            onComplete={() => setShowCreateOutletModal(false)}
+            onCancel={() => setShowCreateOutletModal(false)}
+          />
+        </div>
+      )}
     </div>
   );
 };

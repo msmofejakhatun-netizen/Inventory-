@@ -10,7 +10,13 @@ import type {
   WhatsAppVerificationChecks,
   WhatsAppWebhookStatus,
 } from './types.js';
-import type { PurchaseOrder } from '../src/types/index.js';
+import type { PurchaseOrder, UserRole } from '../src/types/index.js';
+import {
+  hasEffectivePermission,
+  isMembershipActiveForAccess,
+  VALID_USER_ROLES,
+  type PermissionKey,
+} from '../src/utils/rbac.js';
 
 export const META_GRAPH_API_VERSION = 'v25.0';
 
@@ -400,6 +406,16 @@ export async function verifyRestaurantOwnerAccess(params: {
   }
 
   const restData = await firestoreRestGetDoc(`restaurants/${restaurantId}`, idToken);
+  if (
+    restData?.isDeleted === true ||
+    String(restData?.accountStatus || '').toUpperCase() === 'DELETED'
+  ) {
+    return {
+      authorized: false,
+      uid: verifiedUser.uid,
+      reason: 'Forbidden: This restaurant account has been deleted and deactivated.',
+    };
+  }
   if (restData?.ownerUid === verifiedUser.uid) {
     return { authorized: true, uid: verifiedUser.uid };
   }
@@ -408,6 +424,13 @@ export async function verifyRestaurantOwnerAccess(params: {
     `restaurants/${restaurantId}/users/${verifiedUser.uid}`,
     idToken
   );
+  if (memberData && !isMembershipActiveForAccess(memberData)) {
+    return {
+      authorized: false,
+      uid: verifiedUser.uid,
+      reason: 'Forbidden: Your restaurant membership is currently suspended or inactive.',
+    };
+  }
   if (memberData?.role === 'OWNER') {
     return { authorized: true, uid: verifiedUser.uid };
   }
@@ -417,6 +440,96 @@ export async function verifyRestaurantOwnerAccess(params: {
     uid: verifiedUser.uid,
     reason: 'Forbidden: Only the restaurant Owner is authorized to connect or manage WhatsApp Business.',
   };
+}
+
+export async function verifyRestaurantTeamPermission(params: {
+  restaurantId: string;
+  idToken?: string | null;
+  anyPermissionOf: PermissionKey[];
+}): Promise<{ authorized: boolean; status: number; uid: string; role?: UserRole; reason?: string }> {
+  const { restaurantId, idToken, anyPermissionOf } = params;
+
+  if (!isValidRestaurantId(restaurantId)) {
+    return {
+      authorized: false,
+      status: 400,
+      uid: '',
+      reason: 'Invalid restaurantId format.',
+    };
+  }
+
+  if (!idToken) {
+    return {
+      authorized: false,
+      status: 401,
+      uid: '',
+      reason: 'Authentication required. Please sign in to STOQO.',
+    };
+  }
+
+  const verifiedUser = await verifyFirebaseIdToken(idToken);
+  if (!verifiedUser) {
+    return {
+      authorized: false,
+      status: 401,
+      uid: '',
+      reason: 'Invalid or expired Firebase authentication session. Please sign in again.',
+    };
+  }
+
+  const restData = await firestoreRestGetDoc(`restaurants/${restaurantId}`, idToken);
+  if (
+    restData?.isDeleted === true ||
+    String(restData?.accountStatus || '').toUpperCase() === 'DELETED'
+  ) {
+    return {
+      authorized: false,
+      status: 403,
+      uid: verifiedUser.uid,
+      reason: 'Forbidden: This restaurant account has been deleted and deactivated.',
+    };
+  }
+  if (restData?.ownerUid === verifiedUser.uid) {
+    return { authorized: true, status: 200, uid: verifiedUser.uid, role: 'OWNER' };
+  }
+
+  const memberData = await firestoreRestGetDoc(
+    `restaurants/${restaurantId}/users/${verifiedUser.uid}`,
+    idToken
+  );
+  if (!memberData) {
+    return {
+      authorized: false,
+      status: 403,
+      uid: verifiedUser.uid,
+      reason: 'Forbidden: Active restaurant membership is required.',
+    };
+  }
+  if (!isMembershipActiveForAccess(memberData)) {
+    return {
+      authorized: false,
+      status: 403,
+      uid: verifiedUser.uid,
+      reason: 'Forbidden: Your restaurant access has been suspended or revoked.',
+    };
+  }
+
+  const rawRole = String(memberData.role || '') as UserRole;
+  const role: UserRole = VALID_USER_ROLES.has(rawRole) ? rawRole : 'DEPARTMENT_STAFF';
+  const permitted = anyPermissionOf.some((perm) =>
+    hasEffectivePermission(role, memberData.permissions || null, perm)
+  );
+  if (!permitted) {
+    return {
+      authorized: false,
+      status: 403,
+      uid: verifiedUser.uid,
+      role,
+      reason: 'Forbidden: You do not have permission to perform this WhatsApp action.',
+    };
+  }
+
+  return { authorized: true, status: 200, uid: verifiedUser.uid, role };
 }
 
 // ============================================================================

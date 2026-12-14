@@ -18,7 +18,9 @@ import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 
 export const PhysicalAuditView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId, user, userProfile } = useAuth();
+  const { activeRestaurant, activeRestaurantId, user, userProfile, hasPermission } = useAuth();
+
+  const canAdjustStock = hasPermission('adjust_stock');
 
   const [items, setItems] = useState<Item[]>([]);
   const [adjustments, setAdjustments] = useState<StockCount[]>([]);
@@ -37,18 +39,34 @@ export const PhysicalAuditView: React.FC = () => {
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
   useEffect(() => {
-    if (!activeRestaurantId) return;
+    setItems([]);
+    setAdjustments([]);
 
-    const unsubItems = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'items'), (snap) => {
-      setItems(snap.docs.map((d) => d.data() as Item));
+    if (!activeRestaurantId) {
       setLoading(false);
-    });
+      return;
+    }
+
+    setLoading(true);
+
+    const unsubItems = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'items'),
+      (snap) => {
+        setItems(snap.docs.map((d) => d.data() as Item));
+        setLoading(false);
+      },
+      (err) => {
+        console.error('Failed to load physical audit items:', err);
+        setLoading(false);
+      }
+    );
 
     const unsubAdj = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'stockCounts'), orderBy('createdAt', 'desc'), limit(50)),
       (snap) => {
         setAdjustments(snap.docs.map((d) => d.data() as StockCount));
-      }
+      },
+      (err) => console.error('Failed to load stock adjustments:', err)
     );
 
     return () => {
@@ -58,6 +76,7 @@ export const PhysicalAuditView: React.FC = () => {
   }, [activeRestaurantId]);
 
   const openAdjustModal = (item: Item) => {
+    if (!canAdjustStock) return;
     setSelectedItem(item);
     setPhysicalCount(item.currentStock);
     setNotes('');
@@ -280,12 +299,16 @@ export const PhysicalAuditView: React.FC = () => {
                       {currencySymbol}{(item.averageStockRate || item.lastPurchaseRate || 0).toFixed(2)}
                     </td>
                     <td className="py-3 px-4 text-center">
-                      <button
-                        onClick={() => openAdjustModal(item)}
-                        className="px-3 py-1 bg-stone-900 hover:bg-stone-800 text-white rounded-md text-xs font-semibold"
-                      >
-                        Count & Reconcile
-                      </button>
+                      {canAdjustStock ? (
+                        <button
+                          onClick={() => openAdjustModal(item)}
+                          className="px-3 py-1 bg-stone-900 hover:bg-stone-800 text-white rounded-md text-xs font-semibold"
+                        >
+                          Count & Reconcile
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-stone-400">Read-Only</span>
+                      )}
                     </td>
                   </tr>
                 ))

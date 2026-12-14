@@ -1,7 +1,7 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
+
     // Default deny all
     match /{document=**} {
       allow read, write: if false;
@@ -13,6 +13,22 @@ service cloud.firestore {
 
     function isUser(uid) {
       return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function matchesAuthEmail(emailVal) {
+      return 'email' in request.auth.token &&
+             request.auth.token.email is string &&
+             'email_verified' in request.auth.token &&
+             request.auth.token.email_verified == true &&
+             emailVal is string &&
+             emailVal == request.auth.token.email.lower();
+    }
+
+    function matchesAuthPhone(phoneVal) {
+      return 'phone_number' in request.auth.token &&
+             request.auth.token.phone_number is string &&
+             phoneVal is string &&
+             phoneVal == request.auth.token.phone_number;
     }
 
     // Strict STOQO Platform Owner/Admin predicate (NEVER writable by clients or Firestore user roles)
@@ -27,6 +43,25 @@ service cloud.firestore {
           request.auth.token.email.lower() == 'kjass7577@gmail.com'
         )
       );
+    }
+
+    function isValidId(id) {
+      return id is string &&
+             id.size() >= 1 &&
+             id.size() <= 128 &&
+             id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isIsoTimestampString(val) {
+      return val is string &&
+             val.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*');
+    }
+
+    function parseIsoTimestamp(iso) {
+      return timestamp.date(int(iso[0:4]), int(iso[5:7]), int(iso[8:10])) +
+             duration.value(int(iso[11:13]), 'h') +
+             duration.value(int(iso[14:16]), 'm') +
+             duration.value(int(iso[17:19]), 's');
     }
 
     function isValidManualPaymentRecord(data, recordId) {
@@ -57,46 +92,129 @@ service cloud.firestore {
              data.idempotencyKey.size() <= 80;
     }
 
-    function isMemberOfRestaurant(restaurantId) {
-      return isSignedIn() && (
-        exists(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) ||
-        existsAfter(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) ||
-        (exists(/databases/$(database)/documents/restaurants/$(restaurantId)) && 
-         get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.ownerUid == request.auth.uid) ||
-        (existsAfter(/databases/$(database)/documents/restaurants/$(restaurantId)) && 
-         getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)).data.ownerUid == request.auth.uid)
+    function isValidAdminDeletionAuditLog(data, auditId) {
+      return data.id == auditId &&
+             isValidId(data.tenantId) &&
+             data.action in [
+               'SUBSCRIPTION_CANCELLED',
+               'SUBSCRIPTION_CANCEL_FAILED',
+               'RESTAURANT_ACCOUNT_DELETED',
+               'RESTAURANT_ACCOUNT_RESTORED',
+               'RESTAURANT_OPERATIONAL_DATA_PURGED'
+             ] &&
+             data.adminUid == request.auth.uid &&
+             data.adminEmail is string &&
+             data.adminEmail.size() > 0 &&
+             data.adminEmail.size() <= 160 &&
+             data.restaurantName is string &&
+             data.restaurantName.size() <= 200 &&
+             isIsoTimestampString(data.timestamp) &&
+             data.previousSubscriptionStatus is string &&
+             data.deactivationStatus in ['NONE', 'DEACTIVATED_STAGED', 'RESTORED', 'PURGED'] &&
+             data.permanentDeletionStatus in [
+               'NOT_DELETED',
+               'SCHEDULED_AFTER_RETENTION',
+               'RESTORED',
+               'OPERATIONAL_DATA_PURGED'
+             ];
+    }
+
+    function isRestaurantNotDeleted(restaurantId) {
+      return exists(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
+             get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.get('isDeleted', false) != true &&
+             get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.get('accountStatus', 'ACTIVE') != 'DELETED';
+    }
+
+    function isRestaurantActiveOrCreating(restaurantId) {
+      return isRestaurantNotDeleted(restaurantId) || (
+        !exists(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
+        existsAfter(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
+        getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)).data.get('isDeleted', false) != true
       );
+    }
+
+    function isRestaurantDeletedAndRetentionReady(restaurantId) {
+      return exists(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
+             (
+               get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.get('isDeleted', false) == true ||
+               get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.get('accountStatus', 'ACTIVE') == 'DELETED'
+             ) &&
+             isIsoTimestampString(get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.get('retentionUntil', '')) &&
+             parseIsoTimestamp(get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.retentionUntil) <= request.time;
+    }
+
+    // Membership status and RBAC helpers
+    function isUserRecordActive(uData) {
+      return uData.get('accountStatus', 'ACTIVE') != 'SUSPENDED' &&
+             uData.get('status', 'ACTIVE') in ['ACTIVE', 'active'];
     }
 
     function getRestaurantUser(restaurantId) {
       return get(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)).data;
     }
 
-    function isRestaurantOwner(restaurantId) {
-      return isSignedIn() && (
+    function isActiveMemberOfRestaurant(restaurantId) {
+      return isSignedIn() && isRestaurantActiveOrCreating(restaurantId) && (
         (exists(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
          get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.ownerUid == request.auth.uid) ||
         (existsAfter(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
          getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)).data.ownerUid == request.auth.uid) ||
         (exists(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) &&
+         isUserRecordActive(getRestaurantUser(restaurantId)))
+      );
+    }
+
+    function isRestaurantOwner(restaurantId) {
+      return isSignedIn() && isRestaurantActiveOrCreating(restaurantId) && (
+        (exists(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
+         get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.ownerUid == request.auth.uid) ||
+        (existsAfter(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
+         getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)).data.ownerUid == request.auth.uid) ||
+        (exists(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) &&
+         isUserRecordActive(getRestaurantUser(restaurantId)) &&
          getRestaurantUser(restaurantId).role == 'OWNER') ||
         (existsAfter(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) &&
-         getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)).data.role == 'OWNER')
+         getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)).data.role == 'OWNER' &&
+         getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)).data.get('accountStatus', 'ACTIVE') == 'ACTIVE')
       );
     }
 
     function isRestaurantManager(restaurantId) {
       return isRestaurantOwner(restaurantId) || (
+        isSignedIn() &&
+        isRestaurantNotDeleted(restaurantId) &&
         exists(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) &&
+        isUserRecordActive(getRestaurantUser(restaurantId)) &&
         getRestaurantUser(restaurantId).role in ['OWNER', 'MANAGER']
       );
     }
 
-    function isStorekeeper(restaurantId) {
-      return isRestaurantManager(restaurantId) || (
+    function hasUserDocPerm(uData, fallbackRoles, permKey) {
+      let hasExplicitPerm = 'permissions' in uData &&
+                            uData.permissions is map &&
+                            permKey in uData.permissions &&
+                            uData.permissions[permKey] is bool;
+      return isUserRecordActive(uData) &&
+             permKey != 'manage_subscription' &&
+             (hasExplicitPerm ? uData.permissions[permKey] == true : uData.role in fallbackRoles);
+    }
+
+    function hasTenantPerm(restaurantId, fallbackRoles, permKey) {
+      return isRestaurantOwner(restaurantId) || (
+        isSignedIn() &&
+        isRestaurantNotDeleted(restaurantId) &&
         exists(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) &&
-        getRestaurantUser(restaurantId).role == 'STOREKEEPER'
+        hasUserDocPerm(getRestaurantUser(restaurantId), fallbackRoles, permKey)
       );
+    }
+
+    function isDepartmentStaffRestrictedToOtherDept(restaurantId, targetDeptId) {
+      let uData = getRestaurantUser(restaurantId);
+      return exists(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) &&
+             uData.role == 'DEPARTMENT_STAFF' &&
+             uData.get('departmentId', '') is string &&
+             uData.get('departmentId', '') != '' &&
+             targetDeptId != uData.get('departmentId', '');
     }
 
     function isValidProfileName(val) {
@@ -135,26 +253,6 @@ service cloud.firestore {
              int(parts[2]) >= 1 &&
              int(parts[2]) <= 31 &&
              timestamp.date(int(parts[0]), int(parts[1]), int(parts[2])) <= request.time + duration.value(14, 'h');
-    }
-
-    function isValidId(id) {
-      return id is string &&
-             id.size() >= 1 &&
-             id.size() <= 128 &&
-             id.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-
-    // Server-authoritative ISO timestamp parser & 14-day trial / ₹699 subscription entitlement enforcement
-    function isIsoTimestampString(val) {
-      return val is string &&
-             val.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*');
-    }
-
-    function parseIsoTimestamp(iso) {
-      return timestamp.date(int(iso[0:4]), int(iso[5:7]), int(iso[8:10])) +
-             duration.value(int(iso[11:13]), 'h') +
-             duration.value(int(iso[14:16]), 'm') +
-             duration.value(int(iso[17:19]), 's');
     }
 
     function isCreatingRestaurantWithValidTrial(restaurantId) {
@@ -299,21 +397,118 @@ service cloud.firestore {
              );
     }
 
+    function isValidAccountDirectoryPayload(data, lookupId) {
+      return data.keys().hasAll([
+               'lookupId', 'uid', 'displayName', 'hasAccount',
+               'belongsToAnyRestaurant', 'restaurantCount', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'lookupId', 'uid', 'displayName', 'hasAccount',
+               'belongsToAnyRestaurant', 'restaurantCount', 'updatedAt'
+             ]) &&
+             data.lookupId == lookupId &&
+             isValidId(data.uid) &&
+             data.displayName is string &&
+             data.displayName.size() <= 100 &&
+             data.hasAccount is bool &&
+             data.belongsToAnyRestaurant is bool &&
+             data.restaurantCount is int &&
+             data.restaurantCount >= 0 &&
+             data.restaurantCount <= 1000 &&
+             data.updatedAt is string &&
+             data.updatedAt.size() <= 40;
+    }
+
     // Root user profiles
     match /users/{userId} {
       allow get: if isUser(userId) || isPlatformAdmin();
       allow list: if isPlatformAdmin();
       allow create: if isUser(userId) &&
                     request.resource.data.uid == request.auth.uid &&
+                    (!('role' in request.resource.data) || request.resource.data.role == null) &&
                     (!('name' in request.resource.data) || isValidProfileName(request.resource.data.name));
-      allow update: if isUser(userId) &&
-                    (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid) &&
-                    (!('email' in resource.data) || request.resource.data.get('email', '') == resource.data.get('email', '')) &&
-                    (!('phone' in resource.data) || request.resource.data.get('phone', '') == resource.data.get('phone', '')) &&
-                    (!('role' in resource.data) || request.resource.data.get('role', null) == resource.data.get('role', null)) &&
-                    !request.resource.data.diff(resource.data).affectedKeys().hasAny(['uid', 'email', 'phone', 'role', 'createdAt']) &&
-                    (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['name']) || isValidProfileName(request.resource.data.name));
+      allow update: if (
+                      isUser(userId) &&
+                      (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid) &&
+                      (!('role' in resource.data) || request.resource.data.get('role', null) == resource.data.get('role', null)) &&
+                      !request.resource.data.diff(resource.data).affectedKeys().hasAny(['uid', 'role', 'createdAt']) &&
+                      (
+                        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['email']) ||
+                        (
+                          (!('email' in resource.data) || resource.data.email == '' || resource.data.email == null) &&
+                          matchesAuthEmail(request.resource.data.email)
+                        )
+                      ) &&
+                      (
+                        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['phone']) ||
+                        (
+                          (!('phone' in resource.data) || resource.data.phone == '' || resource.data.phone == null) &&
+                          matchesAuthPhone(request.resource.data.phone)
+                        )
+                      ) &&
+                      (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['name']) || isValidProfileName(request.resource.data.name))
+                    ) || (
+                      // Super Admin removing/restoring ONLY a single deleted/restored restaurantId from restaurantIds
+                      isPlatformAdmin() &&
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['restaurantIds'])
+                    );
       allow delete: if isUser(userId);
+    }
+
+    // Privacy-preserving Account Existence Directory (get-only, never list, exposes NO restaurant names/data)
+    match /accountDirectory/{lookupId} {
+      allow get: if isSignedIn() && isValidId(lookupId);
+      allow list: if false;
+      allow create: if isSignedIn() &&
+                    isValidId(lookupId) &&
+                    isValidAccountDirectoryPayload(request.resource.data, lookupId) &&
+                    (
+                      request.resource.data.uid == request.auth.uid ||
+                      (
+                        request.resource.data.belongsToAnyRestaurant == true &&
+                        exists(/databases/$(database)/documents/users/$(request.resource.data.uid))
+                      )
+                    );
+      allow update: if isSignedIn() &&
+                    isValidId(lookupId) &&
+                    isValidAccountDirectoryPayload(request.resource.data, lookupId) &&
+                    request.resource.data.uid == resource.data.uid &&
+                    (
+                      request.resource.data.uid == request.auth.uid ||
+                      request.resource.data.belongsToAnyRestaurant == true
+                    );
+      allow delete: if false;
+    }
+
+    // Index-free Multi-Restaurant Account Discovery Links
+    match /accountLinks/{lookupId}/restaurants/{restaurantId} {
+      allow get: if isSignedIn() && isValidId(restaurantId) && (
+        lookupId == 'uid_' + request.auth.uid ||
+        resource.data.get('targetUid', '') == request.auth.uid ||
+        matchesAuthEmail(resource.data.get('email', '')) ||
+        matchesAuthPhone(resource.data.get('phone', '')) ||
+        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_team')
+      );
+      allow list: if isSignedIn() && (
+        lookupId == 'uid_' + request.auth.uid ||
+        resource.data.targetUid == request.auth.uid ||
+        matchesAuthEmail(resource.data.email) ||
+        matchesAuthPhone(resource.data.phone)
+      );
+      allow create, update: if isSignedIn() &&
+                            isValidId(lookupId) &&
+                            isValidId(restaurantId) &&
+                            hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_team') &&
+                            request.resource.data.restaurantId == restaurantId &&
+                            request.resource.data.lookupId == lookupId &&
+                            isValidId(request.resource.data.authorizationId) &&
+                            request.resource.data.role in ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'] &&
+                            request.resource.data.status in ['ACTIVE', 'INVITED', 'INACTIVE', 'SUSPENDED'] &&
+                            request.resource.data.accountStatus in ['ACTIVE', 'SUSPENDED'];
+      allow delete: if isSignedIn() && isValidId(restaurantId) && (
+                      hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_team') ||
+                      isPlatformAdmin()
+                    );
     }
 
     // Immutable Manual Cash/UPI/Bank Subscription Payment Audit Ledger (Platform Owner Only)
@@ -324,24 +519,41 @@ service cloud.firestore {
       allow update, delete: if false; // Append-only immutable payment history
     }
 
-    // Collection group query for pending invitations by verified email
+    // Immutable Super Admin Account Deletion & Subscription Cancellation Audit Logs (Platform Owner Only)
+    match /adminDeletionAuditLogs/{auditId} {
+      allow get, list: if isPlatformAdmin();
+      allow create: if isPlatformAdmin() &&
+                    isValidAdminDeletionAuditLog(request.resource.data, auditId);
+      allow update, delete: if false; // Append-only immutable audit trail
+    }
+
+    // Collection group query for pending invitations by verified email or verified phone
     match /{path=**}/invitations/{invitationId} {
       allow read: if isSignedIn() && (
-        request.auth.token.email != null && resource.data.email == request.auth.token.email
+        matchesAuthEmail(resource.data.email) ||
+        matchesAuthPhone(resource.data.phone)
       );
     }
 
-    // Collection group query for active staff authorizations by verified email
+    // Collection group query for staff authorizations by UID, verified email, or verified phone
     match /{path=**}/authorizations/{authorizationId} {
       allow read: if isSignedIn() && (
-        request.auth.token.email != null && resource.data.email == request.auth.token.email
+        resource.data.attachedUid == request.auth.uid ||
+        resource.data.targetUid == request.auth.uid ||
+        matchesAuthEmail(resource.data.email) ||
+        matchesAuthPhone(resource.data.phone)
       );
+    }
+
+    // Collection group query for user's own tenant memberships across restaurants
+    match /{path=**}/users/{userId} {
+      allow read: if isSignedIn() && resource.data.uid == request.auth.uid;
     }
 
     // Multi-tenant Restaurants
     match /restaurants/{restaurantId} {
-      allow get: if isMemberOfRestaurant(restaurantId) || isPlatformAdmin();
-      allow list: if isSignedIn();
+      allow get: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+      allow list: if isPlatformAdmin() || (isSignedIn() && resource.data.ownerUid == request.auth.uid);
       allow create: if isSignedIn() &&
                     request.resource.data.ownerUid == request.auth.uid &&
                     request.resource.data.id == restaurantId &&
@@ -350,99 +562,154 @@ service cloud.firestore {
                     request.resource.data.country is string &&
                     request.resource.data.currency is string;
       allow update: if (
-                      isRestaurantManager(restaurantId) &&
+                      hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_settings') &&
                       request.resource.data.ownerUid == resource.data.ownerUid &&
                       (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
+                      !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                        'accountStatus', 'isDeleted', 'deletedAt', 'deletedByUid', 'deletedByEmail',
+                        'deletionReason', 'retentionUntil', 'operationalDataPurgedAt', 'operationalDataPurgedByUid'
+                      ]) &&
                       (hasActiveEntitlement(restaurantId) || isRestaurantOwner(restaurantId))
                     ) || (
                       isPlatformAdmin() &&
-                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['subscription'])
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                        'subscription', 'accountStatus', 'isDeleted', 'deletedAt', 'deletedByUid',
+                        'deletedByEmail', 'deletionReason', 'retentionUntil',
+                        'operationalDataPurgedAt', 'operationalDataPurgedByUid', 'updatedAt'
+                      ])
                     );
-      allow delete: if isRestaurantOwner(restaurantId);
+      // Normal restaurant OWNER / MANAGER / STOREKEEPER / DEPARTMENT_STAFF must NEVER delete the complete restaurant account
+      allow delete: if isPlatformAdmin();
 
       // Direct Active Staff Authorizations
       match /authorizations/{authorizationId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId) || (
-          isSignedIn() && request.auth.token.email != null && resource.data.email == request.auth.token.email
-        );
-        allow create: if isRestaurantManager(restaurantId) &&
-                      request.resource.data.restaurantId == restaurantId &&
-                      request.resource.data.status in ['ACTIVE', 'INACTIVE'] &&
-                      request.resource.data.accountStatus in ['ACTIVE', 'SUSPENDED'] &&
-                      request.resource.data.role in ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'] &&
-                      request.resource.data.authorizedByUid == request.auth.uid;
-        allow update: if (
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['fullName']) ||
-          isValidProfileName(request.resource.data.fullName)
-        ) && (
-          (
-            // Owner updating authorization (cannot change own role/status/accountStatus)
-            isRestaurantOwner(restaurantId) &&
-            (
-              resource.data.get('attachedUid', null) != request.auth.uid ||
-              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'nameUpdatedAt'])
-            )
-          ) || (
-            // Manager updating Storekeeper/Department Staff only (cannot touch Owner/Manager or self role/status)
-            isRestaurantManager(restaurantId) &&
-            resource.data.get('attachedUid', null) != request.auth.uid &&
-            resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF'] &&
-            request.resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF'] &&
-            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['restaurantId', 'email', 'authorizedByUid'])
-          ) || (
-            // Authorized user attaching their authenticated uid upon login or updating their own display name
-            isSignedIn() &&
-            (
-              (request.auth.token.email != null && resource.data.email == request.auth.token.email) ||
-              resource.data.get('attachedUid', null) == request.auth.uid
-            ) &&
-            request.resource.data.role == resource.data.role &&
-            request.resource.data.restaurantId == resource.data.restaurantId &&
-            request.resource.data.status == resource.data.status &&
-            request.resource.data.get('accountStatus', 'ACTIVE') == resource.data.get('accountStatus', 'ACTIVE') &&
-            request.resource.data.email == resource.data.email &&
-            !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-              'role', 'restaurantId', 'status', 'accountStatus', 'email', 'authorizedByUid'
-            ])
+        allow get, list: if isPlatformAdmin() || isActiveMemberOfRestaurant(restaurantId) || (
+          isSignedIn() && isRestaurantNotDeleted(restaurantId) && (
+            resource.data.get('attachedUid', '') == request.auth.uid ||
+            resource.data.get('targetUid', '') == request.auth.uid ||
+            matchesAuthEmail(resource.data.get('email', '')) ||
+            matchesAuthPhone(resource.data.get('phone', ''))
           )
         );
-        allow delete: if isRestaurantManager(restaurantId);
+        allow create: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_team') &&
+                      request.resource.data.restaurantId == restaurantId &&
+                      request.resource.data.status in ['ACTIVE', 'INVITED', 'INACTIVE', 'SUSPENDED'] &&
+                      request.resource.data.accountStatus in ['ACTIVE', 'SUSPENDED'] &&
+                      (
+                        (isRestaurantOwner(restaurantId) && request.resource.data.role in ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF']) ||
+                        request.resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF']
+                      ) &&
+                      (!('permissions' in request.resource.data) || request.resource.data.permissions is map) &&
+                      request.resource.data.authorizedByUid == request.auth.uid;
+        allow update: if (
+          isPlatformAdmin() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'accountStatus', 'revokedAt', 'updatedAt'])
+        ) || (
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['fullName']) ||
+            isValidProfileName(request.resource.data.fullName)
+          ) && (
+            (
+              // Owner updating authorization (cannot alter own role/status/accountStatus)
+              isRestaurantOwner(restaurantId) &&
+              (
+                resource.data.get('attachedUid', null) != request.auth.uid ||
+                request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'nameUpdatedAt', 'lastLoginAt'])
+              )
+            ) || (
+              // Manager / delegated team manager updating Storekeeper/Department Staff only
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_team') &&
+              resource.data.get('attachedUid', null) != request.auth.uid &&
+              resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF'] &&
+              request.resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF'] &&
+              !request.resource.data.diff(resource.data).affectedKeys().hasAny(['restaurantId', 'authorizedByUid'])
+            ) || (
+              // Authorized non-suspended user attaching UID on first login or updating own display name
+              isSignedIn() &&
+              isRestaurantNotDeleted(restaurantId) &&
+              resource.data.get('accountStatus', 'ACTIVE') != 'SUSPENDED' &&
+              resource.data.get('status', 'ACTIVE') in ['ACTIVE', 'INVITED'] &&
+              (
+                resource.data.get('attachedUid', '') == request.auth.uid ||
+                resource.data.get('targetUid', '') == request.auth.uid ||
+                matchesAuthEmail(resource.data.get('email', '')) ||
+                matchesAuthPhone(resource.data.get('phone', ''))
+              ) &&
+              request.resource.data.role == resource.data.role &&
+              request.resource.data.restaurantId == resource.data.restaurantId &&
+              request.resource.data.status == 'ACTIVE' &&
+              request.resource.data.get('accountStatus', 'ACTIVE') == resource.data.get('accountStatus', 'ACTIVE') &&
+              request.resource.data.get('permissions', null) == resource.data.get('permissions', null) &&
+              request.resource.data.get('departmentId', null) == resource.data.get('departmentId', null) &&
+              (!('attachedUid' in request.resource.data) || request.resource.data.attachedUid == request.auth.uid) &&
+              !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                'role', 'restaurantId', 'accountStatus', 'email', 'phone', 'authorizedByUid', 'permissions', 'departmentId', 'departmentName'
+              ])
+            )
+          )
+        );
+        allow delete: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_team') && (
+          isRestaurantOwner(restaurantId) ||
+          resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF']
+        );
       }
 
       // Authorized Staff Invitations (Legacy support)
       match /invitations/{invitationId} {
-        allow get: if isSignedIn() && (
-          isMemberOfRestaurant(restaurantId) ||
-          (request.auth.token.email != null && resource.data.email == request.auth.token.email)
+        allow get, list: if isPlatformAdmin() || isActiveMemberOfRestaurant(restaurantId) || (
+          isSignedIn() && isRestaurantNotDeleted(restaurantId) && (
+            matchesAuthEmail(resource.data.get('email', '')) ||
+            matchesAuthPhone(resource.data.get('phone', ''))
+          )
         );
-        allow list: if isSignedIn() && (
-          isRestaurantManager(restaurantId) ||
-          (request.auth.token.email != null && resource.data.email == request.auth.token.email)
-        );
-        allow create: if isRestaurantManager(restaurantId) &&
+        allow create: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_team') &&
                       request.resource.data.restaurantId == restaurantId &&
-                      request.resource.data.requestedRole in ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'] &&
+                      (
+                        (isRestaurantOwner(restaurantId) && request.resource.data.requestedRole in ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF']) ||
+                        request.resource.data.requestedRole in ['STOREKEEPER', 'DEPARTMENT_STAFF']
+                      ) &&
                       request.resource.data.invitedByUid == request.auth.uid;
-        allow update: if isRestaurantManager(restaurantId) || (
-          // Invited user accepting or declining upon sign-in
+        allow update: if (
+          isPlatformAdmin() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        ) || (
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_team') && (
+            isRestaurantOwner(restaurantId) ||
+            resource.data.requestedRole in ['STOREKEEPER', 'DEPARTMENT_STAFF']
+          )
+        ) || (
+          // Invited user accepting upon verified email or phone sign-in
           isSignedIn() &&
-          request.auth.token.email != null &&
-          resource.data.email == request.auth.token.email &&
+          isRestaurantNotDeleted(restaurantId) &&
+          resource.data.status in ['PENDING', 'ACCEPTED'] &&
+          (
+            matchesAuthEmail(resource.data.get('email', '')) ||
+            matchesAuthPhone(resource.data.get('phone', ''))
+          ) &&
           request.resource.data.requestedRole == resource.data.requestedRole &&
           request.resource.data.restaurantId == resource.data.restaurantId &&
-          request.resource.data.email == resource.data.email
+          request.resource.data.get('email', '') == resource.data.get('email', '') &&
+          request.resource.data.get('phone', '') == resource.data.get('phone', '')
         );
-        allow delete: if isRestaurantManager(restaurantId);
+        allow delete: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_team') && (
+          isRestaurantOwner(restaurantId) ||
+          resource.data.requestedRole in ['STOREKEEPER', 'DEPARTMENT_STAFF']
+        );
       }
 
       // Staff subcollection
       match /users/{userId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow get: if isUser(userId) || isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
         allow create: if (
-          // Authorized Manager/Owner adding staff to existing restaurant
-          isRestaurantManager(restaurantId) &&
-          request.resource.data.role in ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'] &&
-          request.resource.data.restaurantId == restaurantId
+          // Authorized Owner/Manager adding an existing STOQO user directly
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_team') &&
+          request.resource.data.restaurantId == restaurantId &&
+          request.resource.data.uid == userId &&
+          (
+            (isRestaurantOwner(restaurantId) && request.resource.data.role in ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF']) ||
+            request.resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF']
+          )
         ) || (
           // Safe bootstrap for new restaurant OWNER membership
           isUser(userId) &&
@@ -456,79 +723,141 @@ service cloud.firestore {
              get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.ownerUid == request.auth.uid)
           )
         ) || (
-          // Authorized staff member linking their account to an active authorization
+          // Authorized non-suspended staff member linking their verified account to an active/invited authorization
           isUser(userId) &&
           request.resource.data.uid == userId &&
           request.resource.data.restaurantId == restaurantId &&
+          request.resource.data.status == 'ACTIVE' &&
+          request.resource.data.get('accountStatus', 'ACTIVE') == 'ACTIVE' &&
           (
             (
+              'authorizationId' in request.resource.data &&
+              isValidId(request.resource.data.authorizationId) &&
               exists(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)) &&
-              get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.status == 'ACTIVE' &&
-              request.resource.data.role == get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.role
+              get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.status in ['ACTIVE', 'INVITED'] &&
+              get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('accountStatus', 'ACTIVE') != 'SUSPENDED' &&
+              request.resource.data.role == get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.role &&
+              request.resource.data.get('permissions', {}) == get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('permissions', {}) &&
+              request.resource.data.get('departmentId', null) == get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('departmentId', null) &&
+              (
+                get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('attachedUid', '') == request.auth.uid ||
+                get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('targetUid', '') == request.auth.uid ||
+                matchesAuthEmail(get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('email', '')) ||
+                matchesAuthPhone(get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('phone', ''))
+              )
             ) ||
             (
+              'invitationId' in request.resource.data &&
+              isValidId(request.resource.data.invitationId) &&
               exists(/databases/$(database)/documents/restaurants/$(restaurantId)/invitations/$(request.resource.data.invitationId)) &&
-              request.resource.data.role == get(/databases/$(database)/documents/restaurants/$(restaurantId)/invitations/$(request.resource.data.invitationId)).data.requestedRole
+              get(/databases/$(database)/documents/restaurants/$(restaurantId)/invitations/$(request.resource.data.invitationId)).data.status in ['PENDING', 'ACCEPTED'] &&
+              request.resource.data.role == get(/databases/$(database)/documents/restaurants/$(restaurantId)/invitations/$(request.resource.data.invitationId)).data.requestedRole &&
+              (
+                matchesAuthEmail(get(/databases/$(database)/documents/restaurants/$(restaurantId)/invitations/$(request.resource.data.invitationId)).data.get('email', '')) ||
+                matchesAuthPhone(get(/databases/$(database)/documents/restaurants/$(restaurantId)/invitations/$(request.resource.data.invitationId)).data.get('phone', ''))
+              )
             )
           )
         );
         allow update: if (
-          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['name']) || isValidProfileName(request.resource.data.name)) &&
-          request.resource.data.uid == resource.data.uid &&
-          request.resource.data.restaurantId == resource.data.restaurantId &&
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-            'uid', 'restaurantId', 'email', 'phone', 'createdAt', 'ownerUid'
+          // Super Admin revoking or restoring membership during account deletion/restoration
+          isPlatformAdmin() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'accountStatus', 'revokedAt', 'revokedReason', 'updatedAt'
           ])
-        ) && (
-          // 1. Self display name update (any role editing ONLY their own name, never role/status/permissions)
+        ) || (
           (
-            isUser(userId) &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'nameUpdatedAt'])
-          ) ||
-          // 2. Owner updating another staff member (cannot modify own role/status/permissions)
-          (
-            isRestaurantOwner(restaurantId) &&
-            !isUser(userId)
-          ) ||
-          // 3. Manager updating Storekeeper/Department Staff (cannot modify Owner/Manager or own role/status)
-          (
-            isRestaurantManager(restaurantId) &&
-            !isUser(userId) &&
-            resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF'] &&
-            request.resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF']
-          ) ||
-          // 4. Existing login sync safeguard for own membership without changing role/status/permissions
-          (
-            isUser(userId) &&
-            request.resource.data.role == resource.data.role &&
-            (!('ownerUid' in request.resource.data) || !('ownerUid' in resource.data) || request.resource.data.ownerUid == resource.data.ownerUid) &&
-            (!('permissions' in request.resource.data) || !('permissions' in resource.data) || request.resource.data.permissions == resource.data.permissions) &&
-            (!('accountStatus' in request.resource.data) || !('accountStatus' in resource.data) || request.resource.data.accountStatus == resource.data.accountStatus) &&
-            (!('status' in request.resource.data) || !('status' in resource.data) || request.resource.data.status == resource.data.status) &&
+            (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['name']) || isValidProfileName(request.resource.data.name)) &&
+            request.resource.data.uid == userId &&
+            request.resource.data.restaurantId == restaurantId &&
+            (!('uid' in resource.data) || request.resource.data.uid == resource.data.uid) &&
+            (!('restaurantId' in resource.data) || request.resource.data.restaurantId == resource.data.restaurantId) &&
             !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-              'role', 'restaurantId', 'ownerUid', 'permissions', 'accountStatus', 'status'
+              'createdAt', 'ownerUid'
             ])
+          ) && (
+            // 1. Self display name update (non-suspended user editing ONLY their own name)
+            (
+              isUser(userId) &&
+              isRestaurantNotDeleted(restaurantId) &&
+              isUserRecordActive(resource.data) &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'nameUpdatedAt'])
+            ) ||
+            // 2. Owner updating another staff member (cannot modify own role/status/permissions)
+            (
+              isRestaurantOwner(restaurantId) &&
+              !isUser(userId)
+            ) ||
+            // 3. Manager / delegated team admin updating Storekeeper/Department Staff (never Owner/Manager or self)
+            (
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_team') &&
+              !isUser(userId) &&
+              resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF'] &&
+              request.resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF']
+            ) ||
+            // 4. Non-suspended user login sync (updates lastLoginAt, verified email/phone backfill, authorizationId link; never escalates role/permissions/status)
+            (
+              isUser(userId) &&
+              isRestaurantNotDeleted(restaurantId) &&
+              isUserRecordActive(resource.data) &&
+              request.resource.data.role == resource.data.role &&
+              request.resource.data.get('accountStatus', 'ACTIVE') == resource.data.get('accountStatus', 'ACTIVE') &&
+              request.resource.data.get('permissions', null) == resource.data.get('permissions', null) &&
+              request.resource.data.get('departmentId', null) == resource.data.get('departmentId', null) &&
+              request.resource.data.get('departmentName', null) == resource.data.get('departmentName', null) &&
+              (
+                request.resource.data.get('status', 'ACTIVE') == resource.data.get('status', 'ACTIVE') ||
+                (resource.data.get('status', '') == 'active' && request.resource.data.status == 'ACTIVE')
+              ) &&
+              (
+                !request.resource.data.diff(resource.data).affectedKeys().hasAny(['email']) ||
+                (
+                  (!('email' in resource.data) || resource.data.email == '' || resource.data.email == null) &&
+                  matchesAuthEmail(request.resource.data.email)
+                )
+              ) &&
+              (
+                !request.resource.data.diff(resource.data).affectedKeys().hasAny(['phone']) ||
+                (
+                  (!('phone' in resource.data) || resource.data.phone == '' || resource.data.phone == null) &&
+                  matchesAuthPhone(request.resource.data.phone)
+                )
+              ) &&
+              !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                'role', 'ownerUid', 'permissions', 'accountStatus', 'departmentId', 'departmentName'
+              ])
+            )
           )
         );
-        allow delete: if isRestaurantManager(restaurantId);
+        allow delete: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_team') &&
+                      !isUser(userId) && (
+                        isRestaurantOwner(restaurantId) ||
+                        resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF']
+                      );
       }
 
       // Departments
       match /departments/{departmentId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update, delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create, update: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_departments') &&
+                              hasActiveEntitlement(restaurantId);
+        allow delete: if (hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_departments') &&
+                         hasActiveEntitlement(restaurantId)) ||
+                         (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
 
       // Items Master
       match /items/{itemId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId) && (
-          !('currentItemRate' in request.resource.data) ||
-          (request.resource.data.currentItemRate is number && request.resource.data.currentItemRate >= 0)
-        ) && (
-          !('currentStock' in request.resource.data) ||
-          (request.resource.data.currentStock is number && request.resource.data.currentStock >= 0)
-        );
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create: if (
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') ||
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward')
+                      ) &&
+                      hasActiveEntitlement(restaurantId) &&
+                      (!('currentItemRate' in request.resource.data) ||
+                       (request.resource.data.currentItemRate is number && request.resource.data.currentItemRate >= 0)) &&
+                      (!('currentStock' in request.resource.data) ||
+                       (request.resource.data.currentStock is number && request.resource.data.currentStock >= 0));
         allow update: if hasActiveEntitlement(restaurantId) && (
           !('currentItemRate' in request.resource.data) ||
           (request.resource.data.currentItemRate is number && request.resource.data.currentItemRate >= 0)
@@ -536,63 +865,116 @@ service cloud.firestore {
           !('currentStock' in request.resource.data) ||
           (request.resource.data.currentStock is number && request.resource.data.currentStock >= 0)
         ) && (
-          isRestaurantManager(restaurantId) || (
-            isStorekeeper(restaurantId) &&
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') ||
+          (
+            (
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po')
+            ) &&
             request.resource.data.get('status', 'active') == resource.data.get('status', 'active') &&
-            request.resource.data.get('currentItemRate', null) == resource.data.get('currentItemRate', null)
+            request.resource.data.get('currentItemRate', null) == resource.data.get('currentItemRate', null) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'currentStock', 'averageStockRate', 'lastPurchaseRate', 'updatedAt'
+            ])
+          ) ||
+          (
+            (
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'adjust_stock') ||
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') ||
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'], 'create_emergency_issue') ||
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_wastage')
+            ) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currentStock', 'updatedAt'])
           )
         );
-        allow delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow delete: if (hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') &&
+                         hasActiveEntitlement(restaurantId)) ||
+                         (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
 
       // Vendors Master
       match /vendors/{vendorId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
-        allow update: if (isRestaurantManager(restaurantId) || isStorekeeper(restaurantId)) && hasActiveEntitlement(restaurantId);
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_vendors') &&
+                      hasActiveEntitlement(restaurantId);
+        allow delete: if (hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_vendors') &&
+                         hasActiveEntitlement(restaurantId)) ||
+                         (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
+        allow update: if hasActiveEntitlement(restaurantId) && (
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_vendors') ||
+          (
+            (
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po') ||
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_vendor_payments')
+            ) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'totalPurchases', 'totalPaid', 'currentDue', 'phone', 'mobile', 'updatedAt'
+            ])
+          )
+        );
       }
 
-      // Purchases & Inward Goods
+      // Purchases & Inward Goods (Preserved during operational purge for financial & billing retention)
       match /purchases/{purchaseId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create: if hasActiveEntitlement(restaurantId) && (
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po')
+        );
+        allow update: if hasActiveEntitlement(restaurantId) && (
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_vendor_payments') ||
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po')
+        );
         allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       // Stock Transactions Ledger
       match /stockTransactions/{transactionId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create: if isMemberOfRestaurant(restaurantId) && hasActiveEntitlement(restaurantId);
-        allow update, delete: if false; // Immutable ledger
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create: if isActiveMemberOfRestaurant(restaurantId) &&
+                      hasActiveEntitlement(restaurantId) && (
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po') ||
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') ||
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'], 'create_emergency_issue') ||
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_wastage') ||
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'adjust_stock')
+                      );
+        allow update: if false; // Immutable ledger
+        allow delete: if isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId);
       }
 
       // Issues to departments (item-level ledger records)
       match /issues/{issueId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId) &&
-          (!('issueDate' in request.resource.data) || isValidIssueDateNotFuture(request.resource.data.issueDate));
-        allow update: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId) &&
-          (!('issueDate' in request.resource.data) || isValidIssueDateNotFuture(request.resource.data.issueDate));
-        allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create, update: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') &&
+                              hasActiveEntitlement(restaurantId) &&
+                              (!('issueDate' in request.resource.data) || isValidIssueDateNotFuture(request.resource.data.issueDate));
+        allow delete: if (isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId)) ||
+                         (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
 
       // Sequential Issue Session Counter (per restaurant)
       match /issueCounters/{counterId} {
-        allow get: if isStorekeeper(restaurantId);
-        allow list: if false;
-        allow create, update: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId) &&
-          request.resource.data.restaurantId == restaurantId &&
-          request.resource.data.lastNumber is int &&
-          request.resource.data.lastNumber >= 1;
-        allow delete: if false;
+        allow get: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') || isPlatformAdmin();
+        allow list: if isPlatformAdmin();
+        allow create, update: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') &&
+                              hasActiveEntitlement(restaurantId) &&
+                              request.resource.data.restaurantId == restaurantId &&
+                              request.resource.data.lastNumber is int &&
+                              request.resource.data.lastNumber >= 1;
+        allow delete: if isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId);
       }
 
       // Store to Kitchen Issue Sessions (multi-item sessions with separate Manager & Chef/Staff signatures)
       match /issueSessions/{sessionId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId) &&
-          isValidIssueSessionCreate(request.resource.data, restaurantId);
-        allow update: if isMemberOfRestaurant(restaurantId) && hasActiveEntitlement(restaurantId) && (
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') &&
+                      hasActiveEntitlement(restaurantId) &&
+                      isValidIssueSessionCreate(request.resource.data, restaurantId);
+        allow update: if isActiveMemberOfRestaurant(restaurantId) && hasActiveEntitlement(restaurantId) && (
           // Manager / Owner capturing Manager Signature (separate approval from Receiver)
           (
             isRestaurantManager(restaurantId) &&
@@ -604,6 +986,7 @@ service cloud.firestore {
           ) ||
           // Authorized Chef / Department Staff (or explicitly named receiver) capturing Receiving Signature
           (
+            hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'], 'sign_issue_receipt') &&
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['receiverSignature', 'updatedAt']) &&
             resource.data.receiverSignature.status == 'PENDING' &&
             request.resource.data.receiverSignature.status == 'SIGNED' &&
@@ -613,28 +996,31 @@ service cloud.firestore {
               resource.data.get('receivedByUid', '') == request.auth.uid || (
                 (resource.data.get('receivedByUid', null) == null || resource.data.get('receivedByUid', '') == '') &&
                 exists(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) &&
-                getRestaurantUser(restaurantId).role == 'DEPARTMENT_STAFF'
+                getRestaurantUser(restaurantId).role == 'DEPARTMENT_STAFF' &&
+                !isDepartmentStaffRestrictedToOtherDept(restaurantId, resource.data.departmentId)
               )
             )
           )
         );
-        allow delete: if false; // Preserve confirmed issue session history
+        allow delete: if isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId);
       }
 
       // Store to Kitchen Issue Drafts (auto-saved unfinished sessions — strictly tenant & user isolated, never deducts stock)
       match /issueDrafts/{draftId} {
-        allow get: if isSignedIn() &&
+        allow get: if isPlatformAdmin() || (
+          isSignedIn() &&
           isValidId(restaurantId) &&
           isValidId(draftId) &&
           draftId == 'active_' + request.auth.uid &&
-          isStorekeeper(restaurantId);
-        allow list: if false;
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock')
+        );
+        allow list: if isPlatformAdmin();
         allow create: if isSignedIn() &&
           isValidId(restaurantId) &&
           isValidId(draftId) &&
           draftId == 'active_' + request.auth.uid &&
           isValidIssueSessionDraft(request.resource.data, restaurantId, draftId) &&
-          isStorekeeper(restaurantId) &&
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') &&
           hasActiveEntitlement(restaurantId);
         allow update: if isSignedIn() &&
           isValidId(restaurantId) &&
@@ -643,33 +1029,44 @@ service cloud.firestore {
           isValidIssueSessionDraft(request.resource.data, restaurantId, draftId) &&
           request.resource.data.restaurantId == resource.data.restaurantId &&
           request.resource.data.actorUid == resource.data.actorUid &&
-          isStorekeeper(restaurantId) &&
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') &&
           hasActiveEntitlement(restaurantId);
-        allow delete: if isSignedIn() &&
+        allow delete: if (
+          isSignedIn() &&
           isValidId(restaurantId) &&
           isValidId(draftId) &&
           draftId == 'active_' + request.auth.uid &&
-          isStorekeeper(restaurantId);
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock')
+        ) || (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
 
-      // Emergency Issues
+      // Emergency Issues (Department Staff restricted to assigned department if set)
       match /emergencyIssues/{issueId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create: if isMemberOfRestaurant(restaurantId) && hasActiveEntitlement(restaurantId);
-        allow update, delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'], 'create_emergency_issue') &&
+                      hasActiveEntitlement(restaurantId) &&
+                      request.resource.data.departmentId is string &&
+                      request.resource.data.departmentId.size() > 0 &&
+                      !isDepartmentStaffRestrictedToOtherDept(restaurantId, request.resource.data.departmentId);
+        allow update: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow delete: if (isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId)) ||
+                         (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
 
       // Wastage records
       match /wastage/{wastageId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId);
-        allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create, update: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_wastage') &&
+                              hasActiveEntitlement(restaurantId);
+        allow delete: if (isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId)) ||
+                         (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
 
       // Stock counts & manual stock adjustments (append-only immutable audit history)
       match /stockCounts/{countId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId) &&
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'adjust_stock') &&
+          hasActiveEntitlement(restaurantId) &&
           request.resource.data.restaurantId == restaurantId &&
           request.resource.data.countedByUid == request.auth.uid &&
           request.resource.data.itemId is string &&
@@ -684,45 +1081,58 @@ service cloud.firestore {
           request.resource.data.reason is string &&
           request.resource.data.reason.trim().size() > 0 &&
           request.resource.data.reason.size() <= 300;
-        allow update, delete: if false; // Immutable adjustment history
+        allow update: if false; // Immutable adjustment history
+        allow delete: if isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId);
       }
 
-      // Vendor Payments
+      // Vendor Payments (Preserved during operational purge for financial & billing retention)
       match /vendorPayments/{paymentId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow get, list: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'view_vendor_payments') ||
+                         hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_vendor_payments') ||
+                         isPlatformAdmin();
+        allow create, update: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_vendor_payments') &&
+                              hasActiveEntitlement(restaurantId);
         allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
       // Purchase Orders
       match /purchaseOrders/{poId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId);
-        allow delete: if hasActiveEntitlement(restaurantId) && (
-          isRestaurantOwner(restaurantId) || (
-            isStorekeeper(restaurantId) && resource.data.status == 'DRAFT'
-          )
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create, update: if hasActiveEntitlement(restaurantId) && (
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_po') ||
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po')
         );
+        allow delete: if (hasActiveEntitlement(restaurantId) && (
+          isRestaurantOwner(restaurantId) || (
+            hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_po') &&
+            resource.data.status == 'DRAFT'
+          )
+        )) || (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
 
       // Notifications
       match /notifications/{notificationId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isMemberOfRestaurant(restaurantId) && hasActiveEntitlement(restaurantId);
-        allow delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create: if isActiveMemberOfRestaurant(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow update: if isActiveMemberOfRestaurant(restaurantId) && hasActiveEntitlement(restaurantId) && (
+          isRestaurantManager(restaurantId) ||
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead'])
+        );
+        allow delete: if (isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId)) ||
+                         (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
 
       // Audit Logs
       match /auditLogs/{logId} {
-        allow get, list: if isRestaurantManager(restaurantId) || isPlatformAdmin();
-        allow create: if isMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow get, list: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'view_audit_logs') || isPlatformAdmin();
+        allow create: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
         allow update, delete: if false; // Immutable audit trail
       }
 
       // Subscriptions (strict anti-tampering: no client trial resets/extensions, ₹699 / 69900 paise verified activation, plus Owner-only Manual Cash/UPI activation)
       match /subscriptions/{subscriptionId} {
-        allow get: if isMemberOfRestaurant(restaurantId) || isPlatformAdmin();
-        allow list: if isRestaurantManager(restaurantId) || isPlatformAdmin();
+        allow get: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow list: if isRestaurantOwner(restaurantId) || isRestaurantManager(restaurantId) || isPlatformAdmin();
         allow create: if (
                         isRestaurantOwner(restaurantId) &&
                         subscriptionId == 'current' &&
@@ -773,11 +1183,9 @@ service cloud.firestore {
                         isRestaurantOwner(restaurantId) &&
                         subscriptionId == 'current' &&
                         request.resource.data.restaurantId == resource.data.restaurantId &&
-                        // Preserve original creation & trial start timestamps (never reset trial)
                         (!('createdAt' in resource.data) || request.resource.data.get('createdAt', '') == resource.data.createdAt) &&
                         (!('startDate' in resource.data) || request.resource.data.get('startDate', '') == resource.data.startDate) &&
                         (!('trialStartDate' in resource.data) || request.resource.data.get('trialStartDate', '') == resource.data.trialStartDate) &&
-                        // Never extend trialEndDate beyond stored timestamp
                         (
                           !('trialEndDate' in resource.data) ||
                           !isIsoTimestampString(resource.data.trialEndDate) ||
@@ -787,7 +1195,6 @@ service cloud.firestore {
                           )
                         ) &&
                         (
-                          // Case A: Verified ₹699 Razorpay recurring subscription / payment activation
                           (
                             request.resource.data.status in ['ACTIVE', 'active'] &&
                             request.resource.data.planId == 'stoqo_professional_monthly_699' &&
@@ -804,7 +1211,6 @@ service cloud.firestore {
                             isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
                             parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= request.time + duration.value(768, 'h')
                           ) ||
-                          // Case B: Safe non-activating status updates (clamping erroneous >14d trial, EXPIRED, CANCELLED, PAYMENT_FAILED, HALTED, PAUSED, PENDING, recurring autopay metadata)
                           (
                             !(request.resource.data.status in ['ACTIVE', 'active']) &&
                             (
@@ -818,7 +1224,6 @@ service cloud.firestore {
                           )
                         )
                       ) || (
-                        // Platform Owner Manual Cash/UPI/Bank Activation (preserves trial history & never fabricates Razorpay IDs)
                         isPlatformAdmin() &&
                         subscriptionId == 'current' &&
                         request.resource.data.restaurantId == resource.data.restaurantId &&
@@ -845,42 +1250,72 @@ service cloud.firestore {
                         request.resource.data.currency == 'INR' &&
                         isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
                         parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= request.time + duration.value(18000, 'h')
+                      ) || (
+                        // Super Admin verified Razorpay cancellation update (never alters Razorpay IDs or historical trial/start timestamps)
+                        isPlatformAdmin() &&
+                        subscriptionId == 'current' &&
+                        request.resource.data.restaurantId == resource.data.restaurantId &&
+                        request.resource.data.status == 'CANCELLED' &&
+                        request.resource.data.autoPayAuthorized == false &&
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                          'status', 'cancelAtPeriodEnd', 'autoPayAuthorized',
+                          'razorpaySubscriptionStatus', 'currentPeriodEnd', 'nextChargeAt', 'updatedAt'
+                        ])
                       );
         allow delete: if false; // Preserve historical subscription records
       }
 
       // Settings (e.g. POS integration configuration, WhatsApp)
       match /settings/whatsapp {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
         allow create, update: if isRestaurantOwner(restaurantId) &&
                               hasActiveEntitlement(restaurantId) &&
                               !request.resource.data.keys().hasAny(['accessToken', 'appSecret']);
-        allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow delete: if (isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId)) ||
+                         (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
 
       match /settings/{settingId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update, delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create, update: if (
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_settings') ||
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_integrations')
+        ) && hasActiveEntitlement(restaurantId);
+        allow delete: if ((
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_settings') ||
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_integrations')
+        ) && hasActiveEntitlement(restaurantId)) ||
+        (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
 
       // WhatsApp Message Records & Audit Trail
       match /whatsappMessages/{messageId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isStorekeeper(restaurantId) && hasActiveEntitlement(restaurantId);
-        allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create, update: if (
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_po') ||
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_integrations')
+        ) && hasActiveEntitlement(restaurantId);
+        allow delete: if (isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId)) ||
+                         (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
 
       // Recipe BOMs for POS reconciliation
       match /recipes/{recipeId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update, delete: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create, update: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_integrations') &&
+                              hasActiveEntitlement(restaurantId);
+        allow delete: if (hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_integrations') &&
+                         hasActiveEntitlement(restaurantId)) ||
+                         (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
 
       // POS Sales Records
       match /posSales/{saleId} {
-        allow get, list: if isMemberOfRestaurant(restaurantId);
-        allow create, update: if isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId);
-        allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create, update: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_integrations') &&
+                              hasActiveEntitlement(restaurantId);
+        allow delete: if (isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId)) ||
+                         (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
     }
   }

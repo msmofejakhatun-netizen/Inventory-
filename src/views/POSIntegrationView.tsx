@@ -23,7 +23,9 @@ import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 
 export const POSIntegrationView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId } = useAuth();
+  const { activeRestaurant, activeRestaurantId, hasPermission } = useAuth();
+
+  const canManageIntegrations = hasPermission('manage_integrations');
 
   const [posConfig, setPosConfig] = useState<POSIntegrationConfig | null>(null);
   const [recipes, setRecipes] = useState<RecipeBOM[]>([]);
@@ -55,7 +57,18 @@ export const POSIntegrationView: React.FC = () => {
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
   useEffect(() => {
-    if (!activeRestaurantId) return;
+    setPosConfig(null);
+    setRecipes([]);
+    setSales([]);
+    setItems([]);
+    setIssues([]);
+
+    if (!activeRestaurantId) {
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
 
     const unsubConfig = onSnapshot(
       doc(db, 'restaurants', activeRestaurantId, 'settings', 'posIntegration'),
@@ -70,25 +83,45 @@ export const POSIntegrationView: React.FC = () => {
           // No configuration exists in database
           setPosConfig(null);
         }
+      },
+      (err) => console.error('Failed to load POS config:', err)
+    );
+
+    const unsubRecipes = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'recipes'),
+      (snap) => {
+        setRecipes(snap.docs.map((d) => d.data() as RecipeBOM));
+      },
+      (err) => console.error('Failed to load recipes:', err)
+    );
+
+    const unsubSales = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'posSales'),
+      (snap) => {
+        setSales(snap.docs.map((d) => d.data() as POSSaleRecord));
+      },
+      (err) => console.error('Failed to load POS sales:', err)
+    );
+
+    const unsubItems = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'items'),
+      (snap) => {
+        setItems(snap.docs.map((d) => d.data() as Item));
+        setLoading(false);
+      },
+      (err) => {
+        console.error('Failed to load POS items:', err);
+        setLoading(false);
       }
     );
 
-    const unsubRecipes = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'recipes'), (snap) => {
-      setRecipes(snap.docs.map((d) => d.data() as RecipeBOM));
-    });
-
-    const unsubSales = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'posSales'), (snap) => {
-      setSales(snap.docs.map((d) => d.data() as POSSaleRecord));
-    });
-
-    const unsubItems = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'items'), (snap) => {
-      setItems(snap.docs.map((d) => d.data() as Item));
-      setLoading(false);
-    });
-
-    const unsubIssues = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'issues'), (snap) => {
-      setIssues(snap.docs.map((d) => d.data() as Issue));
-    });
+    const unsubIssues = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'issues'),
+      (snap) => {
+        setIssues(snap.docs.map((d) => d.data() as Issue));
+      },
+      (err) => console.error('Failed to load POS issues:', err)
+    );
 
     return () => {
       unsubConfig();
@@ -229,20 +262,24 @@ export const POSIntegrationView: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            id="add-recipe-btn"
-            onClick={openNewRecipeModal}
-            className="flex items-center gap-1.5 px-3 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
-          >
-            <Plus className="w-4 h-4" /> Map Recipe / BOM
-          </button>
-          <button
-            id="sync-sales-btn"
-            onClick={() => setIsSalesModalOpen(true)}
-            className="flex items-center gap-1.5 px-3 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-semibold transition-colors"
-          >
-            <Upload className="w-4 h-4" /> Sync Sales Data
-          </button>
+          {canManageIntegrations && (
+            <>
+              <button
+                id="add-recipe-btn"
+                onClick={openNewRecipeModal}
+                className="flex items-center gap-1.5 px-3 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
+              >
+                <Plus className="w-4 h-4" /> Map Recipe / BOM
+              </button>
+              <button
+                id="sync-sales-btn"
+                onClick={() => setIsSalesModalOpen(true)}
+                className="flex items-center gap-1.5 px-3 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-semibold transition-colors"
+              >
+                <Upload className="w-4 h-4" /> Sync Sales Data
+              </button>
+            </>
+          )}
           <button
             onClick={handleExportVarianceCsv}
             className="flex items-center gap-1 px-3 py-2 border border-stone-200 hover:bg-stone-50 text-stone-700 rounded-lg text-xs font-semibold"
@@ -285,12 +322,14 @@ export const POSIntegrationView: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-3">
-              <button
-                onClick={() => setIsConfigModalOpen(true)}
-                className="px-3.5 py-1.5 rounded-lg border border-stone-200 hover:bg-stone-50 text-stone-700 text-xs font-semibold shadow-2xs transition-colors"
-              >
-                {isConfigured ? 'Manage Credentials' : 'Configure POS Integration'}
-              </button>
+              {canManageIntegrations && (
+                <button
+                  onClick={() => setIsConfigModalOpen(true)}
+                  className="px-3.5 py-1.5 rounded-lg border border-stone-200 hover:bg-stone-50 text-stone-700 text-xs font-semibold shadow-2xs transition-colors"
+                >
+                  {isConfigured ? 'Manage Credentials' : 'Configure POS Integration'}
+                </button>
+              )}
               {isConfigured && (
                 <div className="text-right text-xs text-stone-500 border-l border-stone-200 pl-3">
                   <span className="font-semibold text-stone-800">{sales.length}</span> Orders Reconciled

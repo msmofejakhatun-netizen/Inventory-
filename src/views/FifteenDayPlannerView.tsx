@@ -47,20 +47,44 @@ export const FifteenDayPlannerView: React.FC = () => {
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
   useEffect(() => {
-    if (!activeRestaurantId) return;
+    setItems([]);
+    setVendors([]);
+    setIssues([]);
 
-    const unsubItems = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'items'), (snap) => {
-      setItems(snap.docs.map((d) => d.data() as Item));
+    if (!activeRestaurantId) {
       setLoading(false);
-    });
+      return;
+    }
 
-    const unsubVendors = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'vendors'), (snap) => {
-      setVendors(snap.docs.map((d) => d.data() as Vendor));
-    });
+    setLoading(true);
 
-    const unsubIssues = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'issues'), (snap) => {
-      setIssues(snap.docs.map((d) => d.data() as Issue));
-    });
+    const unsubItems = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'items'),
+      (snap) => {
+        setItems(snap.docs.map((d) => d.data() as Item));
+        setLoading(false);
+      },
+      (err) => {
+        console.error('Failed to load 15-day planner items:', err);
+        setLoading(false);
+      }
+    );
+
+    const unsubVendors = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'vendors'),
+      (snap) => {
+        setVendors(snap.docs.map((d) => d.data() as Vendor));
+      },
+      (err) => console.error('Failed to load 15-day planner vendors:', err)
+    );
+
+    const unsubIssues = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'issues'),
+      (snap) => {
+        setIssues(snap.docs.map((d) => d.data() as Issue));
+      },
+      (err) => console.error('Failed to load 15-day planner issues:', err)
+    );
 
     return () => {
       unsubItems();

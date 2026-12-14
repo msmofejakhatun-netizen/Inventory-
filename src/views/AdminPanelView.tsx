@@ -20,14 +20,21 @@ import {
   Sparkles,
   LogOut,
   FileText,
+  Trash2,
+  RotateCcw,
+  Ban,
+  ShieldOff,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { StoqoLogo } from '../components/brand/StoqoLogo';
+import { DeleteRestaurantAccountModal } from '../components/admin/DeleteRestaurantAccountModal';
 import {
   activateManualSubscription,
   fetchAdminOverview,
   fetchAdminTenantHistory,
   generateManualActivationIdempotencyKey,
+  purgeRestaurantOperationalDataAsAdmin,
+  restoreRestaurantAccountAsAdmin,
   type TenantHistoryResponse,
 } from '../services/adminService';
 import {
@@ -38,6 +45,7 @@ import {
   parseValidTimestampMs,
 } from '../utils/subscriptionEntitlement';
 import type {
+  AdminDeletionAuditAction,
   AdminOverviewResponse,
   AdminTenantSummary,
   ManualPaymentMethod,
@@ -48,7 +56,7 @@ interface AdminPanelViewProps {
 }
 
 type StatusFilter = 'ALL' | 'ACTIVE' | 'TRIAL' | 'EXPIRED' | 'MANUAL';
-type AdminSectionTab = 'customers' | 'ledger';
+type AdminSectionTab = 'customers' | 'deleted' | 'deletionLogs' | 'ledger';
 
 const PAYMENT_METHOD_OPTIONS: Array<{ value: ManualPaymentMethod; label: string }> = [
   { value: 'CASH', label: 'Cash' },
@@ -156,6 +164,20 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ onBack }) => {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [historyData, setHistoryData] = useState<TenantHistoryResponse | null>(null);
+
+  // Super Admin Account Deletion, Restore & Retention-Gated Purge State
+  const [deletingTenant, setDeletingTenant] = useState<AdminTenantSummary | null>(null);
+  const [restoringTenant, setRestoringTenant] = useState<AdminTenantSummary | null>(null);
+  const [restoreReason, setRestoreReason] = useState('');
+  const [restoringSubmitting, setRestoringSubmitting] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+
+  const [purgingTenant, setPurgingTenant] = useState<AdminTenantSummary | null>(null);
+  const [purgeConfirmName, setPurgeConfirmName] = useState('');
+  const [purgeConfirmChecked, setPurgeConfirmChecked] = useState(false);
+  const [purgeReason, setPurgeReason] = useState('');
+  const [purgingSubmitting, setPurgingSubmitting] = useState(false);
+  const [purgeError, setPurgeError] = useState<string | null>(null);
 
   const loadOverview = useCallback(async (isRefresh = false) => {
     if (isRefresh) {
@@ -328,6 +350,109 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ onBack }) => {
         p.paymentMethod.toLowerCase().includes(q)
     );
   }, [overview?.manualPayments, searchQuery]);
+
+  const openRestoreModal = (tenant: AdminTenantSummary) => {
+    setRestoringTenant(tenant);
+    setRestoreReason('');
+    setRestoreError(null);
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!restoringTenant || restoringSubmitting) return;
+    setRestoringSubmitting(true);
+    setRestoreError(null);
+    try {
+      const result = await restoreRestaurantAccountAsAdmin(
+        restoringTenant.tenantId,
+        restoreReason.trim() || undefined
+      );
+      setSuccessBanner(
+        result.message ||
+          `Restored ${restoringTenant.restaurantName}. Owner access has been reinstated.`
+      );
+      setRestoringTenant(null);
+      setRestoreReason('');
+      await loadOverview(true);
+    } catch (err: any) {
+      setRestoreError(err?.message || 'Failed to restore restaurant account.');
+    } finally {
+      setRestoringSubmitting(false);
+    }
+  };
+
+  const openPurgeModal = (tenant: AdminTenantSummary) => {
+    setPurgingTenant(tenant);
+    setPurgeConfirmName('');
+    setPurgeConfirmChecked(false);
+    setPurgeReason('');
+    setPurgeError(null);
+  };
+
+  const handleConfirmPurge = async () => {
+    if (!purgingTenant || purgingSubmitting) return;
+    if (purgeConfirmName.trim() !== purgingTenant.restaurantName.trim()) {
+      setPurgeError('Typed restaurant name must exactly match the restaurant name.');
+      return;
+    }
+    if (!purgeConfirmChecked) {
+      setPurgeError('Please check the confirmation box before permanently purging operational data.');
+      return;
+    }
+    setPurgingSubmitting(true);
+    setPurgeError(null);
+    try {
+      const result = await purgeRestaurantOperationalDataAsAdmin({
+        tenantId: purgingTenant.tenantId,
+        confirmRestaurantName: purgeConfirmName.trim(),
+        confirmPermanentPurge: true,
+        reason: purgeReason.trim() || undefined,
+      });
+      setSuccessBanner(
+        result.message ||
+          `Operational data permanently purged for ${purgingTenant.restaurantName} (${result.purgedOperationalDocsCount} records removed). Financial, subscription, and audit records remain preserved.`
+      );
+      setPurgingTenant(null);
+      setPurgeConfirmName('');
+      setPurgeConfirmChecked(false);
+      await loadOverview(true);
+    } catch (err: any) {
+      setPurgeError(err?.message || 'Failed to purge restaurant operational data.');
+    } finally {
+      setPurgingSubmitting(false);
+    }
+  };
+
+  const filteredDeletedTenants = useMemo(() => {
+    const list = overview?.deletedTenants || [];
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (t) =>
+        t.restaurantName.toLowerCase().includes(q) ||
+        t.customerName.toLowerCase().includes(q) ||
+        t.customerEmail.toLowerCase().includes(q) ||
+        t.customerPhone.toLowerCase().includes(q) ||
+        t.ownerUid.toLowerCase().includes(q) ||
+        t.tenantId.toLowerCase().includes(q) ||
+        (t.deletionReason || '').toLowerCase().includes(q)
+    );
+  }, [overview?.deletedTenants, searchQuery]);
+
+  const filteredDeletionAuditLogs = useMemo(() => {
+    const list = overview?.deletionAuditLogs || [];
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (log) =>
+        log.restaurantName.toLowerCase().includes(q) ||
+        log.tenantId.toLowerCase().includes(q) ||
+        log.adminEmail.toLowerCase().includes(q) ||
+        log.adminUid.toLowerCase().includes(q) ||
+        log.action.toLowerCase().includes(q) ||
+        (log.deletionReason || '').toLowerCase().includes(q) ||
+        (log.razorpaySubscriptionId || '').toLowerCase().includes(q)
+    );
+  }, [overview?.deletionAuditLogs, searchQuery]);
 
   const activationPreview = useMemo(() => {
     if (!activatingTenant) return null;
@@ -636,11 +761,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ onBack }) => {
           <div className="p-4 border-b border-stone-200 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               {/* Primary Tabs */}
-              <div className="inline-flex rounded-lg bg-stone-100 p-1 self-start">
+              <div className="inline-flex flex-wrap rounded-lg bg-stone-100 p-1 self-start gap-1">
                 <button
                   type="button"
                   onClick={() => setSectionTab('customers')}
-                  className={`px-3.5 py-1.5 rounded-md text-xs font-bold transition-colors ${
+                  className={`px-3 py-1.5 rounded-md text-xs font-bold transition-colors ${
                     sectionTab === 'customers'
                       ? 'bg-[#0D2149] text-white shadow-xs'
                       : 'text-stone-600 hover:text-stone-900'
@@ -650,14 +775,38 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ onBack }) => {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setSectionTab('deleted')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-bold transition-colors ${
+                    sectionTab === 'deleted'
+                      ? 'bg-rose-700 text-white shadow-xs'
+                      : 'text-stone-600 hover:text-rose-700'
+                  }`}
+                >
+                  <ShieldOff className="w-3.5 h-3.5" />
+                  Deleted Accounts ({overview?.deletedTenants?.length ?? 0})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSectionTab('deletionLogs')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-bold transition-colors ${
+                    sectionTab === 'deletionLogs'
+                      ? 'bg-[#0D2149] text-white shadow-xs'
+                      : 'text-stone-600 hover:text-stone-900'
+                  }`}
+                >
+                  <Ban className="w-3.5 h-3.5" />
+                  Deletion Audit Logs ({overview?.deletionAuditLogs?.length ?? 0})
+                </button>
+                <button
+                  type="button"
                   onClick={() => setSectionTab('ledger')}
-                  className={`px-3.5 py-1.5 rounded-md text-xs font-bold transition-colors ${
+                  className={`px-3 py-1.5 rounded-md text-xs font-bold transition-colors ${
                     sectionTab === 'ledger'
                       ? 'bg-[#0D2149] text-white shadow-xs'
                       : 'text-stone-600 hover:text-stone-900'
                   }`}
                 >
-                  Manual Payment Audit Ledger ({overview?.manualPayments.length ?? 0})
+                  Manual Payment Ledger ({overview?.manualPayments.length ?? 0})
                 </button>
               </div>
 
@@ -833,7 +982,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ onBack }) => {
                           </td>
 
                           <td className="px-4 py-3.5 text-right space-y-1.5">
-                            <div className="flex items-center justify-end gap-1.5">
+                            <div className="flex flex-wrap items-center justify-end gap-1.5">
                               <button
                                 type="button"
                                 onClick={() => openActivationModal(tenant)}
@@ -850,6 +999,15 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ onBack }) => {
                               >
                                 <History className="w-3.5 h-3.5" />
                                 History
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeletingTenant(tenant)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold transition-colors"
+                                title="Delete Restaurant Account (Super Admin Only)"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                Delete Account
                               </button>
                             </div>
                           </td>
@@ -911,11 +1069,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ onBack }) => {
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
                           onClick={() => openActivationModal(tenant)}
-                          className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#FF5A1F] hover:bg-[#e54d15] text-white text-xs font-bold transition-colors"
+                          className="flex-1 min-w-[160px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#FF5A1F] hover:bg-[#e54d15] text-white text-xs font-bold transition-colors"
                         >
                           <Sparkles className="w-3.5 h-3.5" />
                           {tenant.isPaidActive ? 'Extend / Renew Manually' : 'Activate Subscription Manually'}
@@ -928,12 +1086,289 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ onBack }) => {
                           <History className="w-3.5 h-3.5" />
                           History
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeletingTenant(tenant)}
+                          className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete Account
+                        </button>
                       </div>
                     </div>
                   ))}
                 </div>
               </>
             )
+          ) : sectionTab === 'deleted' ? (
+            /* DELETED / DEACTIVATED ACCOUNTS (STAGED RETENTION & POST-RETENTION PURGE) */
+            <div>
+              <div className="px-4 py-2.5 bg-rose-50/70 border-b border-rose-100 text-[11px] text-rose-900 flex items-center gap-2">
+                <ShieldOff className="w-3.5 h-3.5 shrink-0 text-rose-600" />
+                <span>
+                  Deactivated restaurant accounts are locked immediately for all users and held for a
+                  30-day retention window before operational data purge is unlocked. Historical
+                  billing, payments, subscriptions, and audit records are always retained.
+                </span>
+              </div>
+
+              {filteredDeletedTenants.length === 0 ? (
+                <div className="p-10 text-center text-stone-500 text-xs">
+                  No deleted or deactivated restaurant accounts.
+                </div>
+              ) : (
+                <div className="divide-y divide-stone-200">
+                  {filteredDeletedTenants.map((tenant) => {
+                    const retentionMs = tenant.retentionUntil ? Date.parse(tenant.retentionUntil) : NaN;
+                    const isPurgeUnlocked =
+                      !tenant.operationalDataPurgedAt &&
+                      Number.isFinite(retentionMs) &&
+                      Date.now() >= retentionMs;
+                    return (
+                      <div
+                        key={tenant.tenantId}
+                        className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-stone-50/60"
+                      >
+                        <div className="space-y-1.5 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="font-extrabold text-[#0D2149] text-sm">
+                              {tenant.restaurantName}
+                            </h3>
+                            {tenant.operationalDataPurgedAt ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-stone-200 text-stone-800 text-[10px] font-bold uppercase">
+                                Operational Data Purged
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-bold uppercase">
+                                Deactivated (Staged)
+                              </span>
+                            )}
+                            {renderStatusBadge(tenant)}
+                          </div>
+
+                          <p className="text-xs text-stone-700">
+                            Owner: <strong>{tenant.customerName}</strong>
+                            {tenant.customerEmail ? ` • ${tenant.customerEmail}` : ''}
+                            {tenant.customerPhone ? ` • ${tenant.customerPhone}` : ''}
+                          </p>
+
+                          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-stone-600">
+                            <span className="font-mono text-[10px] text-stone-500">
+                              Tenant: {tenant.tenantId}
+                            </span>
+                            <span>
+                              Deleted: <strong>{formatDateTimeInIST(tenant.deletedAt)}</strong>
+                              {tenant.deletedByEmail ? ` by ${tenant.deletedByEmail}` : ''}
+                            </span>
+                            {tenant.operationalDataPurgedAt ? (
+                              <span>
+                                Purged:{' '}
+                                <strong>{formatDateTimeInIST(tenant.operationalDataPurgedAt)}</strong>
+                              </span>
+                            ) : (
+                              <span>
+                                Retention Ends:{' '}
+                                <strong className="text-[#0D2149]">
+                                  {formatDateInIST(tenant.retentionUntil)}
+                                </strong>
+                              </span>
+                            )}
+                          </div>
+
+                          {tenant.deletionReason && (
+                            <p className="text-[11px] text-stone-600 bg-stone-100 rounded-lg px-2.5 py-1.5 inline-block">
+                              <span className="font-semibold text-stone-500">Reason:</span>{' '}
+                              {tenant.deletionReason}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => openTenantHistory(tenant)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-stone-200 hover:bg-stone-100 text-stone-700 text-xs font-semibold"
+                          >
+                            <History className="w-3.5 h-3.5" />
+                            Billing History
+                          </button>
+
+                          {!tenant.operationalDataPurgedAt && (
+                            <button
+                              type="button"
+                              onClick={() => openRestoreModal(tenant)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold transition-colors"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              Restore Account
+                            </button>
+                          )}
+
+                          {!tenant.operationalDataPurgedAt && (
+                            <button
+                              type="button"
+                              disabled={!isPurgeUnlocked}
+                              onClick={() => openPurgeModal(tenant)}
+                              title={
+                                isPurgeUnlocked
+                                  ? 'Permanently purge operational data (billing & audit records are preserved)'
+                                  : `Locked until retention window ends on ${formatDateInIST(
+                                      tenant.retentionUntil
+                                    )}`
+                              }
+                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                                isPurgeUnlocked
+                                  ? 'bg-rose-700 hover:bg-rose-800 text-white'
+                                  : 'bg-stone-100 text-stone-400 border border-stone-200 cursor-not-allowed'
+                              }`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              {isPurgeUnlocked
+                                ? 'Purge Operational Data'
+                                : `Purge Locked (${formatDateInIST(tenant.retentionUntil)})`}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : sectionTab === 'deletionLogs' ? (
+            /* IMMUTABLE ACCOUNT DELETION & SUBSCRIPTION CANCELLATION AUDIT LOGS */
+            <div>
+              <div className="px-4 py-2.5 bg-amber-50/70 border-b border-amber-100 text-[11px] text-amber-950 flex items-center gap-2">
+                <ShieldAlert className="w-3.5 h-3.5 shrink-0 text-amber-700" />
+                <span>
+                  Append-only immutable audit log of every Super Admin subscription cancellation,
+                  account deactivation, restoration, and operational data purge. Records cannot be
+                  edited or deleted.
+                </span>
+              </div>
+
+              {filteredDeletionAuditLogs.length === 0 ? (
+                <div className="p-10 text-center text-stone-500 text-xs">
+                  No account deletion or subscription cancellation audit records yet.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-stone-50 text-stone-500 border-b border-stone-200">
+                      <tr>
+                        <th className="px-4 py-3 font-semibold">Timestamp (IST)</th>
+                        <th className="px-4 py-3 font-semibold">Action</th>
+                        <th className="px-4 py-3 font-semibold">Restaurant</th>
+                        <th className="px-4 py-3 font-semibold">Admin</th>
+                        <th className="px-4 py-3 font-semibold">Subscription & Cancellation</th>
+                        <th className="px-4 py-3 font-semibold">Lifecycle Status</th>
+                        <th className="px-4 py-3 font-semibold">Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100">
+                      {filteredDeletionAuditLogs.map((log) => {
+                        const actionBadgeStyle: Record<AdminDeletionAuditAction, string> = {
+                          SUBSCRIPTION_CANCELLED:
+                            'bg-amber-50 text-amber-800 border-amber-200',
+                          SUBSCRIPTION_CANCEL_FAILED:
+                            'bg-rose-50 text-rose-800 border-rose-300',
+                          RESTAURANT_ACCOUNT_DELETED:
+                            'bg-rose-100 text-rose-900 border-rose-300',
+                          RESTAURANT_ACCOUNT_RESTORED:
+                            'bg-emerald-50 text-emerald-800 border-emerald-200',
+                          RESTAURANT_OPERATIONAL_DATA_PURGED:
+                            'bg-stone-200 text-stone-900 border-stone-300',
+                        };
+                        return (
+                          <tr key={log.id} className="hover:bg-stone-50/70 align-top">
+                            <td className="px-4 py-3 whitespace-nowrap">
+                              <p className="font-semibold text-stone-800">
+                                {formatDateTimeInIST(log.timestamp)}
+                              </p>
+                              <p className="font-mono text-[10px] text-stone-400 mt-0.5">
+                                {log.id}
+                              </p>
+                            </td>
+                            <td className="px-4 py-3 whitespace-nowrap">
+                              <span
+                                className={`inline-block px-2 py-0.5 rounded border text-[10px] font-bold uppercase ${
+                                  actionBadgeStyle[log.action] ||
+                                  'bg-stone-100 text-stone-700 border-stone-200'
+                                }`}
+                              >
+                                {log.action.replace(/_/g, ' ')}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3">
+                              <p className="font-bold text-[#0D2149]">{log.restaurantName}</p>
+                              <p className="font-mono text-[10px] text-stone-400">
+                                {log.tenantId}
+                              </p>
+                            </td>
+                            <td className="px-4 py-3 text-[11px]">
+                              <p className="font-semibold text-stone-800">{log.adminEmail}</p>
+                              <p className="font-mono text-[10px] text-stone-400 truncate max-w-[130px]">
+                                {log.adminUid}
+                              </p>
+                            </td>
+                            <td className="px-4 py-3 text-[11px] space-y-0.5">
+                              <p>
+                                <span className="text-stone-400">Prev:</span>{' '}
+                                <span className="font-semibold text-stone-800">
+                                  {log.previousSubscriptionStatus}
+                                </span>
+                                {log.hadActiveSubscription ? ' (Active)' : ''}
+                              </p>
+                              <p>
+                                <span className="text-stone-400">Cancel:</span>{' '}
+                                <span className="font-semibold text-stone-800">
+                                  {log.cancellationRequested
+                                    ? `${log.cancellationResult}${
+                                        log.cancellationMode ? ` (${log.cancellationMode})` : ''
+                                      }`
+                                    : 'Not Requested'}
+                                </span>
+                              </p>
+                              {log.razorpaySubscriptionId && (
+                                <p className="font-mono text-[10px] text-stone-500">
+                                  {log.razorpaySubscriptionId}
+                                </p>
+                              )}
+                              {log.cancellationError && (
+                                <p className="text-[10px] text-rose-700 font-semibold break-words max-w-[220px]">
+                                  Error: {log.cancellationError}
+                                </p>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 text-[11px] space-y-0.5 whitespace-nowrap">
+                              <p className="font-semibold text-stone-800">
+                                {log.deactivationStatus}
+                              </p>
+                              <p className="text-[10px] text-stone-500">
+                                {log.permanentDeletionStatus}
+                              </p>
+                              {log.revokedUsersCount > 0 && (
+                                <p className="text-[10px] text-stone-500">
+                                  Revoked {log.revokedUsersCount} user(s)
+                                </p>
+                              )}
+                              {log.purgedOperationalDocsCount > 0 && (
+                                <p className="text-[10px] text-stone-500">
+                                  Purged {log.purgedOperationalDocsCount} operational doc(s)
+                                </p>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 max-w-[220px] text-[11px] text-stone-700 break-words">
+                              {log.deletionReason || '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           ) : (
             /* MANUAL PAYMENT AUDIT LEDGER (IMMUTABLE) */
             <div>
@@ -1388,24 +1823,265 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ onBack }) => {
               ) : null}
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-stone-100">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = historyTenant;
-                    setHistoryTenant(null);
-                    openActivationModal(target);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#FF5A1F] hover:bg-[#e54d15] text-white text-xs font-bold"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  Activate / Renew Manually
-                </button>
+                {!historyTenant.isDeleted && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = historyTenant;
+                      setHistoryTenant(null);
+                      openActivationModal(target);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#FF5A1F] hover:bg-[#e54d15] text-white text-xs font-bold"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Activate / Renew Manually
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setHistoryTenant(null)}
                   className="px-3.5 py-2 rounded-lg border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
                 >
                   Close
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* SUPER ADMIN DELETE RESTAURANT ACCOUNT MODAL (2-STEP + SUB CHECK)    */}
+      {/* =================================================================== */}
+      {deletingTenant && (
+        <DeleteRestaurantAccountModal
+          tenant={deletingTenant}
+          onClose={() => setDeletingTenant(null)}
+          onSubscriptionChanged={() => {
+            loadOverview(true);
+          }}
+          onDeleted={async (result) => {
+            setSuccessBanner(
+              result.message ||
+                `Deactivated ${result.restaurantName}. All restaurant access revoked immediately; operational data retained until ${formatDateInIST(
+                  result.retentionUntil
+                )}.`
+            );
+            setDeletingTenant(null);
+            await loadOverview(true);
+          }}
+        />
+      )}
+
+      {/* =================================================================== */}
+      {/* RESTORE STAGED DELETED ACCOUNT MODAL                                */}
+      {/* =================================================================== */}
+      {restoringTenant && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-stone-200 shadow-xl w-full max-w-md overflow-hidden my-auto">
+            <div className="bg-emerald-800 text-white px-5 py-4 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <RotateCcw className="w-4 h-4" />
+                <h2 className="text-sm font-extrabold">Restore Restaurant Account</h2>
+              </div>
+              <button
+                type="button"
+                disabled={restoringSubmitting}
+                onClick={() => setRestoringTenant(null)}
+                className="p-1 rounded-lg hover:bg-white/10 text-emerald-100"
+                aria-label="Close restore modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <p className="text-stone-700 leading-relaxed">
+                Restore <strong className="text-[#0D2149]">{restoringTenant.restaurantName}</strong>{' '}
+                back to active status? The registered owner&apos;s access will be reinstated. Team
+                members previously revoked during deactivation will need to be re-authorized if
+                still required.
+              </p>
+
+              {restoreError && (
+                <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-rose-700 font-semibold">
+                  {restoreError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-bold text-stone-700 uppercase tracking-wider mb-1">
+                  Restoration Note (Optional)
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={400}
+                  disabled={restoringSubmitting}
+                  value={restoreReason}
+                  onChange={(e) => setRestoreReason(e.target.value)}
+                  placeholder="e.g. Owner requested reactivation within 30-day retention window"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 text-xs text-stone-800 focus:outline-none focus:border-emerald-700"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-stone-100">
+                <button
+                  type="button"
+                  disabled={restoringSubmitting}
+                  onClick={() => setRestoringTenant(null)}
+                  className="px-4 py-2 rounded-lg border border-stone-200 text-stone-700 font-semibold hover:bg-stone-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={restoringSubmitting}
+                  onClick={handleConfirmRestore}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold disabled:opacity-60"
+                >
+                  {restoringSubmitting ? (
+                    <>
+                      <div className="w-3.5 h-3.5 rounded-full border-2 border-white/40 border-t-white animate-spin" />
+                      Restoring...
+                    </>
+                  ) : (
+                    <>
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Confirm Restore
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* POST-RETENTION OPERATIONAL DATA PURGE MODAL                         */}
+      {/* =================================================================== */}
+      {purgingTenant && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl border border-rose-200 shadow-xl w-full max-w-lg overflow-hidden my-auto">
+            <div className="bg-rose-800 text-white px-5 py-4 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Trash2 className="w-4 h-4" />
+                <div>
+                  <h2 className="text-sm font-extrabold">
+                    Permanently Purge Operational Data
+                  </h2>
+                  <p className="text-[11px] text-rose-100">
+                    Retention window expired on {formatDateInIST(purgingTenant.retentionUntil)}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={purgingSubmitting}
+                onClick={() => setPurgingTenant(null)}
+                className="p-1 rounded-lg hover:bg-white/10 text-rose-100"
+                aria-label="Close purge modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="rounded-xl bg-rose-50 border border-rose-200 p-3.5 text-rose-950 space-y-1.5">
+                <p className="font-extrabold">This action cannot be undone.</p>
+                <p>
+                  All operational store records (items, departments, stock issues, wastage, counts,
+                  purchase orders, notifications, recipes, and WhatsApp logs) for{' '}
+                  <strong>{purgingTenant.restaurantName}</strong> will be permanently removed.
+                </p>
+                <p className="text-rose-800 font-semibold">
+                  Legally required financial records (subscriptions, purchase bills, vendor
+                  payments, manual payment ledger, and audit logs) will remain preserved.
+                </p>
+              </div>
+
+              {purgeError && (
+                <div className="rounded-lg bg-rose-50 border border-rose-300 px-3 py-2 text-rose-800 font-semibold">
+                  {purgeError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-bold text-stone-700 uppercase tracking-wider mb-1">
+                  Type exact restaurant name to confirm:{' '}
+                  <span className="font-mono text-rose-700 normal-case">
+                    {purgingTenant.restaurantName}
+                  </span>
+                </label>
+                <input
+                  type="text"
+                  disabled={purgingSubmitting}
+                  value={purgeConfirmName}
+                  onChange={(e) => setPurgeConfirmName(e.target.value)}
+                  placeholder={purgingTenant.restaurantName}
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 text-xs font-semibold text-stone-900 focus:outline-none focus:border-rose-700"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-stone-700 uppercase tracking-wider mb-1">
+                  Purge Note (Optional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={300}
+                  disabled={purgingSubmitting}
+                  value={purgeReason}
+                  onChange={(e) => setPurgeReason(e.target.value)}
+                  placeholder="e.g. Post-30-day retention operational cleanup"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 text-xs text-stone-800 focus:outline-none focus:border-rose-700"
+                />
+              </div>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-xl bg-stone-50 border border-stone-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={purgingSubmitting}
+                  checked={purgeConfirmChecked}
+                  onChange={(e) => setPurgeConfirmChecked(e.target.checked)}
+                  className="mt-0.5 rounded border-stone-300 text-rose-700 focus:ring-rose-700"
+                />
+                <span className="text-stone-700 leading-relaxed">
+                  I understand this permanently deletes operational data for{' '}
+                  <strong>{purgingTenant.restaurantName}</strong> while retaining required
+                  financial, subscription, and audit records.
+                </span>
+              </label>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-stone-100">
+                <button
+                  type="button"
+                  disabled={purgingSubmitting}
+                  onClick={() => setPurgingTenant(null)}
+                  className="px-4 py-2 rounded-lg border border-stone-200 text-stone-700 font-semibold hover:bg-stone-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    purgingSubmitting ||
+                    !purgeConfirmChecked ||
+                    purgeConfirmName.trim() !== purgingTenant.restaurantName.trim()
+                  }
+                  onClick={handleConfirmPurge}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-extrabold disabled:opacity-50"
+                >
+                  {purgingSubmitting ? (
+                    <>
+                      <div className="w-3.5 h-3.5 rounded-full border-2 border-white/40 border-t-white animate-spin" />
+                      Purging...
+                    </>
+                  ) : (
+                    <>
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Permanently Purge Operational Data
+                    </>
+                  )}
                 </button>
               </div>
             </div>

@@ -14,6 +14,15 @@ import {
   evaluateSubscriptionEntitlement,
   type SubscriptionEntitlement,
 } from '../src/utils/subscriptionEntitlement.js';
+import {
+  resolveEffectivePermissions,
+  hasEffectivePermission,
+  isMembershipActiveForAccess,
+  VALID_USER_ROLES,
+  type PermissionKey,
+  type RolePermissionsMap,
+} from '../src/utils/rbac.js';
+import type { UserRole } from '../src/types/index.js';
 
 // ============================================================================
 // STOQO PROFESSIONAL MONTHLY SUBSCRIPTION CONFIGURATION (SERVER-AUTHORITATIVE)
@@ -122,7 +131,20 @@ export interface TenantEntitlementContext {
   restaurant: Record<string, any>;
   subscription: Record<string, any> | null;
   isOwner: boolean;
+  memberRole?: UserRole;
+  memberDepartmentId?: string | null;
+  memberPermissions?: RolePermissionsMap;
   entitlement: SubscriptionEntitlement;
+}
+
+export function hasTenantPermission(
+  tenant: TenantEntitlementContext | null | undefined,
+  permission: PermissionKey
+): boolean {
+  if (!tenant) return false;
+  if (tenant.isOwner || tenant.memberRole === 'OWNER') return true;
+  if (!tenant.memberRole) return false;
+  return hasEffectivePermission(tenant.memberRole, tenant.memberPermissions, permission);
 }
 
 export interface ApiRouterDependencies {
@@ -667,6 +689,17 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       const restJson: any = await restRes.json();
       const restaurant = fromFirestoreFields(restJson?.fields || {});
 
+      if (
+        restaurant.isDeleted === true ||
+        String(restaurant.accountStatus || '').toUpperCase() === 'DELETED'
+      ) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'This restaurant account has been deleted and deactivated.',
+        };
+      }
+
       // Read restaurants/{restaurantId}/subscriptions/current (authorized by Firestore Rules)
       let subscription: Record<string, any> | null = null;
       const subRes = await fetchFn(
@@ -680,18 +713,43 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
         return { ok: false, status: 403, error: 'Unable to verify subscription entitlement.' };
       }
 
-      // Check Owner status (either restaurant.ownerUid === uid OR member role === 'OWNER')
+      // Resolve active membership, role, suspension status, department scope, and effective permissions
       let isOwner = restaurant.ownerUid === authUser.uid;
+      let memberRole: UserRole = isOwner ? 'OWNER' : 'DEPARTMENT_STAFF';
+      let memberDepartmentId: string | null = null;
+      let memberPermissions: RolePermissionsMap = resolveEffectivePermissions(
+        isOwner ? 'OWNER' : null
+      );
+
       if (!isOwner) {
         const memberRes = await fetchFn(
           `${baseUrl}/restaurants/${encodeURIComponent(restaurantId)}/users/${encodeURIComponent(authUser.uid)}`,
           { method: 'GET', headers }
         );
-        if (memberRes.ok) {
-          const memberJson: any = await memberRes.json();
-          const memberData = fromFirestoreFields(memberJson?.fields || {});
-          isOwner = memberData.role === 'OWNER';
+        if (!memberRes.ok) {
+          return {
+            ok: false,
+            status: 403,
+            error: 'Active restaurant membership is required to access this workspace.',
+          };
         }
+        const memberJson: any = await memberRes.json();
+        const memberData = fromFirestoreFields(memberJson?.fields || {});
+        if (!isMembershipActiveForAccess(memberData)) {
+          return {
+            ok: false,
+            status: 403,
+            error: 'Your access to this restaurant has been suspended or revoked.',
+          };
+        }
+        const rawRole = String(memberData.role || '') as UserRole;
+        memberRole = VALID_USER_ROLES.has(rawRole) ? rawRole : 'DEPARTMENT_STAFF';
+        isOwner = memberRole === 'OWNER';
+        memberDepartmentId =
+          typeof memberData.departmentId === 'string' && memberData.departmentId.trim()
+            ? memberData.departmentId.trim()
+            : null;
+        memberPermissions = resolveEffectivePermissions(memberRole, memberData.permissions || null);
       }
 
       const entitlement = evaluateSubscriptionEntitlement(
@@ -707,6 +765,9 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
           restaurant,
           subscription,
           isOwner,
+          memberRole,
+          memberDepartmentId,
+          memberPermissions,
           entitlement,
         },
       };
@@ -774,6 +835,17 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
 
     const { tenant: resolvedTenant } = applyVerifiedWebhookOverlay(tenantResult.data);
 
+    if (
+      resolvedTenant.restaurant?.isDeleted === true ||
+      String(resolvedTenant.restaurant?.accountStatus || '').toUpperCase() === 'DELETED'
+    ) {
+      return res.status(403).json({
+        error: 'TENANT_DELETED',
+        code: 'ACCOUNT_DEACTIVATED',
+        message: 'This restaurant account has been deleted and deactivated.',
+      });
+    }
+
     if (!resolvedTenant.entitlement.isEntitled) {
       return res.status(402).json({
         error: 'TRIAL_EXPIRED',
@@ -787,6 +859,22 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
     (req as any).authUser = authUser;
     (req as any).tenantContext = resolvedTenant;
     return next();
+  }
+
+  function requireTenantPermission(permission: PermissionKey) {
+    return async (req: Request, res: Response, next: NextFunction) => {
+      await requireActiveTenantEntitlement(req, res, () => {
+        const tenant = (req as any).tenantContext as TenantEntitlementContext | undefined;
+        if (!hasTenantPermission(tenant, permission)) {
+          return res.status(403).json({
+            error: 'FORBIDDEN',
+            code: 'PERMISSION_DENIED',
+            message: 'You do not have permission to perform this action in this restaurant.',
+          });
+        }
+        return next();
+      });
+    };
   }
 
   // ============================================================================
@@ -2150,6 +2238,7 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
     subscriptionRouter,
     extractAuthenticatedUser,
     requireActiveTenantEntitlement,
+    requireTenantPermission,
     applyVerifiedWebhookOverlay,
   };
 }

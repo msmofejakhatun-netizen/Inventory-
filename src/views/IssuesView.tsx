@@ -55,7 +55,16 @@ import {
 } from '../utils/issueManagement';
 
 export const IssuesView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId, user, userProfile, activeRole, hasRole } = useAuth();
+  const {
+    activeRestaurant,
+    activeRestaurantId,
+    user,
+    userProfile,
+    activeRole,
+    activeDepartmentId,
+    activeDepartmentName,
+    hasPermission,
+  } = useAuth();
 
   const [issueSessions, setIssueSessions] = useState<IssueSession[]>([]);
   const [legacyIssues, setLegacyIssues] = useState<Issue[]>([]);
@@ -65,8 +74,10 @@ export const IssuesView: React.FC = () => {
   const [loadingSessions, setLoadingSessions] = useState(true);
   const [itemsLoading, setItemsLoading] = useState(true);
 
-  // RBAC: Owner, Manager, Storekeeper can create issue sessions; Department Staff views & signs received sessions
-  const canCreateIssueSession = hasRole(['OWNER', 'MANAGER', 'STOREKEEPER']);
+  // RBAC: Permission-driven access; DEPARTMENT_STAFF scoped to assigned department when set
+  const canCreateIssueSession = hasPermission('issue_stock');
+  const canSignReceiverPermission = hasPermission('sign_issue_receipt');
+  const isDeptScoped = activeRole === 'DEPARTMENT_STAFF' && Boolean(activeDepartmentId);
 
   const restaurantTimeZone = resolveSafeTimeZone(activeRestaurant?.timezone);
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
@@ -112,7 +123,8 @@ export const IssuesView: React.FC = () => {
     setFeedbackNotice(null);
     setSavedDraft(null);
     setConfirmClearDraftBanner(false);
-  }, [activeRestaurantId, activeRestaurant?.timezone]);
+    setFilterDeptId(isDeptScoped && activeDepartmentId ? activeDepartmentId : 'ALL');
+  }, [activeRestaurantId, activeRestaurant?.timezone, isDeptScoped, activeDepartmentId]);
 
   // Load any saved unfinished Issue Stock draft for this (restaurant, user) & auto-reopen after refresh
   useEffect(() => {
@@ -178,7 +190,8 @@ export const IssuesView: React.FC = () => {
       ),
       (snap) => {
         setLegacyIssues(snap.docs.map((d) => d.data() as Issue));
-      }
+      },
+      (err) => console.error('Failed to load legacy issues:', err)
     );
 
     const unsubItems = onSnapshot(
@@ -187,21 +200,26 @@ export const IssuesView: React.FC = () => {
         setItems(snap.docs.map((d) => d.data() as Item));
         setItemsLoading(false);
       },
-      () => setItemsLoading(false)
+      (err) => {
+        console.error('Failed to load issue items:', err);
+        setItemsLoading(false);
+      }
     );
 
     const unsubDepts = onSnapshot(
       collection(db, 'restaurants', activeRestaurantId, 'departments'),
       (snap) => {
         setDepartments(snap.docs.map((d) => d.data() as Department));
-      }
+      },
+      (err) => console.error('Failed to load departments:', err)
     );
 
     const unsubUsers = onSnapshot(
       collection(db, 'restaurants', activeRestaurantId, 'users'),
       (snap) => {
         setStaffMembers(snap.docs.map((d) => d.data() as RestaurantUser));
-      }
+      },
+      (err) => console.error('Failed to load staff members:', err)
     );
 
     return () => {
@@ -235,6 +253,9 @@ export const IssuesView: React.FC = () => {
   const visibleSessions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return dateFilteredSessions.filter((session) => {
+      if (isDeptScoped && session.departmentId !== activeDepartmentId) {
+        return false;
+      }
       const matchesDept = filterDeptId === 'ALL' || session.departmentId === filterDeptId;
       if (!matchesDept) return false;
       const matchesShift = filterShift === 'ALL' || session.shift === filterShift;
@@ -249,7 +270,7 @@ export const IssuesView: React.FC = () => {
       if (inHeader) return true;
       return (session.items || []).some((it) => (it.itemName || '').toLowerCase().includes(q));
     });
-  }, [dateFilteredSessions, filterDeptId, filterShift, searchQuery]);
+  }, [dateFilteredSessions, isDeptScoped, activeDepartmentId, filterDeptId, filterShift, searchQuery]);
 
   // Live viewing session reference so signatures update immediately in the detail modal
   const liveViewingSession = useMemo(
@@ -734,17 +755,25 @@ export const IssuesView: React.FC = () => {
 
           <select
             id="issue-history-dept-filter"
-            value={filterDeptId}
+            value={isDeptScoped && activeDepartmentId ? activeDepartmentId : filterDeptId}
+            disabled={isDeptScoped}
             onChange={(e) => setFilterDeptId(e.target.value)}
-            className="px-3 py-2 text-xs border border-stone-200 rounded-lg bg-white text-stone-700 font-medium focus:outline-none focus:border-[#0D2149]"
+            className="px-3 py-2 text-xs border border-stone-200 rounded-lg bg-white text-stone-700 font-medium focus:outline-none focus:border-[#0D2149] disabled:bg-stone-100 disabled:text-stone-600"
           >
-            <option value="ALL">All Departments</option>
-            {departments.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name}
-              </option>
-            ))}
+            {!isDeptScoped && <option value="ALL">All Departments</option>}
+            {departments
+              .filter((d) => !isDeptScoped || d.id === activeDepartmentId)
+              .map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name}
+                </option>
+              ))}
           </select>
+          {isDeptScoped && activeDepartmentName && (
+            <span className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1.5 rounded-lg">
+              Dept Scope: {activeDepartmentName}
+            </span>
+          )}
 
           <select
             id="issue-history-shift-filter"
@@ -857,7 +886,9 @@ export const IssuesView: React.FC = () => {
                     const mgrSigned = session.managerSignature?.status === 'SIGNED';
                     const rcvSigned = session.receiverSignature?.status === 'SIGNED';
                     const canSignMgr = canUserSignManagerSignature(session, user?.uid, activeRole);
-                    const canSignRcv = canUserSignReceiverSignature(session, user?.uid, activeRole);
+                    const canSignRcv =
+                      canSignReceiverPermission &&
+                      canUserSignReceiverSignature(session, user?.uid, activeRole);
                     const backdated = isIssueSessionBackdated(session, restaurantTimeZone);
                     const previewItems = (session.items || [])
                       .slice(0, 2)

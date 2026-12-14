@@ -22,7 +22,7 @@ import { Badge } from '../components/common/Badge';
 import { exportToCsv } from '../services/exportService';
 
 export const AuditLogsView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId, activeRole, hasRole } = useAuth();
+  const { activeRestaurant, activeRestaurantId, activeRole, hasPermission } = useAuth();
 
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [loading, setLoading] = useState(true);
@@ -38,14 +38,16 @@ export const AuditLogsView: React.FC = () => {
   const [currentPage, setCurrentPage] = useState(1);
   const pageSize = 15;
 
-  // Security authorization check: Only OWNER or MANAGER
-  const isAuthorized = hasRole(['OWNER', 'MANAGER']);
+  // Security authorization check: view_audit_logs permission
+  const isAuthorized = hasPermission('view_audit_logs');
 
   useEffect(() => {
+    setLogs([]);
     if (!activeRestaurantId || !isAuthorized) {
       setLoading(false);
       return;
     }
+    setLoading(true);
 
     const q = query(
       collection(db, 'restaurants', activeRestaurantId, 'auditLogs'),

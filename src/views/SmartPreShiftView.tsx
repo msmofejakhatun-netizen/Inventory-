@@ -18,7 +18,18 @@ import { executeDepartmentIssueTransaction } from '../services/restaurantService
 import { Badge } from '../components/common/Badge';
 
 export const SmartPreShiftView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId, user, userProfile } = useAuth();
+  const {
+    activeRestaurant,
+    activeRestaurantId,
+    user,
+    userProfile,
+    activeRole,
+    activeDepartmentId,
+    hasPermission,
+  } = useAuth();
+
+  const canIssueStock = hasPermission('issue_stock');
+  const isDeptScoped = activeRole === 'DEPARTMENT_STAFF' && Boolean(activeDepartmentId);
 
   const [items, setItems] = useState<Item[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
@@ -31,30 +42,48 @@ export const SmartPreShiftView: React.FC = () => {
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
   useEffect(() => {
+    setItems([]);
+    setDepartments([]);
+    setIssues([]);
+
     if (!activeRestaurantId) return;
 
-    const unsubItems = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'items'), (snap) => {
-      setItems(snap.docs.map((d) => d.data() as Item));
-    });
+    const unsubItems = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'items'),
+      (snap) => {
+        setItems(snap.docs.map((d) => d.data() as Item));
+      },
+      (err) => console.error('Failed to load pre-shift items:', err)
+    );
 
-    const unsubDepts = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'departments'), (snap) => {
-      const list = snap.docs.map((d) => d.data() as Department);
-      setDepartments(list);
-      if (list.length > 0 && !selectedDeptId) {
-        setSelectedDeptId(list[0].id);
-      }
-    });
+    const unsubDepts = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'departments'),
+      (snap) => {
+        const list = snap.docs.map((d) => d.data() as Department);
+        setDepartments(list);
+        if (isDeptScoped && activeDepartmentId) {
+          setSelectedDeptId(activeDepartmentId);
+        } else if (list.length > 0 && !selectedDeptId) {
+          setSelectedDeptId(list[0].id);
+        }
+      },
+      (err) => console.error('Failed to load pre-shift departments:', err)
+    );
 
-    const unsubIssues = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'issues'), (snap) => {
-      setIssues(snap.docs.map((d) => d.data() as Issue));
-    });
+    const unsubIssues = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'issues'),
+      (snap) => {
+        setIssues(snap.docs.map((d) => d.data() as Issue));
+      },
+      (err) => console.error('Failed to load pre-shift issues:', err)
+    );
 
     return () => {
       unsubItems();
       unsubDepts();
       unsubIssues();
     };
-  }, [activeRestaurantId]);
+  }, [activeRestaurantId, isDeptScoped, activeDepartmentId]);
 
   const activeDept = departments.find((d) => d.id === selectedDeptId);
 
@@ -137,7 +166,7 @@ export const SmartPreShiftView: React.FC = () => {
           </p>
         </div>
 
-        {validItemsToIssue.length > 0 && (
+        {canIssueStock && validItemsToIssue.length > 0 && (
           <button
             id="batch-issue-all-btn"
             onClick={handleBatchIssueAll}
@@ -165,15 +194,18 @@ export const SmartPreShiftView: React.FC = () => {
           </label>
           <select
             id="smart-preshift-dept-select"
-            value={selectedDeptId}
+            value={isDeptScoped && activeDepartmentId ? activeDepartmentId : selectedDeptId}
+            disabled={isDeptScoped}
             onChange={(e) => setSelectedDeptId(e.target.value)}
-            className="w-full px-3 py-1.5 text-xs border border-stone-200 rounded-lg bg-white font-semibold text-stone-800 focus:outline-none focus:border-amber-500"
+            className="w-full px-3 py-1.5 text-xs border border-stone-200 rounded-lg bg-white font-semibold text-stone-800 focus:outline-none focus:border-amber-500 disabled:bg-stone-100 disabled:text-stone-600"
           >
-            {departments.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name}
-              </option>
-            ))}
+            {departments
+              .filter((d) => !isDeptScoped || d.id === activeDepartmentId)
+              .map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name}
+                </option>
+              ))}
           </select>
         </div>
 

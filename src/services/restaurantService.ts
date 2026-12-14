@@ -37,8 +37,11 @@ import {
 import {
   Restaurant,
   RestaurantUser,
+  UserProfile,
   StaffInvitation,
   StaffAuthorization,
+  AccountDirectoryEntry,
+  CustomPermissionsMap,
   UserRole,
   Department,
   Item,
@@ -57,6 +60,23 @@ import {
   AuditLog,
   Subscription,
 } from '../types';
+import {
+  canCallerAssignRole,
+  canCallerManageMember,
+  isMembershipActiveForAccess,
+  normalizeMembershipStatus,
+  VALID_USER_ROLES,
+} from '../utils/rbac';
+import {
+  buildEmailLookupId,
+  buildPhoneLookupId,
+  buildUidLookupId,
+  MemberIdentifierKind,
+  normalizeEmailAddress,
+  normalizePhoneE164Loose,
+  parseAndBuildIdentifierLookup,
+} from '../utils/accountLookup';
+import type { CountryDialOption } from '../utils/phoneNormalization';
 
 // Root Collection References
 export const usersCol = collection(db, 'users');
@@ -115,14 +135,17 @@ export async function createRestaurantWithDefaults(
     batch.set(restDocRef, restaurantData);
 
     // 2. Owner user membership document inside restaurant
+    const normalizedOwnerEmail = normalizeEmailAddress(ownerEmail);
     const ownerUserRef = doc(getTenantCol(restaurantId, 'users'), ownerUid);
     const ownerUserData: RestaurantUser = {
       uid: ownerUid,
       name: ownerName,
-      email: ownerEmail || '',
+      email: normalizedOwnerEmail,
       role: 'OWNER',
       restaurantId,
-      status: 'active',
+      status: 'ACTIVE',
+      accountStatus: 'ACTIVE',
+      lastLoginAt: now,
       createdAt: now,
     };
     batch.set(ownerUserRef, ownerUserData);
@@ -184,21 +207,30 @@ export async function createRestaurantWithDefaults(
     };
     batch.set(auditRef, auditData);
 
-    // 6. Update user's global profile restaurantIds
+    // 6. Update user's global profile restaurantIds (append, never overwrite existing restaurants!)
     const userDocRef = doc(usersCol, ownerUid);
     batch.set(
       userDocRef,
       {
         uid: ownerUid,
         name: ownerName,
-        email: ownerEmail || '',
+        ...(normalizedOwnerEmail ? { email: normalizedOwnerEmail } : {}),
         lastLoginAt: now,
-        restaurantIds: [restaurantId],
+        restaurantIds: arrayUnion(restaurantId),
       },
       { merge: true }
     );
 
     await batch.commit();
+
+    // Sync sanitized account directory lookup records non-fatally
+    upsertAccountDirectoryEntries({
+      uid: ownerUid,
+      displayName: ownerName,
+      email: normalizedOwnerEmail || null,
+      restaurantCount: 1,
+    }).catch((err) => console.warn('Non-fatal directory sync on restaurant create:', err));
+
     return restaurantId;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `restaurants/${restaurantId}`);
@@ -2573,9 +2605,284 @@ export async function receivePurchaseOrderTransaction(
   }
 }
 
-// ==========================================
-// AUTHORIZED DIRECT-ACTIVE TEAM MEMBERS
-// ==========================================
+// ============================================================================
+// AUTHORIZED DIRECT-ACTIVE TEAM MEMBERS, ACCOUNT LOOKUP & MULTI-RESTAURANT SYNC
+// ============================================================================
+
+export async function upsertAccountDirectoryEntries(params: {
+  uid: string;
+  displayName?: string | null;
+  email?: string | null;
+  phone?: string | null;
+  restaurantCount?: number;
+}): Promise<void> {
+  if (!params.uid) return;
+  const now = new Date().toISOString();
+  const count = Math.max(0, Number(params.restaurantCount || 0));
+  const belongs = count > 0;
+  const safeName = (params.displayName || 'STOQO User').trim().slice(0, 80);
+
+  const lookupIds: string[] = [buildUidLookupId(params.uid)];
+  const normEmail = normalizeEmailAddress(params.email);
+  if (normEmail) {
+    lookupIds.push(await buildEmailLookupId(normEmail));
+  }
+  const phoneRes = params.phone ? normalizePhoneE164Loose(params.phone) : null;
+  if (phoneRes?.valid && phoneRes.e164) {
+    lookupIds.push(await buildPhoneLookupId(phoneRes.e164));
+  }
+
+  for (const lookupId of lookupIds) {
+    try {
+      const entryRef = doc(db, 'accountDirectory', lookupId);
+      const entry: AccountDirectoryEntry = {
+        lookupId,
+        uid: params.uid,
+        displayName: safeName,
+        hasAccount: true,
+        belongsToAnyRestaurant: belongs,
+        restaurantCount: count,
+        updatedAt: now,
+      };
+      await setDoc(entryRef, entry, { merge: true });
+    } catch (err) {
+      // Non-fatal: directory entry sync may fail for restricted/non-self writes
+      console.warn(`[upsertAccountDirectoryEntries] Skipped ${lookupId}:`, err);
+    }
+  }
+}
+
+async function syncMemberAccountLinks(params: {
+  restaurantId: string;
+  authorizationId: string;
+  email?: string | null;
+  phone?: string | null;
+  targetUid?: string | null;
+  role: UserRole;
+  status: 'ACTIVE' | 'INVITED' | 'INACTIVE' | 'SUSPENDED';
+  accountStatus: 'ACTIVE' | 'SUSPENDED';
+  deleteLink?: boolean;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  const normEmail = normalizeEmailAddress(params.email);
+  const phoneRes = params.phone ? normalizePhoneE164Loose(params.phone) : null;
+  const normPhone = phoneRes?.valid ? phoneRes.e164 : '';
+  const targetUid = params.targetUid ? params.targetUid.trim() : '';
+
+  const lookupTargets: string[] = [];
+  if (normEmail) lookupTargets.push(await buildEmailLookupId(normEmail));
+  if (normPhone) lookupTargets.push(await buildPhoneLookupId(normPhone));
+  if (targetUid) lookupTargets.push(buildUidLookupId(targetUid));
+
+  for (const lookupId of lookupTargets) {
+    try {
+      const linkRef = doc(db, 'accountLinks', lookupId, 'restaurants', params.restaurantId);
+      if (params.deleteLink) {
+        await deleteDoc(linkRef);
+      } else {
+        await setDoc(
+          linkRef,
+          {
+            lookupId,
+            restaurantId: params.restaurantId,
+            authorizationId: params.authorizationId,
+            email: normEmail,
+            phone: normPhone,
+            targetUid: targetUid || null,
+            role: params.role,
+            status: params.status,
+            accountStatus: params.accountStatus,
+            updatedAt: now,
+          },
+          { merge: true }
+        );
+      }
+    } catch (err) {
+      console.warn(`[syncMemberAccountLinks] Warning for ${lookupId}:`, err);
+    }
+  }
+}
+
+export type MemberLookupCase =
+  | 'ALREADY_IN_RESTAURANT'
+  | 'EXISTS_OTHER_RESTAURANT'
+  | 'EXISTS_UNASSIGNED'
+  | 'NEW_USER';
+
+export interface MemberLookupResult {
+  success: boolean;
+  lookupCase?: MemberLookupCase;
+  message?: string;
+  error?: string;
+  identifierKind?: MemberIdentifierKind;
+  normalizedIdentifier?: string;
+  resolvedUid?: string | null;
+  resolvedDisplayName?: string | null;
+  existingMembershipStatus?: 'ACTIVE' | 'INVITED' | 'SUSPENDED' | null;
+}
+
+export async function lookupTeamMemberCandidate(
+  restaurantId: string,
+  params: {
+    mode: MemberIdentifierKind;
+    identifier: string;
+    countryCode?: CountryDialOption['code'];
+  }
+): Promise<MemberLookupResult> {
+  if (!restaurantId) {
+    return { success: false, error: 'Restaurant ID is required.' };
+  }
+
+  const parsed = await parseAndBuildIdentifierLookup({
+    mode: params.mode,
+    value: params.identifier,
+    countryCode: params.countryCode,
+  });
+
+  if (parsed.error || !parsed.lookupId) {
+    return { success: false, error: parsed.error || 'Invalid identifier.' };
+  }
+
+  try {
+    // 1. Check accountDirectory first (single-doc get; never lists or exposes other restaurant names/data)
+    let directoryMatch: AccountDirectoryEntry | null = null;
+    try {
+      const dirSnap = await getDoc(doc(db, 'accountDirectory', parsed.lookupId));
+      if (dirSnap.exists()) {
+        directoryMatch = dirSnap.data() as AccountDirectoryEntry;
+      }
+    } catch (dirErr) {
+      console.warn('[lookupTeamMemberCandidate] Directory lookup skipped:', dirErr);
+    }
+
+    const matchedUid = directoryMatch?.uid || parsed.targetUid || null;
+
+    // 2. Check current restaurant's users, authorizations, and invitations (Case A)
+    const [usersSnap, authsSnap, invsSnap] = await Promise.all([
+      getDocs(collection(db, 'restaurants', restaurantId, 'users')),
+      getDocs(collection(db, 'restaurants', restaurantId, 'authorizations')),
+      getDocs(collection(db, 'restaurants', restaurantId, 'invitations')),
+    ]);
+
+    const matchesIdentifier = (candidate: {
+      uid?: string | null;
+      attachedUid?: string | null;
+      targetUid?: string | null;
+      email?: string | null;
+      phone?: string | null;
+    }): boolean => {
+      if (parsed.email && normalizeEmailAddress(candidate.email) === parsed.email) {
+        return true;
+      }
+      if (parsed.phone) {
+        const candPhone = candidate.phone ? normalizePhoneE164Loose(candidate.phone) : null;
+        if (candPhone?.valid && candPhone.e164 === parsed.phone) return true;
+      }
+      if (matchedUid) {
+        if (
+          candidate.uid === matchedUid ||
+          candidate.attachedUid === matchedUid ||
+          candidate.targetUid === matchedUid
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const existingUser = usersSnap.docs.find((d) => {
+      const data = d.data() as RestaurantUser;
+      return matchesIdentifier({ ...data, uid: data.uid || d.id });
+    });
+
+    const existingAuth = authsSnap.docs.find((d) => {
+      const data = d.data() as StaffAuthorization;
+      return matchesIdentifier(data);
+    });
+
+    const existingInv = invsSnap.docs.find((d) => {
+      const data = d.data() as StaffInvitation;
+      return (data.status === 'PENDING' || data.status === 'ACCEPTED') && matchesIdentifier(data);
+    });
+
+    if (existingUser || existingAuth || existingInv) {
+      const uData = existingUser?.data() as RestaurantUser | undefined;
+      const aData = existingAuth?.data() as StaffAuthorization | undefined;
+      const status = normalizeMembershipStatus(
+        aData?.status || uData?.status || (existingInv ? 'INVITED' : 'ACTIVE'),
+        aData?.accountStatus || uData?.accountStatus
+      );
+      return {
+        success: true,
+        lookupCase: 'ALREADY_IN_RESTAURANT',
+        identifierKind: parsed.kind,
+        normalizedIdentifier: parsed.normalizedValue,
+        resolvedUid: uData?.uid || aData?.attachedUid || aData?.targetUid || matchedUid,
+        resolvedDisplayName: uData?.name || aData?.fullName || directoryMatch?.displayName || null,
+        existingMembershipStatus: status,
+        message: 'This member is already added to your restaurant.',
+      };
+    }
+
+    // 3. Check if existing STOQO account belongs to another restaurant (Case B)
+    if (directoryMatch && directoryMatch.hasAccount) {
+      if (directoryMatch.belongsToAnyRestaurant || (directoryMatch.restaurantCount ?? 0) > 0) {
+        return {
+          success: true,
+          lookupCase: 'EXISTS_OTHER_RESTAURANT',
+          identifierKind: parsed.kind,
+          normalizedIdentifier: parsed.normalizedValue,
+          resolvedUid: directoryMatch.uid,
+          resolvedDisplayName: directoryMatch.displayName || null,
+          existingMembershipStatus: null,
+          message: 'This user already has a STOQO account and belongs to another restaurant.',
+        };
+      }
+      return {
+        success: true,
+        lookupCase: 'EXISTS_UNASSIGNED',
+        identifierKind: parsed.kind,
+        normalizedIdentifier: parsed.normalizedValue,
+        resolvedUid: directoryMatch.uid,
+        resolvedDisplayName: directoryMatch.displayName || null,
+        existingMembershipStatus: null,
+        message: 'This user already has a STOQO account and can be linked directly to your restaurant.',
+      };
+    }
+
+    // If explicitly added by UID (not yet indexed in directory), treat as direct UID linkable account
+    if (parsed.kind === 'UID' && parsed.targetUid) {
+      return {
+        success: true,
+        lookupCase: 'EXISTS_UNASSIGNED',
+        identifierKind: 'UID',
+        normalizedIdentifier: parsed.targetUid,
+        resolvedUid: parsed.targetUid,
+        resolvedDisplayName: null,
+        existingMembershipStatus: null,
+        message: 'User ID ready to authorize. Access will activate immediately for this User ID.',
+      };
+    }
+
+    // 4. Case C - New user
+    return {
+      success: true,
+      lookupCase: 'NEW_USER',
+      identifierKind: parsed.kind,
+      normalizedIdentifier: parsed.normalizedValue,
+      resolvedUid: null,
+      resolvedDisplayName: null,
+      existingMembershipStatus: null,
+      message: 'New user — an authorization invite will be created and activated automatically on their first sign-in.',
+    };
+  } catch (err: any) {
+    console.error('[lookupTeamMemberCandidate] Error:', err);
+    return {
+      success: false,
+      error: err?.message || 'Unable to verify team member account right now.',
+    };
+  }
+}
 
 export async function addActiveTeamMember(
   restaurantId: string,
@@ -2583,173 +2890,218 @@ export async function addActiveTeamMember(
   caller: { uid: string; name: string; role: UserRole },
   params: {
     fullName: string;
-    email: string;
+    email?: string;
+    phone?: string;
+    targetUid?: string;
+    identifierMode?: MemberIdentifierKind;
+    countryCode?: CountryDialOption['code'];
     role: UserRole;
+    permissions?: CustomPermissionsMap;
     departmentId?: string | null;
     departmentName?: string | null;
+    confirmExistingAccount?: boolean;
   }
-): Promise<{ success: boolean; memberId?: string; error?: string }> {
+): Promise<{
+  success: boolean;
+  memberId?: string;
+  membershipStatus?: 'ACTIVE' | 'INVITED';
+  lookupCase?: MemberLookupCase;
+  requiresExistingAccountConfirmation?: boolean;
+  resolvedUid?: string | null;
+  resolvedDisplayName?: string | null;
+  error?: string;
+}> {
   if (!restaurantId) {
     return { success: false, error: 'Restaurant ID is required' };
   }
 
   const fullName = params.fullName.trim();
-  const normalizedEmail = params.email.trim().toLowerCase();
-
   if (!fullName || fullName.length < 2) {
     return { success: false, error: 'Please enter a valid staff full name.' };
   }
 
+  const normalizedEmail = normalizeEmailAddress(params.email);
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!normalizedEmail || !emailRegex.test(normalizedEmail)) {
+  if (params.email && params.email.trim() && !emailRegex.test(normalizedEmail)) {
     return { success: false, error: 'Please enter a valid email address.' };
   }
 
-  if (!['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'].includes(params.role)) {
+  let normalizedPhone = '';
+  if (params.phone && params.phone.trim()) {
+    const phoneCheck = normalizePhoneE164Loose(params.phone, params.countryCode || 'IN');
+    if (!phoneCheck.valid || !phoneCheck.e164) {
+      return { success: false, error: phoneCheck.error || 'Please enter a valid phone number.' };
+    }
+    normalizedPhone = phoneCheck.e164;
+  }
+
+  const rawTargetUid = params.targetUid ? params.targetUid.trim() : '';
+  if (rawTargetUid && !/^[a-zA-Z0-9_-]{6,128}$/.test(rawTargetUid)) {
+    return { success: false, error: 'Please enter a valid Firebase User ID.' };
+  }
+
+  if (!normalizedEmail && !normalizedPhone && !rawTargetUid) {
+    return {
+      success: false,
+      error: 'Please enter an email address, phone number, or user ID.',
+    };
+  }
+
+  if (!VALID_USER_ROLES.has(params.role)) {
     return { success: false, error: 'Invalid staff role specified.' };
   }
 
-  if (caller.role !== 'OWNER' && caller.role !== 'MANAGER') {
-    return { success: false, error: 'Only restaurant Owners or Managers can authorize team members.' };
+  const roleCheck = canCallerAssignRole(caller.role, params.role);
+  if (!roleCheck.allowed) {
+    return { success: false, error: roleCheck.error };
   }
 
-  // RBAC Role Elevation Protection: Managers cannot grant Owner or Manager roles
-  if (caller.role === 'MANAGER' && (params.role === 'OWNER' || params.role === 'MANAGER')) {
-    return { success: false, error: 'Managers can only authorize Storekeeper or Department Staff roles.' };
-  }
+  const primaryMode: MemberIdentifierKind =
+    params.identifierMode || (normalizedEmail ? 'EMAIL' : normalizedPhone ? 'PHONE' : 'UID');
+  const primaryValue =
+    primaryMode === 'EMAIL'
+      ? normalizedEmail
+      : primaryMode === 'PHONE'
+      ? normalizedPhone
+      : rawTargetUid;
 
   try {
-    // 1. Check if user already exists as an active member in this restaurant's users subcollection
-    const usersColRef = collection(db, 'restaurants', restaurantId, 'users');
-    const existingUsersSnap = await getDocs(usersColRef);
-    const existingUserDoc = existingUsersSnap.docs.find((d) => {
-      const u = d.data() as RestaurantUser;
-      return Boolean(u.email && u.email.trim().toLowerCase() === normalizedEmail);
-    });
-
-    if (existingUserDoc) {
-      const u = existingUserDoc.data() as RestaurantUser;
-      const isAlreadyActive =
-        u.status !== 'inactive' &&
-        u.status !== 'INACTIVE' &&
-        u.accountStatus !== 'SUSPENDED';
-
-      if (isAlreadyActive) {
-        return {
-          success: false,
-          error: 'This email is already an active team member.',
-        };
-      }
+    // 1. Run primary + secondary Case A/B/C account checks
+    const lookupChecks: MemberLookupResult[] = [];
+    if (primaryValue) {
+      lookupChecks.push(
+        await lookupTeamMemberCandidate(restaurantId, {
+          mode: primaryMode,
+          identifier: primaryValue,
+          countryCode: params.countryCode,
+        })
+      );
+    }
+    if (normalizedEmail && primaryMode !== 'EMAIL') {
+      lookupChecks.push(
+        await lookupTeamMemberCandidate(restaurantId, { mode: 'EMAIL', identifier: normalizedEmail })
+      );
+    }
+    if (normalizedPhone && primaryMode !== 'PHONE') {
+      lookupChecks.push(
+        await lookupTeamMemberCandidate(restaurantId, {
+          mode: 'PHONE',
+          identifier: normalizedPhone,
+          countryCode: params.countryCode,
+        })
+      );
+    }
+    if (rawTargetUid && primaryMode !== 'UID') {
+      lookupChecks.push(
+        await lookupTeamMemberCandidate(restaurantId, { mode: 'UID', identifier: rawTargetUid })
+      );
     }
 
-    // 2. Check if active authorization already exists in authorizations subcollection
-    const authColRef = collection(db, 'restaurants', restaurantId, 'authorizations');
-    const existingAuthSnap = await getDocs(
-      query(authColRef, where('email', '==', normalizedEmail))
-    );
+    const failedCheck = lookupChecks.find((c) => !c.success);
+    if (failedCheck) {
+      return { success: false, error: failedCheck.error || 'Unable to verify user identity.' };
+    }
 
-    const activeAuthDoc = existingAuthSnap.docs.find((d) => {
-      const a = d.data() as StaffAuthorization;
-      return a.status === 'ACTIVE' && a.accountStatus !== 'SUSPENDED';
-    });
-
-    if (activeAuthDoc) {
+    const duplicateHit = lookupChecks.find((c) => c.lookupCase === 'ALREADY_IN_RESTAURANT');
+    if (duplicateHit) {
       return {
         success: false,
-        error: 'This email is already an active team member.',
+        lookupCase: 'ALREADY_IN_RESTAURANT',
+        error: 'This member is already added to your restaurant.',
       };
     }
 
-    // 3. Check for any non-active authorization (PENDING, PENDING_ACTIVATION, INACTIVE) to update instead of creating duplicate
-    const existingNonActiveAuthDoc = existingAuthSnap.docs.find((d) => {
-      const a = d.data() as StaffAuthorization;
-      return a.status !== 'ACTIVE' || a.accountStatus === 'SUSPENDED';
-    });
+    const otherRestaurantHit = lookupChecks.find((c) => c.lookupCase === 'EXISTS_OTHER_RESTAURANT');
+    if (otherRestaurantHit && !params.confirmExistingAccount) {
+      return {
+        success: false,
+        lookupCase: 'EXISTS_OTHER_RESTAURANT',
+        requiresExistingAccountConfirmation: true,
+        resolvedUid: otherRestaurantHit.resolvedUid || null,
+        resolvedDisplayName: otherRestaurantHit.resolvedDisplayName || null,
+        error: 'This user already has a STOQO account and belongs to another restaurant.',
+      };
+    }
 
-    // Check for any legacy PENDING invitation and migrate it directly to ACTIVE
-    const invColRef = collection(db, 'restaurants', restaurantId, 'invitations');
-    const existingInvSnap = await getDocs(
-      query(invColRef, where('email', '==', normalizedEmail))
-    );
-    const legacyPendingInv = existingInvSnap.docs.find((d) => {
-      const inv = d.data() as StaffInvitation;
-      return inv.status === 'PENDING';
-    });
+    const knownAccountHit =
+      otherRestaurantHit || lookupChecks.find((c) => c.lookupCase === 'EXISTS_UNASSIGNED');
+    const resolvedUid = rawTargetUid || knownAccountHit?.resolvedUid || null;
+    const isExistingAccount = Boolean(resolvedUid);
+    const membershipStatus: 'ACTIVE' | 'INVITED' = isExistingAccount ? 'ACTIVE' : 'INVITED';
 
     const now = new Date().toISOString();
     const batch = writeBatch(db);
-
-    // Reuse existing doc if updating non-active authorization, migrating legacy invitation, or create new doc
-    const targetAuthRef = existingNonActiveAuthDoc
-      ? existingNonActiveAuthDoc.ref
-      : legacyPendingInv
-      ? doc(authColRef, legacyPendingInv.id)
-      : doc(authColRef);
-
-    // If an existing real UID is already known for this user in this restaurant, preserve/attach it.
-    // Otherwise, DO NOT invent a fake UID - leave attachedUid null so real UID attaches upon login.
-    const realUid =
-      existingUserDoc?.id ||
-      (existingNonActiveAuthDoc?.data() as StaffAuthorization | undefined)?.attachedUid ||
-      null;
+    const authColRef = collection(db, 'restaurants', restaurantId, 'authorizations');
+    const targetAuthRef = doc(authColRef);
 
     const authData: StaffAuthorization = {
       id: targetAuthRef.id,
       restaurantId,
       restaurantName: restaurantName || 'Restaurant',
       email: normalizedEmail,
+      ...(normalizedPhone ? { phone: normalizedPhone } : {}),
+      ...(resolvedUid ? { targetUid: resolvedUid, attachedUid: resolvedUid } : {}),
       fullName,
       role: params.role,
+      ...(params.permissions && Object.keys(params.permissions).length > 0
+        ? { permissions: params.permissions }
+        : {}),
       departmentId: params.departmentId || null,
       departmentName: params.departmentName || null,
-      status: 'ACTIVE',
+      status: membershipStatus,
       accountStatus: 'ACTIVE',
       authorizedByUid: caller.uid,
       authorizedByName: caller.name || 'Authorized Manager',
       authorizedByRole: caller.role,
       authorizedAt: now,
-      ...(realUid ? { attachedUid: realUid } : {}),
+      invitedAt: now,
     };
 
-    // If migrating legacy invitation, mark the legacy record as ACCEPTED / migrated
-    if (legacyPendingInv) {
-      batch.update(legacyPendingInv.ref, {
-        status: 'ACCEPTED',
-        acceptedAt: now,
-        acceptedByUid: caller.uid,
-      });
-    }
+    batch.set(targetAuthRef, authData);
 
-    // If an inactive restaurant user doc exists, reactivate them directly with their real UID
-    if (existingUserDoc) {
-      batch.update(existingUserDoc.ref, {
+    // If the user already has a verified STOQO UID, immediately activate their restaurant/users doc too
+    if (resolvedUid) {
+      const userMemberRef = doc(db, 'restaurants', restaurantId, 'users', resolvedUid);
+      const existingMemberSnap = await getDoc(userMemberRef);
+      const memberDoc: RestaurantUser = {
+        uid: resolvedUid,
         name: fullName,
+        ...(normalizedEmail ? { email: normalizedEmail } : {}),
+        ...(normalizedPhone ? { phone: normalizedPhone } : {}),
         role: params.role,
+        ...(params.permissions && Object.keys(params.permissions).length > 0
+          ? { permissions: params.permissions }
+          : {}),
         departmentId: params.departmentId || null,
         departmentName: params.departmentName || null,
+        restaurantId,
         status: 'ACTIVE',
         accountStatus: 'ACTIVE',
         authorizedByUid: caller.uid,
         authorizedByName: caller.name || 'Authorized Manager',
         authorizedAt: now,
         authorizationId: targetAuthRef.id,
-      });
+        createdAt: existingMemberSnap.exists()
+          ? (existingMemberSnap.data() as RestaurantUser).createdAt || now
+          : now,
+      };
+      batch.set(userMemberRef, memberDoc, { merge: true });
     }
 
-    // Write the active staff authorization document
-    batch.set(targetAuthRef, authData, { merge: true });
-
-    // 4. Immutable Audit Log (TEAM_MEMBER_CREATED)
+    // Immutable Audit Log
+    const identitySummary = [normalizedEmail, normalizedPhone, resolvedUid ? `UID:${resolvedUid}` : '']
+      .filter(Boolean)
+      .join(' / ');
     const auditRef = doc(collection(db, 'restaurants', restaurantId, 'auditLogs'));
     const auditData: AuditLog = {
       id: auditRef.id,
       actorUid: caller.uid,
       actorName: caller.name || 'Authorized Manager',
       actorRole: caller.role,
-      action: 'TEAM_MEMBER_CREATED',
+      action: isExistingAccount ? 'TEAM_MEMBER_LINKED' : 'TEAM_MEMBER_INVITED',
       entity: 'TeamMember',
-      entityId: targetAuthRef.id,
-      details: `Team member ${fullName} (${normalizedEmail}) authorized with role ${params.role}${
+      entityId: resolvedUid || targetAuthRef.id,
+      details: `${isExistingAccount ? 'Authorized existing STOQO user' : 'Invited new team member'} ${fullName} (${identitySummary}) with role ${params.role}${
         params.departmentName ? ` in ${params.departmentName}` : ''
       }`,
       targetEmail: normalizedEmail,
@@ -2761,7 +3113,37 @@ export async function addActiveTeamMember(
     batch.set(auditRef, auditData);
 
     await batch.commit();
-    return { success: true, memberId: targetAuthRef.id };
+
+    // Index accountLinks so user sees this restaurant on next sign-in or refresh without collectionGroup index dependency
+    await syncMemberAccountLinks({
+      restaurantId,
+      authorizationId: targetAuthRef.id,
+      email: normalizedEmail,
+      phone: normalizedPhone,
+      targetUid: resolvedUid,
+      role: params.role,
+      status: membershipStatus,
+      accountStatus: 'ACTIVE',
+    });
+
+    // If UID was explicitly attached, also ensure accountDirectory knows they belong to a restaurant
+    if (resolvedUid) {
+      upsertAccountDirectoryEntries({
+        uid: resolvedUid,
+        displayName: fullName,
+        email: normalizedEmail || null,
+        phone: normalizedPhone || null,
+        restaurantCount: 1,
+      }).catch(() => {});
+    }
+
+    return {
+      success: true,
+      memberId: resolvedUid || targetAuthRef.id,
+      membershipStatus,
+      lookupCase: knownAccountHit?.lookupCase || 'NEW_USER',
+      resolvedUid,
+    };
   } catch (err: any) {
     console.error('[addActiveTeamMember] Technical diagnostic error:', {
       code: err?.code,
@@ -2817,7 +3199,6 @@ export async function updateTeamMemberName(
     const normalizedName = validation.normalized;
     const now = new Date().toISOString();
 
-    // Locate member across users and authorizations subcollections
     let userDocRef = doc(db, 'restaurants', restaurantId, 'users', memberId);
     let userSnap = await getDoc(userDocRef);
 
@@ -2837,11 +3218,11 @@ export async function updateTeamMemberName(
       }
     }
 
-    // If memberId was an authorization ID and attachedUid points to a users/{uid} doc
     if (!userSnap.exists() && authSnap.exists()) {
       const authData = authSnap.data() as StaffAuthorization;
-      if (authData.attachedUid) {
-        const linkedUserRef = doc(db, 'restaurants', restaurantId, 'users', authData.attachedUid);
+      const linkedUid = authData.attachedUid || authData.targetUid;
+      if (linkedUid) {
+        const linkedUserRef = doc(db, 'restaurants', restaurantId, 'users', linkedUid);
         const linkedUserSnap = await getDoc(linkedUserRef);
         if (linkedUserSnap.exists()) {
           userSnap = linkedUserSnap;
@@ -2919,9 +3300,10 @@ export async function updateTeamMember(
   memberId: string,
   updates: {
     role?: UserRole;
+    permissions?: CustomPermissionsMap;
     departmentId?: string | null;
     departmentName?: string | null;
-    status?: 'ACTIVE' | 'INACTIVE';
+    status?: 'ACTIVE' | 'INVITED' | 'INACTIVE' | 'SUSPENDED';
     accountStatus?: 'ACTIVE' | 'SUSPENDED';
   },
   caller: { uid: string; name: string; role: UserRole }
@@ -2931,64 +3313,21 @@ export async function updateTeamMember(
       return { success: false, error: 'Only Owners or Managers can update team members.' };
     }
 
-    if (caller.uid === memberId) {
-      return { success: false, error: 'You cannot modify your own role or account status.' };
+    if (updates.role) {
+      const roleCheck = canCallerAssignRole(caller.role, updates.role);
+      if (!roleCheck.allowed) {
+        return { success: false, error: roleCheck.error };
+      }
     }
 
-    if (caller.role === 'MANAGER' && (updates.role === 'OWNER' || updates.role === 'MANAGER')) {
-      return { success: false, error: 'Managers cannot assign Owner or Manager roles.' };
-    }
+    // Locate both user doc and authorization doc regardless of whether memberId is uid or authId
+    let userRef = doc(db, 'restaurants', restaurantId, 'users', memberId);
+    let userSnap = await getDoc(userRef);
 
-    const batch = writeBatch(db);
-    const now = new Date().toISOString();
-    let updatedName = 'Team Member';
-    let updatedEmail = '';
-    let existingRole: UserRole | null = null;
+    let authRef = doc(db, 'restaurants', restaurantId, 'authorizations', memberId);
+    let authSnap = await getDoc(authRef);
 
-    // Check in users subcollection
-    const userRef = doc(db, 'restaurants', restaurantId, 'users', memberId);
-    const userSnap = await getDoc(userRef);
-    if (userSnap.exists()) {
-      const userData = userSnap.data() as RestaurantUser;
-      existingRole = userData.role;
-      if (userData.uid === caller.uid) {
-        return { success: false, error: 'You cannot modify your own role or account status.' };
-      }
-      if (userData.role === 'OWNER' && caller.role !== 'OWNER') {
-        return { success: false, error: 'Only the Restaurant Owner can modify Owner permissions.' };
-      }
-      if (caller.role === 'MANAGER' && (userData.role === 'OWNER' || userData.role === 'MANAGER')) {
-        return { success: false, error: 'Managers can only update Storekeeper and Department Staff members.' };
-      }
-      updatedName = userData.name;
-      updatedEmail = userData.email || '';
-      batch.update(userRef, {
-        ...updates,
-      });
-    }
-
-    // Check in authorizations subcollection
-    const authRef = doc(db, 'restaurants', restaurantId, 'authorizations', memberId);
-    const authSnap = await getDoc(authRef);
-    if (authSnap.exists()) {
-      const authData = authSnap.data() as StaffAuthorization;
-      existingRole = existingRole || authData.role;
-      if (authData.attachedUid === caller.uid) {
-        return { success: false, error: 'You cannot modify your own role or account status.' };
-      }
-      if (authData.role === 'OWNER' && caller.role !== 'OWNER') {
-        return { success: false, error: 'Only the Restaurant Owner can modify Owner permissions.' };
-      }
-      if (caller.role === 'MANAGER' && (authData.role === 'OWNER' || authData.role === 'MANAGER')) {
-        return { success: false, error: 'Managers can only update Storekeeper and Department Staff members.' };
-      }
-      updatedName = authData.fullName;
-      updatedEmail = authData.email;
-      batch.update(authRef, {
-        ...updates,
-      });
-    } else {
-      // Find authorization by attachedUid
+    if (!authSnap.exists()) {
       const authQuery = query(
         collection(db, 'restaurants', restaurantId, 'authorizations'),
         where('attachedUid', '==', memberId),
@@ -2996,20 +3335,80 @@ export async function updateTeamMember(
       );
       const authQuerySnap = await getDocs(authQuery);
       if (!authQuerySnap.empty) {
-        const authData = authQuerySnap.docs[0].data() as StaffAuthorization;
-        if (authData.role === 'OWNER' && caller.role !== 'OWNER') {
-          return { success: false, error: 'Only the Restaurant Owner can modify Owner permissions.' };
-        }
-        if (caller.role === 'MANAGER' && (authData.role === 'OWNER' || authData.role === 'MANAGER')) {
-          return { success: false, error: 'Managers can only update Storekeeper and Department Staff members.' };
-        }
-        batch.update(authQuerySnap.docs[0].ref, {
-          ...updates,
-        });
+        authSnap = authQuerySnap.docs[0];
+        authRef = authSnap.ref;
       }
     }
 
-    // Audit log
+    if (!userSnap.exists() && authSnap.exists()) {
+      const authData = authSnap.data() as StaffAuthorization;
+      const linkedUid = authData.attachedUid || authData.targetUid;
+      if (linkedUid) {
+        const linkedRef = doc(db, 'restaurants', restaurantId, 'users', linkedUid);
+        const linkedSnap = await getDoc(linkedRef);
+        if (linkedSnap.exists()) {
+          userSnap = linkedSnap;
+          userRef = linkedRef;
+        }
+      }
+    }
+
+    if (!userSnap.exists() && !authSnap.exists()) {
+      return { success: false, error: 'Team member record not found.' };
+    }
+
+    const userData = userSnap.exists() ? (userSnap.data() as RestaurantUser) : null;
+    const authData = authSnap.exists() ? (authSnap.data() as StaffAuthorization) : null;
+    const targetRole: UserRole = userData?.role || authData?.role || 'DEPARTMENT_STAFF';
+    const targetUid = userData?.uid || authData?.attachedUid || authData?.targetUid || null;
+
+    const manageCheck = canCallerManageMember({
+      callerRole: caller.role,
+      callerUid: caller.uid,
+      targetRole,
+      targetUid,
+      targetMemberId: memberId,
+    });
+    if (!manageCheck.allowed) {
+      return { success: false, error: manageCheck.error };
+    }
+
+    const normalizedUpdates: Record<string, any> = { ...updates };
+    if (updates.status === 'INACTIVE' || updates.status === 'SUSPENDED') {
+      normalizedUpdates.status = updates.status;
+      normalizedUpdates.accountStatus = 'SUSPENDED';
+    } else if (updates.status === 'ACTIVE') {
+      normalizedUpdates.status = 'ACTIVE';
+      normalizedUpdates.accountStatus = 'ACTIVE';
+    } else if (updates.status === 'INVITED') {
+      normalizedUpdates.status = 'INVITED';
+      normalizedUpdates.accountStatus = updates.accountStatus || 'ACTIVE';
+    } else if (updates.accountStatus) {
+      normalizedUpdates.accountStatus = updates.accountStatus;
+      normalizedUpdates.status = updates.accountStatus === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+    }
+
+    const batch = writeBatch(db);
+    const now = new Date().toISOString();
+    const updatedName = userData?.name || authData?.fullName || 'Team Member';
+    const updatedEmail = userData?.email || authData?.email || '';
+    const updatedPhone = userData?.phone || authData?.phone || '';
+
+    if (userSnap.exists()) {
+      batch.update(userRef, normalizedUpdates);
+    }
+    if (authSnap.exists()) {
+      batch.update(authRef, normalizedUpdates);
+    }
+
+    const effectiveRole = (normalizedUpdates.role as UserRole | undefined) || targetRole;
+    const effectiveStatus =
+      (normalizedUpdates.status as 'ACTIVE' | 'INVITED' | 'INACTIVE' | 'SUSPENDED' | undefined) ||
+      (authData?.status || 'ACTIVE');
+    const effectiveAccountStatus =
+      (normalizedUpdates.accountStatus as 'ACTIVE' | 'SUSPENDED' | undefined) ||
+      (authData?.accountStatus || 'ACTIVE');
+
     const auditRef = doc(collection(db, 'restaurants', restaurantId, 'auditLogs'));
     const auditData: AuditLog = {
       id: auditRef.id,
@@ -3018,16 +3417,32 @@ export async function updateTeamMember(
       actorRole: caller.role,
       action: 'TEAM_MEMBER_UPDATED',
       entity: 'TeamMember',
-      entityId: memberId,
-      details: `Updated team member ${updatedName} (${updatedEmail}) - Role: ${updates.role || 'unchanged'}, Status: ${updates.status || 'unchanged'}`,
+      entityId: targetUid || memberId,
+      details: `Updated team member ${updatedName} (${updatedEmail || updatedPhone || memberId}) - Role: ${
+        updates.role || 'unchanged'
+      }, Status: ${effectiveStatus}${updates.permissions ? ', Permissions updated' : ''}`,
       targetEmail: updatedEmail,
-      targetRole: updates.role || existingRole || 'DEPARTMENT_STAFF',
+      targetRole: effectiveRole,
       restaurantId,
       createdAt: now,
     };
     batch.set(auditRef, auditData);
 
     await batch.commit();
+
+    if (authSnap.exists() || targetUid) {
+      await syncMemberAccountLinks({
+        restaurantId,
+        authorizationId: authSnap.exists() ? authSnap.id : memberId,
+        email: updatedEmail,
+        phone: updatedPhone,
+        targetUid,
+        role: effectiveRole,
+        status: effectiveStatus,
+        accountStatus: effectiveAccountStatus,
+      });
+    }
+
     return { success: true };
   } catch (err) {
     console.error('[updateTeamMember] Technical diagnostic error:', err);
@@ -3047,8 +3462,18 @@ export async function revokeInvitation(
       return { success: false, error: 'Invitation not found' };
     }
     const invData = invSnap.data() as StaffInvitation;
-    const now = new Date().toISOString();
+    const manageCheck = canCallerManageMember({
+      callerRole: caller.role,
+      callerUid: caller.uid,
+      targetRole: invData.requestedRole,
+      targetUid: invData.acceptedByUid || null,
+      targetMemberId: invitationId,
+    });
+    if (!manageCheck.allowed) {
+      return { success: false, error: manageCheck.error };
+    }
 
+    const now = new Date().toISOString();
     const batch = writeBatch(db);
     batch.update(invRef, {
       status: 'REVOKED',
@@ -3098,42 +3523,79 @@ export async function removeTeamMember(
     const now = new Date().toISOString();
     const batch = writeBatch(db);
     let targetEmail = '';
+    let targetPhone = '';
+    let targetUid: string | null = null;
     let targetRole: UserRole = 'DEPARTMENT_STAFF';
 
-    // 1. Check users subcollection
-    const memberRef = doc(db, 'restaurants', restaurantId, 'users', memberId);
-    const memberSnap = await getDoc(memberRef);
-    if (memberSnap.exists()) {
-      const memberData = memberSnap.data() as RestaurantUser;
-      if (memberData.role === 'OWNER') {
-        return { success: false, error: 'Cannot remove restaurant owner.' };
-      }
-      targetEmail = memberData.email || '';
-      targetRole = memberData.role;
-      batch.delete(memberRef);
-    }
+    let memberRef = doc(db, 'restaurants', restaurantId, 'users', memberId);
+    let memberSnap = await getDoc(memberRef);
 
-    // 2. Check authorizations subcollection (direct doc or attachedUid)
-    const authRef = doc(db, 'restaurants', restaurantId, 'authorizations', memberId);
-    const authSnap = await getDoc(authRef);
-    if (authSnap.exists()) {
-      const authData = authSnap.data() as StaffAuthorization;
-      if (authData.role === 'OWNER') {
-        return { success: false, error: 'Cannot remove restaurant owner.' };
-      }
-      targetEmail = authData.email || targetEmail;
-      targetRole = authData.role;
-      batch.delete(authRef);
-    } else {
+    let authRef = doc(db, 'restaurants', restaurantId, 'authorizations', memberId);
+    let authSnap = await getDoc(authRef);
+
+    if (!authSnap.exists()) {
       const authQuery = query(
         collection(db, 'restaurants', restaurantId, 'authorizations'),
         where('attachedUid', '==', memberId)
       );
       const authQuerySnap = await getDocs(authQuery);
-      authQuerySnap.forEach((d) => batch.delete(d.ref));
+      if (!authQuerySnap.empty) {
+        authSnap = authQuerySnap.docs[0];
+        authRef = authSnap.ref;
+      }
     }
 
-    // 3. Check legacy invitations
+    if (!memberSnap.exists() && authSnap.exists()) {
+      const aData = authSnap.data() as StaffAuthorization;
+      const linkedUid = aData.attachedUid || aData.targetUid;
+      if (linkedUid) {
+        const linkedRef = doc(db, 'restaurants', restaurantId, 'users', linkedUid);
+        const linkedSnap = await getDoc(linkedRef);
+        if (linkedSnap.exists()) {
+          memberSnap = linkedSnap;
+          memberRef = linkedRef;
+        }
+      }
+    }
+
+    if (memberSnap.exists()) {
+      const memberData = memberSnap.data() as RestaurantUser;
+      targetRole = memberData.role;
+      targetUid = memberData.uid || memberSnap.id;
+      targetEmail = memberData.email || '';
+      targetPhone = memberData.phone || '';
+    }
+
+    if (authSnap.exists()) {
+      const authData = authSnap.data() as StaffAuthorization;
+      targetRole = memberSnap.exists() ? targetRole : authData.role;
+      targetUid = targetUid || authData.attachedUid || authData.targetUid || null;
+      targetEmail = targetEmail || authData.email || '';
+      targetPhone = targetPhone || authData.phone || '';
+    }
+
+    if (targetRole === 'OWNER') {
+      return { success: false, error: 'Cannot remove restaurant owner.' };
+    }
+
+    const manageCheck = canCallerManageMember({
+      callerRole: caller.role,
+      callerUid: caller.uid,
+      targetRole,
+      targetUid,
+      targetMemberId: memberId,
+    });
+    if (!manageCheck.allowed) {
+      return { success: false, error: manageCheck.error };
+    }
+
+    if (memberSnap.exists()) {
+      batch.delete(memberRef);
+    }
+    if (authSnap.exists()) {
+      batch.delete(authRef);
+    }
+
     const invRef = doc(db, 'restaurants', restaurantId, 'invitations', memberId);
     const invSnap = await getDoc(invRef);
     if (invSnap.exists()) {
@@ -3148,8 +3610,8 @@ export async function removeTeamMember(
       actorRole: caller.role,
       action: 'TEAM_MEMBER_REMOVED',
       entity: 'RestaurantUser',
-      entityId: memberId,
-      details: `Removed team member ${memberName} (${targetEmail || memberId}) [Role: ${targetRole}]`,
+      entityId: targetUid || memberId,
+      details: `Removed team member ${memberName} (${targetEmail || targetPhone || memberId}) [Role: ${targetRole}]`,
       targetEmail,
       targetRole,
       restaurantId,
@@ -3158,6 +3620,20 @@ export async function removeTeamMember(
     batch.set(auditRef, auditData);
 
     await batch.commit();
+
+    // Clean up accountLinks so user immediately loses discovery link on next login
+    await syncMemberAccountLinks({
+      restaurantId,
+      authorizationId: authSnap.exists() ? authSnap.id : memberId,
+      email: targetEmail,
+      phone: targetPhone,
+      targetUid,
+      role: targetRole,
+      status: 'SUSPENDED',
+      accountStatus: 'SUSPENDED',
+      deleteLink: true,
+    });
+
     return { success: true };
   } catch (err) {
     console.error('[removeTeamMember] Technical diagnostic error:', err);
@@ -3168,11 +3644,16 @@ export async function removeTeamMember(
 export async function syncUserAuthorizations(user: {
   uid: string;
   email?: string | null;
+  phone?: string | null;
   displayName?: string | null;
-}): Promise<string[]> {
-  if (!user.email) return [];
-  const normalizedEmail = user.email.trim().toLowerCase();
+}): Promise<{ activatedRestaurantIds: string[]; suspendedRestaurantIds: string[] }> {
+  const normalizedEmail = normalizeEmailAddress(user.email);
+  const phoneCheck = user.phone ? normalizePhoneE164Loose(user.phone) : null;
+  const normalizedPhone = phoneCheck?.valid ? phoneCheck.e164 : '';
+
   const activatedRestaurantIds: string[] = [];
+  const suspendedRestaurantIds: string[] = [];
+  const seenAuthKeys = new Set<string>();
   const now = new Date().toISOString();
 
   const pickFreshestName = (
@@ -3194,27 +3675,132 @@ export async function syncUserAuthorizations(user: {
   try {
     const rootUserRef = doc(db, 'users', user.uid);
     const rootUserSnap = await getDoc(rootUserRef);
-    const rootUserData = rootUserSnap.exists() ? (rootUserSnap.data() as { name?: string; nameUpdatedAt?: string }) : null;
+    const rootUserData = rootUserSnap.exists() ? (rootUserSnap.data() as UserProfile) : null;
 
-    // 1. Sync from direct active authorizations
-    const authQuery = query(
-      collectionGroup(db, 'authorizations'),
-      where('email', '==', normalizedEmail),
-      where('status', '==', 'ACTIVE')
-    );
-    const authSnap = await getDocs(authQuery);
+    const matchedAuthDocs: Array<{ id: string; ref: any; data: StaffAuthorization }> = [];
 
-    for (const d of authSnap.docs) {
-      const authData = d.data() as StaffAuthorization;
+    const collectAuthDoc = (docSnap: { id: string; ref: any; data: () => any }) => {
+      const data = docSnap.data() as StaffAuthorization;
+      const rId = data?.restaurantId;
+      if (!rId) return;
+      const key = `${rId}:${docSnap.id}`;
+      if (seenAuthKeys.has(key)) return;
+      seenAuthKeys.add(key);
+      matchedAuthDocs.push({ id: docSnap.id, ref: docSnap.ref, data });
+    };
+
+    // 1A. Primary index-free discovery via /accountLinks/{lookupId}/restaurants
+    const lookupQueries: Array<Promise<any>> = [
+      getDocs(collection(db, 'accountLinks', buildUidLookupId(user.uid), 'restaurants')).catch(() => null),
+    ];
+
+    if (normalizedEmail) {
+      const emailLookupId = await buildEmailLookupId(normalizedEmail);
+      lookupQueries.push(
+        getDocs(
+          query(
+            collection(db, 'accountLinks', emailLookupId, 'restaurants'),
+            where('email', '==', normalizedEmail)
+          )
+        ).catch(() => null)
+      );
+    }
+
+    if (normalizedPhone) {
+      const phoneLookupId = await buildPhoneLookupId(normalizedPhone);
+      lookupQueries.push(
+        getDocs(
+          query(
+            collection(db, 'accountLinks', phoneLookupId, 'restaurants'),
+            where('phone', '==', normalizedPhone)
+          )
+        ).catch(() => null)
+      );
+    }
+
+    const linkResults = await Promise.all(lookupQueries);
+    const linkPairs: Array<{ restaurantId: string; authorizationId: string }> = [];
+    for (const snap of linkResults) {
+      if (!snap) continue;
+      snap.docs.forEach((d: any) => {
+        const lData = d.data();
+        if (lData?.restaurantId && lData?.authorizationId) {
+          linkPairs.push({
+            restaurantId: lData.restaurantId,
+            authorizationId: lData.authorizationId,
+          });
+        }
+      });
+    }
+
+    for (const pair of linkPairs) {
+      try {
+        const authDocSnap = await getDoc(
+          doc(db, 'restaurants', pair.restaurantId, 'authorizations', pair.authorizationId)
+        );
+        if (authDocSnap.exists()) {
+          collectAuthDoc(authDocSnap);
+        }
+      } catch (err) {
+        console.warn(`[Staff Sync] Could not read linked authorization ${pair.restaurantId}/${pair.authorizationId}:`, err);
+      }
+    }
+
+    // 1B. CollectionGroup fallbacks (handles legacy records before accountLinks existed)
+    const cgPromises: Array<Promise<void>> = [
+      getDocs(query(collectionGroup(db, 'authorizations'), where('attachedUid', '==', user.uid)))
+        .then((snap) => snap.docs.forEach((d) => collectAuthDoc(d)))
+        .catch(() => {}),
+      getDocs(query(collectionGroup(db, 'authorizations'), where('targetUid', '==', user.uid)))
+        .then((snap) => snap.docs.forEach((d) => collectAuthDoc(d)))
+        .catch(() => {}),
+    ];
+
+    if (normalizedEmail) {
+      cgPromises.push(
+        getDocs(query(collectionGroup(db, 'authorizations'), where('email', '==', normalizedEmail)))
+          .then((snap) => snap.docs.forEach((d) => collectAuthDoc(d)))
+          .catch(() => {})
+      );
+    }
+    if (normalizedPhone) {
+      cgPromises.push(
+        getDocs(query(collectionGroup(db, 'authorizations'), where('phone', '==', normalizedPhone)))
+          .then((snap) => snap.docs.forEach((d) => collectAuthDoc(d)))
+          .catch(() => {})
+      );
+    }
+
+    await Promise.all(cgPromises);
+
+    // 2. Process all discovered authorization docs
+    for (const authEntry of matchedAuthDocs) {
+      const authData = authEntry.data;
       const rId = authData.restaurantId;
-      if (!rId) continue;
+      const statusNorm = normalizeMembershipStatus(authData.status, authData.accountStatus);
+
+      if (statusNorm === 'SUSPENDED') {
+        suspendedRestaurantIds.push(rId);
+        continue;
+      }
 
       try {
         const userMemberRef = doc(db, 'restaurants', rId, 'users', user.uid);
-        const existingMemberSnap = await getDoc(userMemberRef);
-        const existingMemberData = existingMemberSnap.exists()
-          ? (existingMemberSnap.data() as RestaurantUser)
-          : null;
+        let existingMemberData: RestaurantUser | null = null;
+        try {
+          const existingMemberSnap = await getDoc(userMemberRef);
+          if (existingMemberSnap.exists()) {
+            existingMemberData = existingMemberSnap.data() as RestaurantUser;
+          }
+        } catch {
+          existingMemberData = null;
+        }
+
+        // If the member's subcollection doc explicitly suspended them, respect suspension
+        if (existingMemberData && !isMembershipActiveForAccess(existingMemberData)) {
+          suspendedRestaurantIds.push(rId);
+          continue;
+        }
 
         const freshest = pickFreshestName([
           { name: existingMemberData?.name, updatedAt: existingMemberData?.nameUpdatedAt },
@@ -3225,27 +3811,38 @@ export async function syncUserAuthorizations(user: {
 
         const batch = writeBatch(db);
 
-        if (existingMemberSnap.exists()) {
-          const memberUpdates: Partial<RestaurantUser> = {};
-          if (freshest.name && freshest.name !== existingMemberData?.name) {
+        if (existingMemberData) {
+          const memberUpdates: Partial<RestaurantUser> = {
+            lastLoginAt: now,
+          };
+          if (freshest.name && freshest.name !== existingMemberData.name) {
             memberUpdates.name = freshest.name;
           }
-          if (freshest.nameUpdatedAt && freshest.nameUpdatedAt !== existingMemberData?.nameUpdatedAt) {
+          if (freshest.nameUpdatedAt && freshest.nameUpdatedAt !== existingMemberData.nameUpdatedAt) {
             memberUpdates.nameUpdatedAt = freshest.nameUpdatedAt;
           }
-          if (existingMemberData?.authorizationId !== d.id) {
-            memberUpdates.authorizationId = d.id;
+          if (existingMemberData.authorizationId !== authEntry.id) {
+            memberUpdates.authorizationId = authEntry.id;
           }
-          if (Object.keys(memberUpdates).length > 0) {
-            batch.update(userMemberRef, memberUpdates);
+          if (normalizedEmail && !existingMemberData.email) {
+            memberUpdates.email = normalizedEmail;
           }
+          if (normalizedPhone && !existingMemberData.phone) {
+            memberUpdates.phone = normalizedPhone;
+          }
+          if (existingMemberData.status !== 'ACTIVE' && existingMemberData.status !== 'active') {
+            memberUpdates.status = 'ACTIVE';
+          }
+          batch.update(userMemberRef, memberUpdates);
         } else {
           const newMember: RestaurantUser = {
             uid: user.uid,
             name: freshest.name || authData.fullName || user.displayName || 'Staff Member',
             ...(freshest.nameUpdatedAt ? { nameUpdatedAt: freshest.nameUpdatedAt } : {}),
-            email: normalizedEmail,
+            ...(normalizedEmail || authData.email ? { email: normalizedEmail || authData.email } : {}),
+            ...(normalizedPhone || authData.phone ? { phone: normalizedPhone || authData.phone } : {}),
             role: authData.role,
+            ...(authData.permissions ? { permissions: authData.permissions } : {}),
             departmentId: authData.departmentId || null,
             departmentName: authData.departmentName || null,
             restaurantId: rId,
@@ -3254,13 +3851,19 @@ export async function syncUserAuthorizations(user: {
             authorizedByUid: authData.authorizedByUid,
             authorizedByName: authData.authorizedByName,
             authorizedAt: authData.authorizedAt,
-            authorizationId: d.id,
+            authorizationId: authEntry.id,
+            lastLoginAt: now,
             createdAt: now,
           };
           batch.set(userMemberRef, newMember);
         }
 
-        const authUpdates: Partial<StaffAuthorization> = {};
+        const authUpdates: Partial<StaffAuthorization> = {
+          lastLoginAt: now,
+        };
+        if (authData.status !== 'ACTIVE') {
+          authUpdates.status = 'ACTIVE';
+        }
         if (authData.attachedUid !== user.uid) {
           authUpdates.attachedUid = user.uid;
         }
@@ -3268,11 +3871,8 @@ export async function syncUserAuthorizations(user: {
           authUpdates.fullName = freshest.name;
           authUpdates.nameUpdatedAt = freshest.nameUpdatedAt;
         }
-        if (Object.keys(authUpdates).length > 0) {
-          batch.update(d.ref, authUpdates);
-        }
+        batch.update(authEntry.ref, authUpdates);
 
-        // Add to user's root profile restaurantIds
         batch.set(
           rootUserRef,
           {
@@ -3283,106 +3883,416 @@ export async function syncUserAuthorizations(user: {
 
         await batch.commit();
         activatedRestaurantIds.push(rId);
-        console.log(`[Staff Sync] Linked active authorization for ${normalizedEmail} in restaurant ${rId}`);
       } catch (authLinkErr) {
-        console.error(`[Staff Sync] Error linking authorization ${d.id}:`, authLinkErr);
+        console.error(`[Staff Sync] Error linking authorization ${authEntry.id} in ${rId}:`, authLinkErr);
       }
     }
 
-    // 2. Sync from any legacy invitations (migrate to active)
-    const invQuery = query(
-      collectionGroup(db, 'invitations'),
-      where('email', '==', normalizedEmail),
-      where('status', 'in', ['PENDING', 'ACCEPTED'])
-    );
-    const invSnap = await getDocs(invQuery);
+    // 3. Sync from any legacy invitations (by email or phone)
+    const invQueries: Array<Promise<any>> = [];
+    if (normalizedEmail) {
+      invQueries.push(
+        getDocs(query(collectionGroup(db, 'invitations'), where('email', '==', normalizedEmail))).catch(() => null)
+      );
+    }
+    if (normalizedPhone) {
+      invQueries.push(
+        getDocs(query(collectionGroup(db, 'invitations'), where('phone', '==', normalizedPhone))).catch(() => null)
+      );
+    }
+    const invSnaps = await Promise.all(invQueries);
+    for (const invSnap of invSnaps) {
+      if (!invSnap) continue;
+      for (const d of invSnap.docs) {
+        const inv = d.data() as StaffInvitation;
+        const rId = inv.restaurantId;
+        if (!rId || activatedRestaurantIds.includes(rId) || suspendedRestaurantIds.includes(rId)) continue;
+        if (inv.status !== 'PENDING' && inv.status !== 'ACCEPTED') continue;
 
-    for (const d of invSnap.docs) {
-      const inv = d.data() as StaffInvitation;
-      const rId = inv.restaurantId;
-      if (!rId || activatedRestaurantIds.includes(rId)) continue;
+        try {
+          const userMemberRef = doc(db, 'restaurants', rId, 'users', user.uid);
+          const existingMemberSnap = await getDoc(userMemberRef).catch(() => null);
+          const existingMemberData =
+            existingMemberSnap && existingMemberSnap.exists()
+              ? (existingMemberSnap.data() as RestaurantUser)
+              : null;
 
-      try {
-        const userMemberRef = doc(db, 'restaurants', rId, 'users', user.uid);
-        const existingMemberSnap = await getDoc(userMemberRef);
-        const existingMemberData = existingMemberSnap.exists()
-          ? (existingMemberSnap.data() as RestaurantUser)
-          : null;
-
-        const freshest = pickFreshestName([
-          { name: existingMemberData?.name, updatedAt: existingMemberData?.nameUpdatedAt },
-          { name: rootUserData?.name, updatedAt: rootUserData?.nameUpdatedAt },
-          { name: user.displayName, updatedAt: undefined },
-          { name: inv.fullName, updatedAt: undefined },
-        ]);
-
-        const batch = writeBatch(db);
-
-        if (existingMemberSnap.exists()) {
-          const memberUpdates: Partial<RestaurantUser> = {};
-          if (freshest.name && freshest.name !== existingMemberData?.name) {
-            memberUpdates.name = freshest.name;
+          if (existingMemberData && !isMembershipActiveForAccess(existingMemberData)) {
+            suspendedRestaurantIds.push(rId);
+            continue;
           }
-          if (freshest.nameUpdatedAt && freshest.nameUpdatedAt !== existingMemberData?.nameUpdatedAt) {
-            memberUpdates.nameUpdatedAt = freshest.nameUpdatedAt;
+
+          const freshest = pickFreshestName([
+            { name: existingMemberData?.name, updatedAt: existingMemberData?.nameUpdatedAt },
+            { name: rootUserData?.name, updatedAt: rootUserData?.nameUpdatedAt },
+            { name: user.displayName, updatedAt: undefined },
+            { name: inv.fullName, updatedAt: undefined },
+          ]);
+
+          const batch = writeBatch(db);
+          if (existingMemberData) {
+            batch.update(userMemberRef, {
+              lastLoginAt: now,
+              ...(freshest.name && freshest.name !== existingMemberData.name ? { name: freshest.name } : {}),
+            });
+          } else {
+            const newMember: RestaurantUser = {
+              uid: user.uid,
+              name: freshest.name || user.displayName || inv.fullName || 'Staff Member',
+              ...(freshest.nameUpdatedAt ? { nameUpdatedAt: freshest.nameUpdatedAt } : {}),
+              ...(normalizedEmail ? { email: normalizedEmail } : {}),
+              ...(normalizedPhone ? { phone: normalizedPhone } : {}),
+              role: inv.requestedRole,
+              ...(inv.permissions ? { permissions: inv.permissions } : {}),
+              departmentId: inv.departmentId || null,
+              departmentName: inv.departmentName || null,
+              restaurantId: rId,
+              status: 'ACTIVE',
+              accountStatus: 'ACTIVE',
+              authorizedByUid: inv.invitedByUid,
+              authorizedByName: inv.invitedByName,
+              authorizedAt: inv.invitedAt,
+              lastLoginAt: now,
+              createdAt: now,
+            };
+            batch.set(userMemberRef, newMember);
           }
-          if (Object.keys(memberUpdates).length > 0) {
-            batch.update(userMemberRef, memberUpdates);
-          }
-        } else {
-          const newMember: RestaurantUser = {
-            uid: user.uid,
-            name: freshest.name || user.displayName || inv.fullName || 'Staff Member',
-            ...(freshest.nameUpdatedAt ? { nameUpdatedAt: freshest.nameUpdatedAt } : {}),
-            email: normalizedEmail,
-            role: inv.requestedRole,
-            departmentId: inv.departmentId || null,
-            departmentName: inv.departmentName || null,
-            restaurantId: rId,
-            status: 'ACTIVE',
-            accountStatus: 'ACTIVE',
-            authorizedByUid: inv.invitedByUid,
-            authorizedByName: inv.invitedByName,
-            authorizedAt: inv.invitedAt,
-            createdAt: now,
-          };
-          batch.set(userMemberRef, newMember);
+
+          batch.update(d.ref, {
+            status: 'ACCEPTED',
+            acceptedAt: now,
+            acceptedByUid: user.uid,
+          });
+
+          batch.set(rootUserRef, { restaurantIds: arrayUnion(rId) }, { merge: true });
+          await batch.commit();
+          activatedRestaurantIds.push(rId);
+        } catch (legacyErr) {
+          console.error('[Legacy Invitation Sync] Error:', legacyErr);
         }
-
-        batch.update(d.ref, {
-          status: 'ACCEPTED',
-          acceptedAt: now,
-          acceptedByUid: user.uid,
-        });
-
-        batch.set(
-          rootUserRef,
-          {
-            restaurantIds: arrayUnion(rId),
-          },
-          { merge: true }
-        );
-
-        await batch.commit();
-        activatedRestaurantIds.push(rId);
-      } catch (legacyErr) {
-        console.error(`[Legacy Invitation Sync] Error:`, legacyErr);
       }
+    }
+
+    // 4. Sync from collectionGroup('users') where uid == user.uid (recovers orphaned member docs without authorization doc)
+    try {
+      const directMemberSnap = await getDocs(
+        query(collectionGroup(db, 'users'), where('uid', '==', user.uid))
+      );
+      for (const mDoc of directMemberSnap.docs) {
+        const mData = mDoc.data() as RestaurantUser;
+        const rId = mData.restaurantId;
+        if (!rId) continue;
+        if (!isMembershipActiveForAccess(mData)) {
+          if (!suspendedRestaurantIds.includes(rId)) suspendedRestaurantIds.push(rId);
+          continue;
+        }
+        if (!activatedRestaurantIds.includes(rId)) {
+          activatedRestaurantIds.push(rId);
+          await setDoc(rootUserRef, { restaurantIds: arrayUnion(rId) }, { merge: true }).catch(() => {});
+        }
+        await updateDoc(mDoc.ref, { lastLoginAt: now }).catch(() => {});
+      }
+    } catch {
+      // Collection group index optional fallback
     }
   } catch (err) {
     console.error('[syncUserAuthorizations] Error syncing authorizations:', err);
   }
 
-  return Array.from(new Set(activatedRestaurantIds));
+  return {
+    activatedRestaurantIds: Array.from(new Set(activatedRestaurantIds)),
+    suspendedRestaurantIds: Array.from(new Set(suspendedRestaurantIds)),
+  };
 }
 
 // Backward-compatible alias for existing call sites
 export async function activatePendingInvitationsForUser(user: {
   uid: string;
   email?: string | null;
+  phone?: string | null;
   displayName?: string | null;
 }): Promise<string[]> {
-  return syncUserAuthorizations(user);
+  const res = await syncUserAuthorizations(user);
+  return res.activatedRestaurantIds;
+}
+
+export interface LegacyMigrationSummary {
+  repairedUsersCount: number;
+  repairedAuthorizationsCount: number;
+  migratedInvitationsCount: number;
+  indexedLinksCount: number;
+  skippedCount: number;
+}
+
+/**
+ * Safe, idempotent migration helper for existing restaurants:
+ * - Normalizes lowercase email & E.164 phone on users/authorizations
+ * - Ensures uid & status fields exist on restaurants/{rid}/users/{uid}
+ * - Links matching users & authorizations (attaching UIDs cleanly without creating duplicates)
+ * - Migrates legacy ACCEPTED/PENDING invitations into authorizations
+ * - Backfills /accountLinks and /accountDirectory entries for fast lookup & multi-restaurant switching
+ * Never deletes or resets user accounts, never alters existing business records, never auto-grants OWNER.
+ */
+export async function migrateLegacyTeamMembersForRestaurant(
+  restaurantId: string,
+  restaurantName: string,
+  ownerUid: string,
+  caller: { uid: string; name: string; role: UserRole }
+): Promise<LegacyMigrationSummary> {
+  const summary: LegacyMigrationSummary = {
+    repairedUsersCount: 0,
+    repairedAuthorizationsCount: 0,
+    migratedInvitationsCount: 0,
+    indexedLinksCount: 0,
+    skippedCount: 0,
+  };
+
+  if (!restaurantId || (caller.role !== 'OWNER' && caller.role !== 'MANAGER')) {
+    return summary;
+  }
+
+  const now = new Date().toISOString();
+  const [usersSnap, authsSnap, invsSnap] = await Promise.all([
+    getDocs(collection(db, 'restaurants', restaurantId, 'users')),
+    getDocs(collection(db, 'restaurants', restaurantId, 'authorizations')),
+    getDocs(collection(db, 'restaurants', restaurantId, 'invitations')),
+  ]);
+
+  const usersByEmail = new Map<string, { id: string; ref: any; data: RestaurantUser }>();
+  const usersByPhone = new Map<string, { id: string; ref: any; data: RestaurantUser }>();
+  const usersByUid = new Map<string, { id: string; ref: any; data: RestaurantUser }>();
+
+  // 1. Repair user docs in restaurants/{rid}/users
+  for (const uDoc of usersSnap.docs) {
+    const raw = uDoc.data() as RestaurantUser;
+    const uid = raw.uid || uDoc.id;
+    const normEmail = normalizeEmailAddress(raw.email);
+    const phoneRes = raw.phone ? normalizePhoneE164Loose(raw.phone) : null;
+    const normPhone = phoneRes?.valid ? phoneRes.e164 : '';
+    const updates: Record<string, any> = {};
+
+    if (raw.uid !== uid) updates.uid = uid;
+    if (raw.restaurantId !== restaurantId) updates.restaurantId = restaurantId;
+    if (raw.email && raw.email !== normEmail) updates.email = normEmail;
+    if (normPhone && raw.phone !== normPhone) updates.phone = normPhone;
+    if (raw.status === 'active') updates.status = 'ACTIVE';
+    if (raw.status === 'inactive') updates.status = 'INACTIVE';
+    if (!raw.accountStatus) {
+      updates.accountStatus =
+        raw.status === 'inactive' || raw.status === 'INACTIVE' || raw.status === 'SUSPENDED'
+          ? 'SUSPENDED'
+          : 'ACTIVE';
+    }
+
+    // Safety check: only restaurant ownerUid may hold OWNER role via migration repair if status missing; never escalate staff
+    if (Object.keys(updates).length > 0) {
+      try {
+        await updateDoc(uDoc.ref, updates);
+        summary.repairedUsersCount += 1;
+      } catch {
+        summary.skippedCount += 1;
+      }
+    }
+
+    const merged: RestaurantUser = { ...raw, ...updates, uid };
+    usersByUid.set(uid, { id: uDoc.id, ref: uDoc.ref, data: merged });
+    if (normEmail) usersByEmail.set(normEmail, { id: uDoc.id, ref: uDoc.ref, data: merged });
+    if (normPhone) usersByPhone.set(normPhone, { id: uDoc.id, ref: uDoc.ref, data: merged });
+
+    await upsertAccountDirectoryEntries({
+      uid,
+      displayName: merged.name,
+      email: normEmail || null,
+      phone: normPhone || null,
+      restaurantCount: 1,
+    });
+  }
+
+  // 2. Repair authorizations and backfill /accountLinks
+  const knownAuthEmails = new Set<string>();
+  const knownAuthPhones = new Set<string>();
+  const knownAuthUids = new Set<string>();
+
+  for (const aDoc of authsSnap.docs) {
+    const raw = aDoc.data() as StaffAuthorization;
+    const normEmail = normalizeEmailAddress(raw.email);
+    const phoneRes = raw.phone ? normalizePhoneE164Loose(raw.phone) : null;
+    const normPhone = phoneRes?.valid ? phoneRes.e164 : '';
+    const matchedUser =
+      (raw.attachedUid ? usersByUid.get(raw.attachedUid) : undefined) ||
+      (raw.targetUid ? usersByUid.get(raw.targetUid) : undefined) ||
+      (normEmail ? usersByEmail.get(normEmail) : undefined) ||
+      (normPhone ? usersByPhone.get(normPhone) : undefined);
+
+    const resolvedUid = raw.attachedUid || raw.targetUid || matchedUser?.data.uid || null;
+    const updates: Record<string, any> = {};
+
+    if (raw.email && raw.email !== normEmail) updates.email = normEmail;
+    if (normPhone && raw.phone !== normPhone) updates.phone = normPhone;
+    if (resolvedUid && !raw.attachedUid) updates.attachedUid = resolvedUid;
+    if (!raw.restaurantName && restaurantName) updates.restaurantName = restaurantName;
+
+    if (Object.keys(updates).length > 0) {
+      try {
+        await updateDoc(aDoc.ref, updates);
+        summary.repairedAuthorizationsCount += 1;
+      } catch {
+        summary.skippedCount += 1;
+      }
+    }
+
+    // Also link authorizationId onto matching user doc if missing
+    if (matchedUser && matchedUser.data.authorizationId !== aDoc.id) {
+      await updateDoc(matchedUser.ref, { authorizationId: aDoc.id }).catch(() => {});
+    }
+
+    if (normEmail) knownAuthEmails.add(normEmail);
+    if (normPhone) knownAuthPhones.add(normPhone);
+    if (resolvedUid) knownAuthUids.add(resolvedUid);
+
+    await syncMemberAccountLinks({
+      restaurantId,
+      authorizationId: aDoc.id,
+      email: normEmail,
+      phone: normPhone,
+      targetUid: resolvedUid,
+      role: raw.role,
+      status: raw.status,
+      accountStatus: raw.accountStatus || 'ACTIVE',
+    });
+    summary.indexedLinksCount += 1;
+  }
+
+  // 3. Ensure every non-owner member in restaurants/{rid}/users who lacks an authorization doc gets a matching one + accountLink
+  for (const [, userEntry] of usersByUid) {
+    const u = userEntry.data;
+    if (u.uid === ownerUid && u.role === 'OWNER') {
+      await syncMemberAccountLinks({
+        restaurantId,
+        authorizationId: u.authorizationId || u.uid,
+        email: u.email,
+        phone: u.phone,
+        targetUid: u.uid,
+        role: 'OWNER',
+        status: 'ACTIVE',
+        accountStatus: 'ACTIVE',
+      });
+      summary.indexedLinksCount += 1;
+      continue;
+    }
+
+    const emailKey = normalizeEmailAddress(u.email);
+    const phoneRes = u.phone ? normalizePhoneE164Loose(u.phone) : null;
+    const normPhone = phoneRes?.valid ? phoneRes.e164 : '';
+    const hasAuth =
+      knownAuthUids.has(u.uid) ||
+      (emailKey && knownAuthEmails.has(emailKey)) ||
+      (normPhone && knownAuthPhones.has(normPhone));
+
+    if (!hasAuth && (caller.role === 'OWNER' || (u.role !== 'OWNER' && u.role !== 'MANAGER'))) {
+      try {
+        const authRef = doc(collection(db, 'restaurants', restaurantId, 'authorizations'));
+        const isActive = isMembershipActiveForAccess(u);
+        const newAuth: StaffAuthorization = {
+          id: authRef.id,
+          restaurantId,
+          restaurantName: restaurantName || 'Restaurant',
+          email: emailKey,
+          ...(normPhone ? { phone: normPhone } : {}),
+          targetUid: u.uid,
+          attachedUid: u.uid,
+          fullName: u.name || 'Staff Member',
+          role: u.role,
+          ...(u.permissions ? { permissions: u.permissions } : {}),
+          departmentId: u.departmentId || null,
+          departmentName: u.departmentName || null,
+          status: isActive ? 'ACTIVE' : 'SUSPENDED',
+          accountStatus: isActive ? 'ACTIVE' : 'SUSPENDED',
+          authorizedByUid: u.authorizedByUid || caller.uid,
+          authorizedByName: u.authorizedByName || caller.name,
+          authorizedAt: u.authorizedAt || u.createdAt || now,
+        };
+        await setDoc(authRef, newAuth);
+        await updateDoc(userEntry.ref, { authorizationId: authRef.id }).catch(() => {});
+        await syncMemberAccountLinks({
+          restaurantId,
+          authorizationId: authRef.id,
+          email: emailKey,
+          phone: normPhone,
+          targetUid: u.uid,
+          role: u.role,
+          status: newAuth.status,
+          accountStatus: newAuth.accountStatus,
+        });
+        summary.repairedAuthorizationsCount += 1;
+        summary.indexedLinksCount += 1;
+      } catch {
+        summary.skippedCount += 1;
+      }
+    }
+  }
+
+  // 4. Migrate legacy PENDING / ACCEPTED invitations missing an authorization record
+  for (const invDoc of invsSnap.docs) {
+    const inv = invDoc.data() as StaffInvitation;
+    if (inv.status !== 'PENDING' && inv.status !== 'ACCEPTED') continue;
+    const normEmail = normalizeEmailAddress(inv.email);
+    const phoneRes = inv.phone ? normalizePhoneE164Loose(inv.phone) : null;
+    const normPhone = phoneRes?.valid ? phoneRes.e164 : '';
+
+    if ((normEmail && knownAuthEmails.has(normEmail)) || (normPhone && knownAuthPhones.has(normPhone))) {
+      continue;
+    }
+
+    if (caller.role !== 'OWNER' && (inv.requestedRole === 'OWNER' || inv.requestedRole === 'MANAGER')) {
+      summary.skippedCount += 1;
+      continue;
+    }
+
+    try {
+      const authRef = doc(db, 'restaurants', restaurantId, 'authorizations', invDoc.id);
+      const authSnap = await getDoc(authRef);
+      if (!authSnap.exists()) {
+        const status: 'ACTIVE' | 'INVITED' = inv.acceptedByUid ? 'ACTIVE' : 'INVITED';
+        const migratedAuth: StaffAuthorization = {
+          id: authRef.id,
+          restaurantId,
+          restaurantName: restaurantName || inv.restaurantName || 'Restaurant',
+          email: normEmail,
+          ...(normPhone ? { phone: normPhone } : {}),
+          ...(inv.acceptedByUid ? { attachedUid: inv.acceptedByUid, targetUid: inv.acceptedByUid } : {}),
+          fullName: inv.fullName || 'Team Member',
+          role: inv.requestedRole,
+          ...(inv.permissions ? { permissions: inv.permissions } : {}),
+          departmentId: inv.departmentId || null,
+          departmentName: inv.departmentName || null,
+          status,
+          accountStatus: 'ACTIVE',
+          authorizedByUid: inv.invitedByUid || caller.uid,
+          authorizedByName: inv.invitedByName || caller.name,
+          authorizedAt: inv.invitedAt || now,
+          invitedAt: inv.invitedAt || now,
+        };
+        await setDoc(authRef, migratedAuth);
+        await syncMemberAccountLinks({
+          restaurantId,
+          authorizationId: authRef.id,
+          email: normEmail,
+          phone: normPhone,
+          targetUid: inv.acceptedByUid || null,
+          role: inv.requestedRole,
+          status,
+          accountStatus: 'ACTIVE',
+        });
+        summary.migratedInvitationsCount += 1;
+        summary.indexedLinksCount += 1;
+      }
+    } catch {
+      summary.skippedCount += 1;
+    }
+  }
+
+  return summary;
 }
 
 // ============================================================================

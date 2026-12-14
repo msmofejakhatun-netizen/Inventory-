@@ -67,26 +67,33 @@ export const WhereDidMoneyGoView: React.FC = () => {
       query(collection(db, 'restaurants', activeRestaurantId, 'purchases'), orderBy('createdAt', 'desc')),
       (snap) => {
         setPurchases(snap.docs.map((d) => d.data() as Purchase));
-      }
+      },
+      (err) => console.error('Failed to subscribe to reconciliation purchases:', err)
     );
 
     const unsubIssues = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'issues'), orderBy('createdAt', 'desc')),
       (snap) => {
         setIssues(snap.docs.map((d) => d.data() as Issue));
-      }
+      },
+      (err) => console.error('Failed to subscribe to reconciliation issues:', err)
     );
 
     const unsubWastage = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'wastage'), orderBy('createdAt', 'desc')),
       (snap) => {
         setWastages(snap.docs.map((d) => d.data() as Wastage));
-      }
+      },
+      (err) => console.error('Failed to subscribe to reconciliation wastage:', err)
     );
 
-    const unsubDepts = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'departments'), (snap) => {
-      setDepartments(snap.docs.map((d) => d.data() as Department));
-    });
+    const unsubDepts = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'departments'),
+      (snap) => {
+        setDepartments(snap.docs.map((d) => d.data() as Department));
+      },
+      (err) => console.error('Failed to subscribe to reconciliation departments:', err)
+    );
 
     return () => {
       unsubItems();

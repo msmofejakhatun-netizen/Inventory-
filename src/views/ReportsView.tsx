@@ -31,26 +31,57 @@ export const ReportsView: React.FC = () => {
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
   useEffect(() => {
+    setIssues([]);
+    setPurchases([]);
+    setWastages([]);
+    setVendors([]);
+    setDepartments([]);
+    setItems([]);
+
     if (!activeRestaurantId) return;
 
-    const unsubIssues = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'issues'), (snap) => {
-      setIssues(snap.docs.map((d) => d.data() as Issue));
-    });
-    const unsubPurchases = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'purchases'), (snap) => {
-      setPurchases(snap.docs.map((d) => d.data() as Purchase));
-    });
-    const unsubWastage = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'wastage'), (snap) => {
-      setWastages(snap.docs.map((d) => d.data() as Wastage));
-    });
-    const unsubVendors = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'vendors'), (snap) => {
-      setVendors(snap.docs.map((d) => d.data() as Vendor));
-    });
-    const unsubDepts = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'departments'), (snap) => {
-      setDepartments(snap.docs.map((d) => d.data() as Department));
-    });
-    const unsubItems = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'items'), (snap) => {
-      setItems(snap.docs.map((d) => d.data() as Item));
-    });
+    const unsubIssues = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'issues'),
+      (snap) => {
+        setIssues(snap.docs.map((d) => d.data() as Issue));
+      },
+      (err) => console.error('Failed to load report issues:', err)
+    );
+    const unsubPurchases = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'purchases'),
+      (snap) => {
+        setPurchases(snap.docs.map((d) => d.data() as Purchase));
+      },
+      (err) => console.error('Failed to load report purchases:', err)
+    );
+    const unsubWastage = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'wastage'),
+      (snap) => {
+        setWastages(snap.docs.map((d) => d.data() as Wastage));
+      },
+      (err) => console.error('Failed to load report wastage:', err)
+    );
+    const unsubVendors = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'vendors'),
+      (snap) => {
+        setVendors(snap.docs.map((d) => d.data() as Vendor));
+      },
+      (err) => console.error('Failed to load report vendors:', err)
+    );
+    const unsubDepts = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'departments'),
+      (snap) => {
+        setDepartments(snap.docs.map((d) => d.data() as Department));
+      },
+      (err) => console.error('Failed to load report departments:', err)
+    );
+    const unsubItems = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'items'),
+      (snap) => {
+        setItems(snap.docs.map((d) => d.data() as Item));
+      },
+      (err) => console.error('Failed to load report items:', err)
+    );
 
     return () => {
       unsubIssues();

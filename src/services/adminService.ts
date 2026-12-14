@@ -1,6 +1,11 @@
 import { auth } from '../firebase/config';
 import type {
+  AdminCancelSubscriptionResponse,
+  AdminDeleteRestaurantResponse,
+  AdminDeletionPreviewResponse,
   AdminOverviewResponse,
+  AdminPurgeRestaurantResponse,
+  AdminRestoreRestaurantResponse,
   ManualPaymentMethod,
   ManualSubscriptionPayment,
 } from '../types';
@@ -39,6 +44,28 @@ export interface TenantHistoryResponse {
   subscription: Record<string, any> | null;
   entitlement: Record<string, any>;
   manualPayments: ManualSubscriptionPayment[];
+}
+
+export interface AdminCancelSubscriptionPayload {
+  tenantId: string;
+  cancelMode: 'IMMEDIATE' | 'END_OF_CYCLE';
+  confirmCancellation: true;
+  reason?: string;
+}
+
+export interface AdminDeleteRestaurantPayload {
+  tenantId: string;
+  confirmRestaurantName: string;
+  reason: string;
+  acknowledgeActiveSubscriptionWarning: boolean;
+  acknowledgeContinuedBillingRisk: boolean;
+}
+
+export interface AdminPurgeRestaurantPayload {
+  tenantId: string;
+  confirmRestaurantName: string;
+  confirmPermanentPurge: true;
+  reason?: string;
 }
 
 export function generateManualActivationIdempotencyKey(): string {
@@ -172,3 +199,123 @@ export async function activateManualSubscription(
 
   return data as ActivateManualSubscriptionResult;
 }
+
+export async function fetchAdminDeletionPreview(
+  tenantId: string
+): Promise<AdminDeletionPreviewResponse> {
+  const headers = await getAdminAuthHeaders();
+  const response = await fetch(
+    `/api/admin/deletion-preview?tenantId=${encodeURIComponent(tenantId)}`,
+    {
+      method: 'GET',
+      headers,
+      cache: 'no-store',
+    }
+  );
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const err = new Error(
+      data?.error || `Failed to inspect restaurant subscription status (${response.status}).`
+    );
+    (err as any).status = response.status;
+    (err as any).code = data?.code;
+    throw err;
+  }
+
+  return data as AdminDeletionPreviewResponse;
+}
+
+export async function cancelTenantSubscriptionAsAdmin(
+  payload: AdminCancelSubscriptionPayload
+): Promise<AdminCancelSubscriptionResponse> {
+  const headers = await getAdminAuthHeaders();
+  const response = await fetch('/api/admin/cancel-subscription', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const err = new Error(
+      data?.error || `Failed to cancel Razorpay subscription (${response.status}).`
+    );
+    (err as any).status = response.status;
+    (err as any).code = data?.code;
+    throw err;
+  }
+
+  return data as AdminCancelSubscriptionResponse;
+}
+
+export async function deleteRestaurantAccountAsAdmin(
+  payload: AdminDeleteRestaurantPayload
+): Promise<AdminDeleteRestaurantResponse> {
+  const headers = await getAdminAuthHeaders();
+  const response = await fetch('/api/admin/delete-restaurant', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const err = new Error(
+      data?.error || `Failed to delete restaurant account (${response.status}).`
+    );
+    (err as any).status = response.status;
+    (err as any).code = data?.code;
+    throw err;
+  }
+
+  return data as AdminDeleteRestaurantResponse;
+}
+
+export async function restoreRestaurantAccountAsAdmin(
+  tenantId: string,
+  reason?: string
+): Promise<AdminRestoreRestaurantResponse> {
+  const headers = await getAdminAuthHeaders();
+  const response = await fetch('/api/admin/restore-restaurant', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ tenantId, reason }),
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const err = new Error(
+      data?.error || `Failed to restore restaurant account (${response.status}).`
+    );
+    (err as any).status = response.status;
+    (err as any).code = data?.code;
+    throw err;
+  }
+
+  return data as AdminRestoreRestaurantResponse;
+}
+
+export async function purgeRestaurantOperationalDataAsAdmin(
+  payload: AdminPurgeRestaurantPayload
+): Promise<AdminPurgeRestaurantResponse> {
+  const headers = await getAdminAuthHeaders();
+  const response = await fetch('/api/admin/purge-restaurant', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const err = new Error(
+      data?.error || `Failed to purge restaurant operational data (${response.status}).`
+    );
+    (err as any).status = response.status;
+    (err as any).code = data?.code;
+    throw err;
+  }
+
+  return data as AdminPurgeRestaurantResponse;
+}
+

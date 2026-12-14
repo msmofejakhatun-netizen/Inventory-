@@ -20,7 +20,19 @@ import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 
 export const EmergencyIssuesView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId, user, userProfile } = useAuth();
+  const {
+    activeRestaurant,
+    activeRestaurantId,
+    user,
+    userProfile,
+    activeRole,
+    activeDepartmentId,
+    activeDepartmentName,
+    hasPermission,
+  } = useAuth();
+
+  const canCreateEmergency = hasPermission('create_emergency_issue');
+  const isDeptScoped = activeRole === 'DEPARTMENT_STAFF' && Boolean(activeDepartmentId);
 
   const [emergencies, setEmergencies] = useState<EmergencyIssue[]>([]);
   const [items, setItems] = useState<Item[]>([]);
@@ -41,23 +53,44 @@ export const EmergencyIssuesView: React.FC = () => {
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
   useEffect(() => {
-    if (!activeRestaurantId) return;
+    setEmergencies([]);
+    setItems([]);
+    setDepartments([]);
+
+    if (!activeRestaurantId) {
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
 
     const unsubEmerg = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'emergencyIssues'), orderBy('createdAt', 'desc'), limit(100)),
       (snap) => {
         setEmergencies(snap.docs.map((d) => d.data() as EmergencyIssue));
         setLoading(false);
+      },
+      (err) => {
+        console.error('Failed to load emergency issues:', err);
+        setLoading(false);
       }
     );
 
-    const unsubItems = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'items'), (snap) => {
-      setItems(snap.docs.map((d) => d.data() as Item));
-    });
+    const unsubItems = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'items'),
+      (snap) => {
+        setItems(snap.docs.map((d) => d.data() as Item));
+      },
+      (err) => console.error('Failed to load emergency issue items:', err)
+    );
 
-    const unsubDepts = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'departments'), (snap) => {
-      setDepartments(snap.docs.map((d) => d.data() as Department));
-    });
+    const unsubDepts = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'departments'),
+      (snap) => {
+        setDepartments(snap.docs.map((d) => d.data() as Department));
+      },
+      (err) => console.error('Failed to load departments:', err)
+    );
 
     return () => {
       unsubEmerg();
@@ -66,13 +99,17 @@ export const EmergencyIssuesView: React.FC = () => {
     };
   }, [activeRestaurantId]);
 
+  const visibleEmergencies = isDeptScoped
+    ? emergencies.filter((e) => e.departmentId === activeDepartmentId)
+    : emergencies;
+
   // Repeated emergency alert check for the last 7 days
   const sevenDaysAgo = new Date();
   sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
   const sevenDaysIso = sevenDaysAgo.toISOString();
 
   const deptCountsLast7Days: { [deptName: string]: number } = {};
-  emergencies
+  visibleEmergencies
     .filter((e) => e.createdAt >= sevenDaysIso)
     .forEach((e) => {
       deptCountsLast7Days[e.departmentName] = (deptCountsLast7Days[e.departmentName] || 0) + 1;
@@ -81,7 +118,8 @@ export const EmergencyIssuesView: React.FC = () => {
   const repeatedAlerts = Object.entries(deptCountsLast7Days).filter(([_, count]) => count >= 3);
 
   const openEmergencyModal = () => {
-    setSelectedDeptId(departments[0]?.id || '');
+    if (!canCreateEmergency) return;
+    setSelectedDeptId(isDeptScoped && activeDepartmentId ? activeDepartmentId : departments[0]?.id || '');
     setSelectedItemId(items[0]?.id || '');
     setQuantity(1);
     setReason('Unexpected rush');
@@ -212,13 +250,15 @@ export const EmergencyIssuesView: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            id="emergency-issue-btn"
-            onClick={openEmergencyModal}
-            className="flex items-center gap-1.5 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
-          >
-            <AlertTriangle className="w-4 h-4" /> Record Emergency Requisition
-          </button>
+          {canCreateEmergency && (
+            <button
+              id="emergency-issue-btn"
+              onClick={openEmergencyModal}
+              className="flex items-center gap-1.5 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
+            >
+              <AlertTriangle className="w-4 h-4" /> Record Emergency Requisition
+            </button>
+          )}
           <button
             onClick={handleExportCsv}
             className="flex items-center gap-1 px-3 py-2 border border-stone-200 hover:bg-stone-50 text-stone-700 rounded-lg text-xs font-semibold"
@@ -280,15 +320,17 @@ export const EmergencyIssuesView: React.FC = () => {
                     Loading emergency logs...
                   </td>
                 </tr>
-              ) : emergencies.length === 0 ? (
+              ) : visibleEmergencies.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-12 text-center text-stone-400">
                     <CheckCircle className="w-8 h-8 text-emerald-500 mx-auto mb-1.5 opacity-50" />
-                    No emergency requisitions recorded. Kitchen is well planned!
+                    {isDeptScoped && activeDepartmentName
+                      ? `No emergency requisitions recorded for ${activeDepartmentName}.`
+                      : 'No emergency requisitions recorded. Kitchen is well planned!'}
                   </td>
                 </tr>
               ) : (
-                emergencies.map((e) => (
+                visibleEmergencies.map((e) => (
                   <tr key={e.id} className="hover:bg-stone-50/60 transition-colors">
                     <td className="py-3 px-4 text-stone-500 font-mono text-[11px]">
                       {new Date(e.createdAt).toLocaleString([], {
@@ -345,15 +387,18 @@ export const EmergencyIssuesView: React.FC = () => {
               </label>
               <select
                 required
-                value={selectedDeptId}
+                value={isDeptScoped && activeDepartmentId ? activeDepartmentId : selectedDeptId}
+                disabled={isDeptScoped}
                 onChange={(e) => setSelectedDeptId(e.target.value)}
-                className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg bg-white"
+                className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg bg-white disabled:bg-stone-100 disabled:text-stone-600"
               >
-                {departments.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}
-                  </option>
-                ))}
+                {departments
+                  .filter((d) => !isDeptScoped || d.id === activeDepartmentId)
+                  .map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
               </select>
             </div>
             <div>

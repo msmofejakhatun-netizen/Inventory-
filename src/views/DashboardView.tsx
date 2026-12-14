@@ -49,7 +49,24 @@ interface DashboardViewProps {
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
-  const { activeRestaurant, activeRestaurantId, user } = useAuth();
+  const {
+    activeRestaurant,
+    activeRestaurantId,
+    user,
+    activeRole,
+    activeDepartmentId,
+    activeDepartmentName,
+    hasPermission,
+  } = useAuth();
+
+  const canSeeVendors = hasPermission('view_vendors') || hasPermission('view_vendor_payments');
+  const canSeePurchases =
+    hasPermission('view_purchases') || hasPermission('view_bills') || hasPermission('view_financials');
+  const canSeeFinancials = hasPermission('view_financials') || activeRole === 'OWNER' || activeRole === 'MANAGER';
+  const canSeeWastage = hasPermission('manage_wastage') || hasPermission('view_reports') || canSeeFinancials;
+  const canSeeStockCounts = hasPermission('adjust_stock') || hasPermission('view_reports');
+  const canUseAi = hasPermission('use_ai_assistant');
+  const isDeptScoped = activeRole === 'DEPARTMENT_STAFF' && Boolean(activeDepartmentId);
 
   const [items, setItems] = useState<Item[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
@@ -69,7 +86,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
   // Health Score Modal
   const [isHealthModalOpen, setIsHealthModalOpen] = useState(false);
 
-  // Real-time Firestore Listeners (strictly scoped to the currently selected restaurant/tenant)
+  // Real-time Firestore Listeners (strictly scoped to the currently selected restaurant/tenant & role permissions)
   useEffect(() => {
     // Clear previous tenant state immediately to guarantee zero cross-tenant or stale-cache leakage
     setItems([]);
@@ -97,21 +114,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
       (err) => console.error('Failed to subscribe to dashboard items:', err)
     );
 
-    const unsubVendors = onSnapshot(
-      collection(db, 'restaurants', activeRestaurantId, 'vendors'),
-      (snap) => {
-        setVendors(snap.docs.map((d) => ({ ...(d.data() as Vendor), id: d.id })));
-      },
-      (err) => console.error('Failed to subscribe to dashboard vendors:', err)
-    );
+    let unsubVendors = () => {};
+    if (canSeeVendors || canSeeFinancials) {
+      unsubVendors = onSnapshot(
+        collection(db, 'restaurants', activeRestaurantId, 'vendors'),
+        (snap) => {
+          setVendors(snap.docs.map((d) => ({ ...(d.data() as Vendor), id: d.id })));
+        },
+        (err) => console.error('Failed to subscribe to dashboard vendors:', err)
+      );
+    }
 
-    const unsubPurchases = onSnapshot(
-      query(collection(db, 'restaurants', activeRestaurantId, 'purchases'), orderBy('createdAt', 'desc'), limit(50)),
-      (snap) => {
-        setPurchases(snap.docs.map((d) => ({ ...(d.data() as Purchase), id: d.id })));
-      },
-      (err) => console.error('Failed to subscribe to dashboard purchases:', err)
-    );
+    let unsubPurchases = () => {};
+    if (canSeePurchases) {
+      unsubPurchases = onSnapshot(
+        query(collection(db, 'restaurants', activeRestaurantId, 'purchases'), orderBy('createdAt', 'desc'), limit(50)),
+        (snap) => {
+          setPurchases(snap.docs.map((d) => ({ ...(d.data() as Purchase), id: d.id })));
+        },
+        (err) => console.error('Failed to subscribe to dashboard purchases:', err)
+      );
+    }
 
     const unsubIssues = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'issues'), orderBy('createdAt', 'desc'), limit(100)),
@@ -129,13 +152,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
       (err) => console.error('Failed to subscribe to dashboard emergency issues:', err)
     );
 
-    const unsubWastage = onSnapshot(
-      query(collection(db, 'restaurants', activeRestaurantId, 'wastage'), orderBy('createdAt', 'desc'), limit(50)),
-      (snap) => {
-        setWastages(snap.docs.map((d) => ({ ...(d.data() as Wastage), id: d.id })));
-      },
-      (err) => console.error('Failed to subscribe to dashboard wastage:', err)
-    );
+    let unsubWastage = () => {};
+    if (canSeeWastage) {
+      unsubWastage = onSnapshot(
+        query(collection(db, 'restaurants', activeRestaurantId, 'wastage'), orderBy('createdAt', 'desc'), limit(50)),
+        (snap) => {
+          setWastages(snap.docs.map((d) => ({ ...(d.data() as Wastage), id: d.id })));
+        },
+        (err) => console.error('Failed to subscribe to dashboard wastage:', err)
+      );
+    }
 
     const unsubTxns = onSnapshot(
       query(collection(db, 'restaurants', activeRestaurantId, 'stockTransactions'), orderBy('createdAt', 'desc'), limit(10)),
@@ -157,13 +183,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
       (err) => console.error('Failed to subscribe to dashboard notifications:', err)
     );
 
-    const unsubStockCounts = onSnapshot(
-      query(collection(db, 'restaurants', activeRestaurantId, 'stockCounts'), orderBy('createdAt', 'desc'), limit(100)),
-      (snap) => {
-        setStockCounts(snap.docs.map((d) => ({ ...(d.data() as StockCount), id: d.id })));
-      },
-      (err) => console.error('Failed to subscribe to dashboard stock counts:', err)
-    );
+    let unsubStockCounts = () => {};
+    if (canSeeStockCounts) {
+      unsubStockCounts = onSnapshot(
+        query(collection(db, 'restaurants', activeRestaurantId, 'stockCounts'), orderBy('createdAt', 'desc'), limit(100)),
+        (snap) => {
+          setStockCounts(snap.docs.map((d) => ({ ...(d.data() as StockCount), id: d.id })));
+        },
+        (err) => console.error('Failed to subscribe to dashboard stock counts:', err)
+      );
+    }
 
     return () => {
       unsubItems();
@@ -176,17 +205,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
       unsubNotifs();
       unsubStockCounts();
     };
-  }, [activeRestaurantId]);
+  }, [activeRestaurantId, canSeeVendors, canSeePurchases, canSeeFinancials, canSeeWastage, canSeeStockCounts]);
 
   // Pure mathematical calculations on real tenant data
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
-  // Active inventory items strictly belonging to the currently selected restaurant/tenant
+  // Active inventory items strictly belonging to the currently selected restaurant/tenant (and department if scoped)
   const activeItems = items.filter((item) => {
     const isActive = String(item.status ?? 'active').trim().toLowerCase() !== 'inactive';
     const matchesTenant = !activeRestaurantId || !item.restaurantId || item.restaurantId === activeRestaurantId;
-    return isActive && matchesTenant;
+    const matchesDept = !isDeptScoped || !item.departmentId || item.departmentId === activeDepartmentId;
+    return isActive && matchesTenant && matchesDept;
   });
+
+  const scopedIssues = isDeptScoped
+    ? issues.filter((i) => i.departmentId === activeDepartmentId)
+    : issues;
+
+  const scopedEmergencies = isDeptScoped
+    ? emergencyIssues.filter((e) => e.departmentId === activeDepartmentId)
+    : emergencyIssues;
 
   // Total Current Stock Value = Sum of (Available Stock Quantity × Current Item Rate)
   const totalStockValue = calculateTotalInventoryValue(activeItems, activeRestaurantId);
@@ -194,7 +232,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
   // Cash blocked calculation based on consumption history & Current Item Rate valuation
   let totalCashBlocked = 0;
   activeItems.forEach((item) => {
-    const { avgDailyQty } = calculateAverageDailyConsumption(issues, item.id, 14);
+    const { avgDailyQty } = calculateAverageDailyConsumption(scopedIssues, item.id, 14);
     const { excessValue } = calculateExcessStock(item, avgDailyQty);
     totalCashBlocked += excessValue;
   });
@@ -210,7 +248,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
   const totalVendorDue = vendors.reduce((sum, v) => sum + (Number(v.currentDue) || 0), 0);
 
   // Total Department Consumption Value
-  const totalIssuesValue = issues.reduce((sum, i) => sum + (Number(i.value) || 0), 0);
+  const totalIssuesValue = scopedIssues.reduce((sum, i) => sum + (Number(i.value) || 0), 0);
 
   // Price Hike Alerts Count
   const priceHikeAlertsCount = notifications.filter((n) => n.type === 'PRICE_HIKE' && !n.isRead).length;
@@ -219,7 +257,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
   const sevenDaysAgo = new Date();
   sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
   const sevenDaysIso = sevenDaysAgo.toISOString();
-  const emergencyIssues7Days = emergencyIssues.filter((e) => e.createdAt >= sevenDaysIso);
+  const emergencyIssues7Days = scopedEmergencies.filter((e) => e.createdAt >= sevenDaysIso);
 
   // Wastage 30 Days
   const thirtyDaysAgo = new Date();
@@ -322,194 +360,242 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
       {/* Top Banner / Welcome */}
       <div className="bg-white rounded-xl border border-stone-200 p-6 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-2xs">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <h1 className="text-xl font-bold text-stone-900 tracking-tight">
-              Boss Dashboard
+              {activeRole === 'OWNER'
+                ? 'Boss Dashboard'
+                : isDeptScoped && activeDepartmentName
+                ? `${activeDepartmentName} Workspace`
+                : 'Operations Dashboard'}
             </h1>
             <Badge variant="neutral" size="sm">
-              Live Store Sync
+              {loading ? 'Syncing...' : 'Live Store Sync'}
             </Badge>
           </div>
           <p className="text-xs text-stone-500 mt-1">
-            Real-time financial stock control, procurement safeguards, and raw material audits.
+            {isDeptScoped && activeDepartmentName
+              ? `Scoped to ${activeDepartmentName} • View stock availability, kitchen issues, and emergency requisitions.`
+              : 'Real-time financial stock control, procurement safeguards, and raw material audits.'}
           </p>
         </div>
 
-        {/* Quick Actions */}
+        {/* Quick Actions (permission-gated) */}
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            id="quick-inward-btn"
-            onClick={() => onNavigate('purchases')}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5" /> Inward Purchase
-          </button>
-          <button
-            id="quick-issue-btn"
-            onClick={() => onNavigate('issues')}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-stone-800 hover:bg-stone-900 text-white rounded-lg text-xs font-semibold transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5" /> Issue Stock
-          </button>
-          <button
-            id="quick-emergency-btn"
-            onClick={() => onNavigate('emergency_issues')}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 rounded-lg text-xs font-semibold transition-colors"
-          >
-            <AlertTriangle className="w-3.5 h-3.5" /> Emergency Requisition
-          </button>
+          {hasPermission('create_inward') && (
+            <button
+              id="quick-inward-btn"
+              onClick={() => onNavigate('purchases')}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" /> Inward Purchase
+            </button>
+          )}
+          {(hasPermission('issue_stock') || hasPermission('view_issues')) && (
+            <button
+              id="quick-issue-btn"
+              onClick={() => onNavigate('issues')}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-stone-800 hover:bg-stone-900 text-white rounded-lg text-xs font-semibold transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" /> {hasPermission('issue_stock') ? 'Issue Stock' : 'View Kitchen Issues'}
+            </button>
+          )}
+          {hasPermission('create_emergency_issue') && (
+            <button
+              id="quick-emergency-btn"
+              onClick={() => onNavigate('emergency_issues')}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 rounded-lg text-xs font-semibold transition-colors"
+            >
+              <AlertTriangle className="w-3.5 h-3.5" /> Emergency Requisition
+            </button>
+          )}
         </div>
       </div>
 
-      {/* AI Daily Brief Card */}
-      <div className="bg-gradient-to-r from-stone-900 to-stone-950 text-white rounded-xl p-5 border border-stone-800 shadow-sm">
-        <div className="flex items-center justify-between border-b border-stone-800 pb-3 mb-3">
-          <div className="flex items-center gap-2">
-            <div className="p-1.5 rounded-lg bg-amber-500 text-stone-950">
-              <Sparkles className="w-4 h-4" />
+      {/* AI Daily Brief Card (Permission-gated) */}
+      {canUseAi && (
+        <div className="bg-gradient-to-r from-stone-900 to-stone-950 text-white rounded-xl p-5 border border-stone-800 shadow-sm">
+          <div className="flex items-center justify-between border-b border-stone-800 pb-3 mb-3">
+            <div className="flex items-center gap-2">
+              <div className="p-1.5 rounded-lg bg-amber-500 text-stone-950">
+                <Sparkles className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-xs font-bold uppercase tracking-wider text-amber-400">
+                  AI Store Briefing
+                </h2>
+                <p className="text-[11px] text-stone-400">
+                  Ground-truth operational briefing based on real Firebase transactions
+                </p>
+              </div>
             </div>
-            <div>
-              <h2 className="text-xs font-bold uppercase tracking-wider text-amber-400">
-                AI Store Briefing
-              </h2>
-              <p className="text-[11px] text-stone-400">
-                Ground-truth operational briefing based on real Firebase transactions
-              </p>
-            </div>
-          </div>
-          <button
-            id="refresh-ai-brief-btn"
-            onClick={fetchAiDailyBrief}
-            disabled={loadingBrief}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-stone-800 hover:bg-stone-700 text-[11px] text-stone-200 font-medium transition-colors disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3 h-3 ${loadingBrief ? 'animate-spin' : ''}`} />
-            <span>{dailyBrief ? 'Regenerate Brief' : 'Generate Morning Brief'}</span>
-          </button>
-        </div>
-
-        {dailyBrief ? (
-          <div className="text-xs text-stone-200 whitespace-pre-line leading-relaxed font-mono bg-stone-950/60 p-3.5 rounded-lg border border-stone-800/80">
-            {dailyBrief}
-          </div>
-        ) : (
-          <div className="text-xs text-stone-400 py-1 flex items-center justify-between">
-            <span>
-              Click "Generate Morning Brief" to analyze store value, excess stock, vendor dues, and price hikes via AI.
-            </span>
             <button
+              id="refresh-ai-brief-btn"
               onClick={fetchAiDailyBrief}
-              className="text-amber-400 hover:text-amber-300 font-semibold underline text-xs ml-2"
+              disabled={loadingBrief}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-stone-800 hover:bg-stone-700 text-[11px] text-stone-200 font-medium transition-colors disabled:opacity-50"
             >
-              Analyze Now →
+              <RefreshCw className={`w-3 h-3 ${loadingBrief ? 'animate-spin' : ''}`} />
+              <span>{dailyBrief ? 'Regenerate Brief' : 'Generate Morning Brief'}</span>
             </button>
           </div>
-        )}
-      </div>
 
-      {/* Primary KPI Grid (All values derived from real DB) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatCard
-          id="stat-stock-value"
-          title="Total Current Stock Value"
-          value={`${currencySymbol}${totalStockValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}
-          subtitle={`Valuation based on Current Item Rate • ${activeItems.length} active items`}
-          icon={Boxes}
-          colorClass="bg-blue-50 text-blue-700 border-blue-200"
-          onClick={() => onNavigate('stock')}
-        />
+          {dailyBrief ? (
+            <div className="text-xs text-stone-200 whitespace-pre-line leading-relaxed font-mono bg-stone-950/60 p-3.5 rounded-lg border border-stone-800/80">
+              {dailyBrief}
+            </div>
+          ) : (
+            <div className="text-xs text-stone-400 py-1 flex items-center justify-between">
+              <span>
+                Click &quot;Generate Morning Brief&quot; to analyze store value, excess stock, vendor dues, and price hikes via AI.
+              </span>
+              <button
+                onClick={fetchAiDailyBrief}
+                className="text-amber-400 hover:text-amber-300 font-semibold underline text-xs ml-2"
+              >
+                Analyze Now →
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
-        <StatCard
-          id="stat-cash-blocked"
-          title="Cash Blocked in Stock"
-          value={`${currencySymbol}${totalCashBlocked.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}
-          subtitle={
-            totalStockValue > 0
-              ? `${((totalCashBlocked / totalStockValue) * 100).toFixed(1)}% of total inventory`
-              : 'Excess beyond target days'
-          }
-          icon={Lock}
-          colorClass="bg-amber-50 text-amber-700 border-amber-200"
-          onClick={() => onNavigate('stock')}
-        />
+      {/* Primary KPI Grid (All values derived from real DB; financial metrics gated by role/permission) */}
+      {canSeeFinancials ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <StatCard
+            id="stat-stock-value"
+            title="Total Current Stock Value"
+            value={`${currencySymbol}${totalStockValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}
+            subtitle={`Valuation based on Current Item Rate • ${activeItems.length} active items`}
+            icon={Boxes}
+            colorClass="bg-blue-50 text-blue-700 border-blue-200"
+            onClick={() => hasPermission('view_inventory') && onNavigate('stock')}
+          />
 
-        <StatCard
-          id="stat-vendor-due"
-          title="Total Vendor Due"
-          value={`${currencySymbol}${totalVendorDue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}
-          subtitle={`Across ${vendors.length} registered vendors`}
-          icon={Building2}
-          colorClass="bg-rose-50 text-rose-700 border-rose-200"
-          onClick={() => onNavigate('vendor_payments')}
-        />
+          <StatCard
+            id="stat-cash-blocked"
+            title="Cash Blocked in Stock"
+            value={`${currencySymbol}${totalCashBlocked.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}
+            subtitle={
+              totalStockValue > 0
+                ? `${((totalCashBlocked / totalStockValue) * 100).toFixed(1)}% of total inventory`
+                : 'Excess beyond target days'
+            }
+            icon={Lock}
+            colorClass="bg-amber-50 text-amber-700 border-amber-200"
+            onClick={() => hasPermission('view_inventory') && onNavigate('stock')}
+          />
 
-        <StatCard
-          id="stat-store-health"
-          title="Store Health Score"
-          value={`${healthBreakdown.score} / 100`}
-          subtitle="Click for score breakdown"
-          icon={Activity}
-          colorClass={
-            healthBreakdown.score >= 80
-              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-              : healthBreakdown.score >= 60
-              ? 'bg-amber-50 text-amber-700 border-amber-200'
-              : 'bg-rose-50 text-rose-700 border-rose-200'
-          }
-          onClick={() => setIsHealthModalOpen(true)}
-        />
-      </div>
+          <StatCard
+            id="stat-vendor-due"
+            title="Total Vendor Due"
+            value={`${currencySymbol}${totalVendorDue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}
+            subtitle={`Across ${vendors.length} registered vendors`}
+            icon={Building2}
+            colorClass="bg-rose-50 text-rose-700 border-rose-200"
+            onClick={() => hasPermission('view_vendor_payments') && onNavigate('vendor_payments')}
+          />
 
-      {/* Secondary Metric Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-xl border border-stone-200 p-4 flex items-center justify-between">
-          <div>
-            <p className="text-[11px] font-medium text-stone-500 uppercase">Today's Purchases</p>
-            <p className="text-lg font-bold text-stone-900 mt-1">
-              {currencySymbol}{todayPurchasesTotal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-            </p>
+          <StatCard
+            id="stat-store-health"
+            title="Store Health Score"
+            value={`${healthBreakdown.score} / 100`}
+            subtitle="Click for score breakdown"
+            icon={Activity}
+            colorClass={
+              healthBreakdown.score >= 80
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                : healthBreakdown.score >= 60
+                ? 'bg-amber-50 text-amber-700 border-amber-200'
+                : 'bg-rose-50 text-rose-700 border-rose-200'
+            }
+            onClick={() => setIsHealthModalOpen(true)}
+          />
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <StatCard
+            id="stat-active-skus"
+            title={isDeptScoped && activeDepartmentName ? `${activeDepartmentName} Items` : 'Active Inventory SKUs'}
+            value={String(activeItems.length)}
+            subtitle={`${itemsWithLowStockCount} items at or below minimum stock`}
+            icon={Boxes}
+            colorClass="bg-blue-50 text-blue-700 border-blue-200"
+            onClick={() => hasPermission('view_inventory') && onNavigate('stock')}
+          />
+          <StatCard
+            id="stat-recent-issues"
+            title="Issued Records"
+            value={String(scopedIssues.length)}
+            subtitle={isDeptScoped ? 'Filtered to your department' : 'Store to kitchen issue records'}
+            icon={Activity}
+            colorClass="bg-emerald-50 text-emerald-700 border-emerald-200"
+            onClick={() => (hasPermission('view_issues') || hasPermission('issue_stock')) && onNavigate('issues')}
+          />
+          <StatCard
+            id="stat-emergency-count"
+            title="Emergency Requisitions (7d)"
+            value={String(emergencyIssues7Days.length)}
+            subtitle="Mid-service urgent pullouts"
+            icon={AlertOctagon}
+            colorClass="bg-amber-50 text-amber-700 border-amber-200"
+            onClick={() => hasPermission('create_emergency_issue') && onNavigate('emergency_issues')}
+          />
+        </div>
+      )}
+
+      {/* Secondary Metric Strip (for users with financial or purchase access) */}
+      {(canSeeFinancials || canSeePurchases) && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-white rounded-xl border border-stone-200 p-4 flex items-center justify-between">
+            <div>
+              <p className="text-[11px] font-medium text-stone-500 uppercase">Today&apos;s Purchases</p>
+              <p className="text-lg font-bold text-stone-900 mt-1">
+                {currencySymbol}{todayPurchasesTotal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+              </p>
+            </div>
+            <div className="p-2.5 rounded-lg bg-stone-100 text-stone-600">
+              <ShoppingCart className="w-4 h-4" />
+            </div>
           </div>
-          <div className="p-2.5 rounded-lg bg-stone-100 text-stone-600">
-            <ShoppingCart className="w-4 h-4" />
+
+          <div className="bg-white rounded-xl border border-stone-200 p-4 flex items-center justify-between">
+            <div>
+              <p className="text-[11px] font-medium text-stone-500 uppercase">Price Hike Alerts</p>
+              <p className="text-lg font-bold text-rose-600 mt-1">
+                {priceHikeAlertsCount} active
+              </p>
+            </div>
+            <div className="p-2.5 rounded-lg bg-rose-50 text-rose-600">
+              <TrendingUp className="w-4 h-4" />
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-stone-200 p-4 flex items-center justify-between">
+            <div>
+              <p className="text-[11px] font-medium text-stone-500 uppercase">Emergency Issues (7d)</p>
+              <p className="text-lg font-bold text-amber-600 mt-1">
+                {emergencyIssues7Days.length} requisitions
+              </p>
+            </div>
+            <div className="p-2.5 rounded-lg bg-amber-50 text-amber-600">
+              <AlertOctagon className="w-4 h-4" />
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-stone-200 p-4 flex items-center justify-between">
+            <div>
+              <p className="text-[11px] font-medium text-stone-500 uppercase">Recommended Purchase</p>
+              <p className="text-lg font-bold text-emerald-600 mt-1">
+                {currencySymbol}{recommendedPurchaseTotal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+              </p>
+            </div>
+            <div className="p-2.5 rounded-lg bg-emerald-50 text-emerald-600">
+              <Boxes className="w-4 h-4" />
+            </div>
           </div>
         </div>
-
-        <div className="bg-white rounded-xl border border-stone-200 p-4 flex items-center justify-between">
-          <div>
-            <p className="text-[11px] font-medium text-stone-500 uppercase">Price Hike Alerts</p>
-            <p className="text-lg font-bold text-rose-600 mt-1">
-              {priceHikeAlertsCount} active
-            </p>
-          </div>
-          <div className="p-2.5 rounded-lg bg-rose-50 text-rose-600">
-            <TrendingUp className="w-4 h-4" />
-          </div>
-        </div>
-
-        <div className="bg-white rounded-xl border border-stone-200 p-4 flex items-center justify-between">
-          <div>
-            <p className="text-[11px] font-medium text-stone-500 uppercase">Emergency Issues (7d)</p>
-            <p className="text-lg font-bold text-amber-600 mt-1">
-              {emergencyIssues7Days.length} requisitions
-            </p>
-          </div>
-          <div className="p-2.5 rounded-lg bg-amber-50 text-amber-600">
-            <AlertOctagon className="w-4 h-4" />
-          </div>
-        </div>
-
-        <div className="bg-white rounded-xl border border-stone-200 p-4 flex items-center justify-between">
-          <div>
-            <p className="text-[11px] font-medium text-stone-500 uppercase">Recommended Purchase</p>
-            <p className="text-lg font-bold text-emerald-600 mt-1">
-              {currencySymbol}{recommendedPurchaseTotal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-            </p>
-          </div>
-          <div className="p-2.5 rounded-lg bg-emerald-50 text-emerald-600">
-            <Boxes className="w-4 h-4" />
-          </div>
-        </div>
-      </div>
+      )}
 
       {/* Two Column Section: Live Stock Ledger Stream & High Risk Items */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -522,12 +608,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
                 Live Store Transactions
               </h3>
             </div>
-            <button
-              onClick={() => onNavigate('stock')}
-              className="text-xs text-amber-600 hover:text-amber-800 font-medium"
-            >
-              View Stock →
-            </button>
+            {hasPermission('view_inventory') && (
+              <button
+                onClick={() => onNavigate('stock')}
+                className="text-xs text-amber-600 hover:text-amber-800 font-medium"
+              >
+                View Stock →
+              </button>
+            )}
           </div>
 
           {recentTxns.length === 0 ? (
@@ -589,22 +677,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
                 Reorder Watchlist (Low Stock)
               </h3>
             </div>
-            <button
-              onClick={() => onNavigate('stock')}
-              className="text-xs text-amber-600 hover:text-amber-800 font-medium"
-            >
-              All Items ({items.length}) →
-            </button>
+            {hasPermission('view_inventory') && (
+              <button
+                onClick={() => onNavigate('stock')}
+                className="text-xs text-amber-600 hover:text-amber-800 font-medium"
+              >
+                All Items ({activeItems.length}) →
+              </button>
+            )}
           </div>
 
-          {items.filter((i) => i.minimumStock > 0 && i.currentStock <= i.minimumStock).length === 0 ? (
+          {activeItems.filter((i) => i.minimumStock > 0 && i.currentStock <= i.minimumStock).length === 0 ? (
             <div className="text-center py-8 text-xs text-stone-400">
               <CheckCircle2 className="w-6 h-6 text-emerald-500 mx-auto mb-1.5 opacity-60" />
               No items currently below minimum stock threshold.
             </div>
           ) : (
             <div className="space-y-2.5">
-              {items
+              {activeItems
                 .filter((i) => i.minimumStock > 0 && i.currentStock <= i.minimumStock)
                 .slice(0, 5)
                 .map((item) => (

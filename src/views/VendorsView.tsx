@@ -26,7 +26,13 @@ import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 
 export const VendorsView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId, user, userProfile } = useAuth();
+  const { activeRestaurant, activeRestaurantId, user, userProfile, hasPermission } = useAuth();
+
+  const canManageVendors = hasPermission('manage_vendors');
+  const canViewPayments = hasPermission('view_vendor_payments');
+  const canManagePayments = hasPermission('manage_vendor_payments');
+  const canViewPurchases =
+    hasPermission('view_purchases') || hasPermission('view_bills') || canManagePayments;
 
   const [activeTab, setActiveTab] = useState<'VENDORS' | 'PAYMENTS'>('VENDORS');
   const [vendors, setVendors] = useState<Vendor[]>([]);
@@ -69,33 +75,57 @@ export const VendorsView: React.FC = () => {
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
   useEffect(() => {
-    if (!activeRestaurantId) return;
+    setVendors([]);
+    setPayments([]);
+    setPurchases([]);
 
-    const unsubVendors = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'vendors'), (snap) => {
-      setVendors(snap.docs.map((d) => d.data() as Vendor));
+    if (!activeRestaurantId) {
       setLoading(false);
-    });
+      return;
+    }
 
-    const unsubPayments = onSnapshot(
-      query(collection(db, 'restaurants', activeRestaurantId, 'vendorPayments'), orderBy('createdAt', 'desc'), limit(100)),
+    setLoading(true);
+
+    const unsubVendors = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'vendors'),
       (snap) => {
-        setPayments(snap.docs.map((d) => d.data() as VendorPayment));
+        setVendors(snap.docs.map((d) => d.data() as Vendor));
+        setLoading(false);
+      },
+      (err) => {
+        console.error('Failed to load vendors:', err);
+        setLoading(false);
       }
     );
 
-    const unsubPurchases = onSnapshot(
-      query(collection(db, 'restaurants', activeRestaurantId, 'purchases'), orderBy('createdAt', 'desc'), limit(100)),
-      (snap) => {
-        setPurchases(snap.docs.map((d) => d.data() as Purchase));
-      }
-    );
+    let unsubPayments = () => {};
+    if (canViewPayments) {
+      unsubPayments = onSnapshot(
+        query(collection(db, 'restaurants', activeRestaurantId, 'vendorPayments'), orderBy('createdAt', 'desc'), limit(100)),
+        (snap) => {
+          setPayments(snap.docs.map((d) => d.data() as VendorPayment));
+        },
+        (err) => console.error('Failed to load vendor payments:', err)
+      );
+    }
+
+    let unsubPurchases = () => {};
+    if (canViewPurchases) {
+      unsubPurchases = onSnapshot(
+        query(collection(db, 'restaurants', activeRestaurantId, 'purchases'), orderBy('createdAt', 'desc'), limit(100)),
+        (snap) => {
+          setPurchases(snap.docs.map((d) => d.data() as Purchase));
+        },
+        (err) => console.error('Failed to load vendor purchases:', err)
+      );
+    }
 
     return () => {
       unsubVendors();
       unsubPayments();
       unsubPurchases();
     };
-  }, [activeRestaurantId]);
+  }, [activeRestaurantId, canViewPayments, canViewPurchases]);
 
   const openAddVendorModal = () => {
     setEditingVendor(null);
@@ -398,13 +428,15 @@ export const VendorsView: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            id="add-vendor-btn"
-            onClick={openAddVendorModal}
-            className="flex items-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
-          >
-            <Plus className="w-4 h-4" /> Add Vendor
-          </button>
+          {canManageVendors && (
+            <button
+              id="add-vendor-btn"
+              onClick={openAddVendorModal}
+              className="flex items-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
+            >
+              <Plus className="w-4 h-4" /> Add Vendor
+            </button>
+          )}
           <button
             onClick={handleExportCsv}
             className="flex items-center gap-1 px-3 py-2 border border-stone-200 hover:bg-stone-50 text-stone-700 rounded-lg text-xs font-semibold"
@@ -436,20 +468,22 @@ export const VendorsView: React.FC = () => {
             {vendors.length}
           </span>
         </button>
-        <button
-          onClick={() => setActiveTab('PAYMENTS')}
-          className={`pb-3 flex items-center gap-1.5 transition-colors border-b-2 -mb-px ${
-            activeTab === 'PAYMENTS'
-              ? 'border-amber-600 text-amber-700'
-              : 'border-transparent text-stone-500 hover:text-stone-700'
-          }`}
-        >
-          <Receipt className="w-4 h-4" />
-          <span>Payment Vouchers & Settlement Ledger</span>
-          <span className="px-1.5 py-0.5 rounded-full bg-stone-100 text-stone-600 text-[10px]">
-            {payments.length}
-          </span>
-        </button>
+        {canViewPayments && (
+          <button
+            onClick={() => setActiveTab('PAYMENTS')}
+            className={`pb-3 flex items-center gap-1.5 transition-colors border-b-2 -mb-px ${
+              activeTab === 'PAYMENTS'
+                ? 'border-amber-600 text-amber-700'
+                : 'border-transparent text-stone-500 hover:text-stone-700'
+            }`}
+          >
+            <Receipt className="w-4 h-4" />
+            <span>Payment Vouchers & Settlement Ledger</span>
+            <span className="px-1.5 py-0.5 rounded-full bg-stone-100 text-stone-600 text-[10px]">
+              {payments.length}
+            </span>
+          </button>
+        )}
       </div>
 
       {/* Summary Banner & Search */}
@@ -499,8 +533,8 @@ export const VendorsView: React.FC = () => {
                   <th className="py-3 px-4">Phone / Email</th>
                   <th className="py-3 px-4">GST Number</th>
                   <th className="py-3 px-4 text-right">Current Outstanding Due</th>
-                  <th className="py-3 px-4 text-center">Record Payment</th>
-                  <th className="py-3 px-4 text-center">Edit</th>
+                  {canManagePayments && <th className="py-3 px-4 text-center">Record Payment</th>}
+                  {canManageVendors && <th className="py-3 px-4 text-center">Edit</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
@@ -531,23 +565,27 @@ export const VendorsView: React.FC = () => {
                           {currencySymbol}{v.currentDue.toFixed(2)}
                         </span>
                       </td>
-                      <td className="py-3 px-4 text-center">
-                        <button
-                          id={`pay-vendor-${v.id}`}
-                          onClick={() => openPaymentModal(v)}
-                          className="px-2.5 py-1 bg-stone-900 hover:bg-stone-800 text-white rounded text-[11px] font-semibold transition-colors"
-                        >
-                          Record Payment
-                        </button>
-                      </td>
-                      <td className="py-3 px-4 text-center">
-                        <button
-                          onClick={() => openEditVendorModal(v)}
-                          className="p-1 text-stone-400 hover:text-stone-700 rounded"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                      </td>
+                      {canManagePayments && (
+                        <td className="py-3 px-4 text-center">
+                          <button
+                            id={`pay-vendor-${v.id}`}
+                            onClick={() => openPaymentModal(v)}
+                            className="px-2.5 py-1 bg-stone-900 hover:bg-stone-800 text-white rounded text-[11px] font-semibold transition-colors"
+                          >
+                            Record Payment
+                          </button>
+                        </td>
+                      )}
+                      {canManageVendors && (
+                        <td className="py-3 px-4 text-center">
+                          <button
+                            onClick={() => openEditVendorModal(v)}
+                            className="p-1 text-stone-400 hover:text-stone-700 rounded"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      )}
                     </tr>
                   ))
                 )}
@@ -622,7 +660,7 @@ export const VendorsView: React.FC = () => {
                         <td className="py-3 px-4 text-right">
                           {isLinked ? (
                             <span className="text-[11px] text-emerald-700 font-semibold">Settled</span>
-                          ) : canReconcile ? (
+                          ) : canReconcile && canManagePayments ? (
                             <button
                               onClick={() => openReconcileModal(p)}
                               className="px-2 py-1 text-[11px] font-semibold bg-amber-50 hover:bg-amber-100 text-amber-800 rounded border border-amber-200 transition-colors"

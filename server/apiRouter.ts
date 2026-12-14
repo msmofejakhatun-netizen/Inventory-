@@ -45,7 +45,7 @@ export function createApiRouter(deps: ApiRouterDependencies = {}) {
   router.use('/whatsapp', whatsappRouter);
 
   // Shared server-authoritative subscription, trial entitlement, and Razorpay webhook routes
-  const { subscriptionRouter, requireActiveTenantEntitlement } = createSubscriptionCore(deps);
+  const { subscriptionRouter, requireTenantPermission } = createSubscriptionCore(deps);
   router.use('/subscription', subscriptionRouter);
 
   // Secure Owner-Only STOQO Platform Admin routes
@@ -56,9 +56,9 @@ export function createApiRouter(deps: ApiRouterDependencies = {}) {
   router.use('/admin', adminRouter);
 
   // ============================================================================
-  // PROTECTED AI ROUTES (ENFORCE AUTH + TENANT ISOLATION + ACTIVE TRIAL/SUBSCRIPTION)
+  // PROTECTED AI ROUTES (ENFORCE AUTH + TENANT ISOLATION + RBAC + ENTITLEMENT)
   // ============================================================================
-  router.post('/ai/assistant', requireActiveTenantEntitlement, async (req: Request, res: Response) => {
+  router.post('/ai/assistant', requireTenantPermission('use_ai_assistant'), async (req: Request, res: Response) => {
     try {
       const { question, context } = req.body;
       if (!question || typeof question !== 'string') {
@@ -105,7 +105,7 @@ Provide a concise, direct, professional response with the required "Based on:" s
     }
   });
 
-  router.post('/ai/daily-brief', requireActiveTenantEntitlement, async (req: Request, res: Response) => {
+  router.post('/ai/daily-brief', requireTenantPermission('use_ai_assistant'), async (req: Request, res: Response) => {
     try {
       const { context } = req.body;
       const ai = getGeminiClient();

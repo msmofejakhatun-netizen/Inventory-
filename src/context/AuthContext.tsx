@@ -35,14 +35,53 @@ import {
   AuditLog,
   Subscription,
 } from '../types';
-import { syncUserAuthorizations } from '../services/restaurantService';
+import { syncUserAuthorizations, upsertAccountDirectoryEntries } from '../services/restaurantService';
 import { validateDisplayName } from '../utils/profileValidation';
 import {
   evaluateSubscriptionEntitlement,
   type SubscriptionEntitlement,
 } from '../utils/subscriptionEntitlement';
+import {
+  PermissionKey,
+  RolePermissionsMap,
+  resolveEffectivePermissions,
+  hasEffectivePermission,
+  isMembershipActiveForAccess,
+  VALID_USER_ROLES,
+} from '../utils/rbac';
+import {
+  buildUidLookupId,
+  normalizeEmailAddress,
+  normalizePhoneE164Loose,
+} from '../utils/accountLookup';
 
 export type LoadingStage = 'connecting' | 'authenticating' | 'fetching_data' | 'syncing_inventory' | 'ready';
+
+function getActiveRestaurantStorageKey(uid: string): string {
+  return `stoqo_active_restaurant_v1_${uid}`;
+}
+
+function readStoredRestaurantId(uid: string): string | null {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(getActiveRestaurantStorageKey(uid));
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredRestaurantId(uid: string, restaurantId: string | null): void {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
+  try {
+    if (restaurantId) {
+      window.localStorage.setItem(getActiveRestaurantStorageKey(uid), restaurantId);
+    } else {
+      window.localStorage.removeItem(getActiveRestaurantStorageKey(uid));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 interface AuthContextType {
   user: FirebaseUser | null;
@@ -50,6 +89,12 @@ interface AuthContextType {
   activeRestaurant: Restaurant | null;
   activeRestaurantId: string | null;
   activeRole: UserRole | null;
+  activeDepartmentId: string | null;
+  activeDepartmentName: string | null;
+  activePermissions: RolePermissionsMap;
+  hasPermission: (permission: PermissionKey) => boolean;
+  roleLoading: boolean;
+  accessSuspendedNotice: string | null;
   userRestaurants: Restaurant[];
   loading: boolean;
   loadingStage: LoadingStage;
@@ -63,7 +108,7 @@ interface AuthContextType {
   sendPhoneOtp: (phoneNumber: string, appVerifier: RecaptchaVerifier) => Promise<ConfirmationResult>;
   logout: () => Promise<void>;
   deleteAccount: () => Promise<void>;
-  switchRestaurant: (restaurantId: string) => void;
+  switchRestaurant: (restaurantId: string) => Promise<void>;
   refreshRestaurants: () => Promise<void>;
   hasRole: (allowedRoles: UserRole[]) => boolean;
   updateOwnProfileName: (newName: string) => Promise<{ success: boolean; normalizedName?: string; error?: string }>;
@@ -76,12 +121,27 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+const EMPTY_PERMISSIONS: RolePermissionsMap = resolveEffectivePermissions(null, null);
+
+function isRestaurantDeleted(restaurant?: Restaurant | null): boolean {
+  if (!restaurant) return false;
+  return (
+    restaurant.isDeleted === true ||
+    String(restaurant.accountStatus || '').toUpperCase() === 'DELETED'
+  );
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<FirebaseUser | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [activeRestaurant, setActiveRestaurant] = useState<Restaurant | null>(null);
   const [activeRestaurantId, setActiveRestaurantId] = useState<string | null>(null);
   const [activeRole, setActiveRole] = useState<UserRole | null>(null);
+  const [activeDepartmentId, setActiveDepartmentId] = useState<string | null>(null);
+  const [activeDepartmentName, setActiveDepartmentName] = useState<string | null>(null);
+  const [activePermissions, setActivePermissions] = useState<RolePermissionsMap>(EMPTY_PERMISSIONS);
+  const [roleLoading, setRoleLoading] = useState<boolean>(false);
+  const [accessSuspendedNotice, setAccessSuspendedNotice] = useState<string | null>(null);
   const [userRestaurants, setUserRestaurants] = useState<Restaurant[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [loadingStage, setLoadingStage] = useState<LoadingStage>('connecting');
@@ -165,6 +225,73 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     return () => unsubscribe();
   }, [user, activeRestaurantId]);
+
+  // Real-time watcher on the active restaurant document so old sessions are immediately
+  // locked out if a Super Admin deletes/deactivates the restaurant.
+  useEffect(() => {
+    if (!user || !activeRestaurantId) return;
+
+    const restRef = doc(db, 'restaurants', activeRestaurantId);
+    const unsubscribe = onSnapshot(
+      restRef,
+      (snap) => {
+        const data = snap.exists() ? ({ ...(snap.data() as Restaurant), id: snap.id } as Restaurant) : null;
+        if (!data || isRestaurantDeleted(data)) {
+          const remaining = userRestaurants.filter(
+            (r) => r.id !== activeRestaurantId && !isRestaurantDeleted(r)
+          );
+          setUserRestaurants(remaining);
+          if (remaining.length > 0) {
+            const nextRest = remaining[0];
+            setActiveRestaurant(nextRest);
+            setActiveRestaurantId(nextRest.id);
+            writeStoredRestaurantId(user.uid, nextRest.id);
+            resolveUserRole(user.uid, nextRest).catch(() => {});
+          } else {
+            setActiveRestaurant(null);
+            setActiveRestaurantId(null);
+            setActiveRole(null);
+            setActiveDepartmentId(null);
+            setActiveDepartmentName(null);
+            setActivePermissions(EMPTY_PERMISSIONS);
+            writeStoredRestaurantId(user.uid, null);
+            setAccessSuspendedNotice(
+              'This restaurant account has been deleted and deactivated. Access is no longer available.'
+            );
+          }
+        }
+      },
+      (err: any) => {
+        // Permission denied when Firestore rules immediately revoke access on deleted restaurant
+        if (err?.code === 'permission-denied') {
+          const remaining = userRestaurants.filter(
+            (r) => r.id !== activeRestaurantId && !isRestaurantDeleted(r)
+          );
+          setUserRestaurants(remaining);
+          if (remaining.length > 0) {
+            const nextRest = remaining[0];
+            setActiveRestaurant(nextRest);
+            setActiveRestaurantId(nextRest.id);
+            writeStoredRestaurantId(user.uid, nextRest.id);
+            resolveUserRole(user.uid, nextRest).catch(() => {});
+          } else {
+            setActiveRestaurant(null);
+            setActiveRestaurantId(null);
+            setActiveRole(null);
+            setActiveDepartmentId(null);
+            setActiveDepartmentName(null);
+            setActivePermissions(EMPTY_PERMISSIONS);
+            writeStoredRestaurantId(user.uid, null);
+            setAccessSuspendedNotice(
+              'Your access to this restaurant has been revoked because the account was deactivated or your membership was suspended.'
+            );
+          }
+        }
+      }
+    );
+
+    return () => unsubscribe();
+  }, [user, activeRestaurantId, userRestaurants]);
 
   const entitlement = useMemo(
     () =>
@@ -350,6 +477,80 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   }, []);
 
+  const syncSignedInUserProfileAndAuthorizations = async (currentUser: FirebaseUser) => {
+    const userDocRef = doc(db, 'users', currentUser.uid);
+    const userSnap = await getDoc(userDocRef);
+    const now = new Date().toISOString();
+    const normEmail = normalizeEmailAddress(currentUser.email);
+    const phoneCheck = currentUser.phoneNumber
+      ? normalizePhoneE164Loose(currentUser.phoneNumber)
+      : null;
+    const normPhone = phoneCheck?.valid ? phoneCheck.e164 : currentUser.phoneNumber || '';
+
+    let profileData: UserProfile;
+
+    if (userSnap.exists()) {
+      profileData = userSnap.data() as UserProfile;
+      const profileUpdates: Record<string, any> = { lastLoginAt: now };
+      if (normEmail && !profileData.email) {
+        profileUpdates.email = normEmail;
+        profileData = { ...profileData, email: normEmail };
+      }
+      if (normPhone && !profileData.phone) {
+        profileUpdates.phone = normPhone;
+        profileData = { ...profileData, phone: normPhone };
+      }
+      await setDoc(userDocRef, profileUpdates, { merge: true });
+    } else {
+      profileData = {
+        uid: currentUser.uid,
+        name: currentUser.displayName || (normEmail ? normEmail.split('@')[0] : 'Staff User'),
+        email: normEmail,
+        phone: normPhone,
+        photoURL: currentUser.photoURL || '',
+        createdAt: now,
+        lastLoginAt: now,
+        accountStatus: 'active',
+        restaurantIds: [],
+      };
+      await setDoc(userDocRef, profileData);
+    }
+
+    setUserProfile(profileData);
+
+    // Always run authorization sync for BOTH Google (email) AND Phone OTP (phone) AND UID-linked accounts
+    let effectiveRestaurantIds = Array.isArray(profileData.restaurantIds)
+      ? [...profileData.restaurantIds]
+      : [];
+    let suspendedRestaurantIds: string[] = [];
+
+    try {
+      const syncResult = await syncUserAuthorizations({
+        uid: currentUser.uid,
+        email: currentUser.email,
+        phone: currentUser.phoneNumber,
+        displayName: currentUser.displayName || profileData.name,
+      });
+      if (syncResult.activatedRestaurantIds.length > 0) {
+        effectiveRestaurantIds = Array.from(
+          new Set([...effectiveRestaurantIds, ...syncResult.activatedRestaurantIds])
+        );
+        setUserProfile((prev) => (prev ? { ...prev, restaurantIds: effectiveRestaurantIds } : prev));
+      }
+      suspendedRestaurantIds = syncResult.suspendedRestaurantIds;
+    } catch (syncErr) {
+      console.error('Error during authorization sync:', syncErr);
+    }
+
+    return {
+      profileData,
+      effectiveRestaurantIds,
+      suspendedRestaurantIds,
+      normEmail,
+      normPhone,
+    };
+  };
+
   // 2. Auth state observer
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
@@ -359,6 +560,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setActiveRestaurant(null);
         setActiveRestaurantId(null);
         setActiveRole(null);
+        setActiveDepartmentId(null);
+        setActiveDepartmentName(null);
+        setActivePermissions(EMPTY_PERMISSIONS);
+        setAccessSuspendedNotice(null);
         setUserRestaurants([]);
         setLoadingStage('ready');
         setLoadingProgress(100);
@@ -370,56 +575,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setLoadingStage('fetching_data');
         setLoadingProgress(70);
 
-        const userDocRef = doc(db, 'users', currentUser.uid);
-        const userSnap = await getDoc(userDocRef);
-        const now = new Date().toISOString();
+        const { profileData, effectiveRestaurantIds, suspendedRestaurantIds } =
+          await syncSignedInUserProfileAndAuthorizations(currentUser);
 
-        let profileData: UserProfile;
-
-        if (userSnap.exists()) {
-          profileData = userSnap.data() as UserProfile;
-          // Update last login
-          await setDoc(userDocRef, { lastLoginAt: now }, { merge: true });
-        } else {
-          // First time login -> Create profile
-          profileData = {
-            uid: currentUser.uid,
-            name: currentUser.displayName || 'Staff User',
-            email: currentUser.email || '',
-            phone: currentUser.phoneNumber || '',
-            photoURL: currentUser.photoURL || '',
-            createdAt: now,
-            lastLoginAt: now,
-            accountStatus: 'active',
-            restaurantIds: [],
-          };
-          await setDoc(userDocRef, profileData);
-        }
-
-        setUserProfile(profileData);
-
-        // Check and sync any authorized restaurant memberships for this user's verified identity
-        let effectiveRestaurantIds = profileData.restaurantIds || [];
-        if (currentUser.email) {
-          try {
-            const newlyLinked = await syncUserAuthorizations({
-              uid: currentUser.uid,
-              email: currentUser.email,
-              displayName: currentUser.displayName || profileData.name,
-            });
-            if (newlyLinked.length > 0) {
-              effectiveRestaurantIds = Array.from(new Set([...effectiveRestaurantIds, ...newlyLinked]));
-              setUserProfile((prev) => (prev ? { ...prev, restaurantIds: effectiveRestaurantIds } : prev));
-            }
-          } catch (syncErr) {
-            console.error('Error during authorization sync:', syncErr);
-          }
-        }
-
-        // Fetch restaurants for this user
         setLoadingStage('syncing_inventory');
         setLoadingProgress(90);
-        await loadUserRestaurants(currentUser.uid, effectiveRestaurantIds, profileData);
+        await loadUserRestaurants(
+          currentUser.uid,
+          effectiveRestaurantIds,
+          profileData,
+          suspendedRestaurantIds
+        );
 
         setLoadingStage('ready');
         setLoadingProgress(100);
@@ -465,28 +631,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setLoadingStage('fetching_data');
       setLoadingProgress(70);
 
-      const userDocRef = doc(db, 'users', currentUser.uid);
-      const userSnap = await getDoc(userDocRef);
-      if (userSnap.exists()) {
-        const profile = userSnap.data() as UserProfile;
-        setUserProfile(profile);
+      const { profileData, effectiveRestaurantIds, suspendedRestaurantIds } =
+        await syncSignedInUserProfileAndAuthorizations(currentUser);
 
-        if (currentUser.email) {
-          try {
-            await syncUserAuthorizations({
-              uid: currentUser.uid,
-              email: currentUser.email,
-              displayName: currentUser.displayName || profile.name,
-            });
-          } catch (syncErr) {
-            console.error('Error during authorization sync in retry:', syncErr);
-          }
-        }
-
-        setLoadingStage('syncing_inventory');
-        setLoadingProgress(90);
-        await loadUserRestaurants(currentUser.uid, profile.restaurantIds || [], profile);
-      }
+      setLoadingStage('syncing_inventory');
+      setLoadingProgress(90);
+      await loadUserRestaurants(
+        currentUser.uid,
+        effectiveRestaurantIds,
+        profileData,
+        suspendedRestaurantIds
+      );
 
       setLoadingStage('ready');
       setLoadingProgress(100);
@@ -498,77 +653,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  // Fetch restaurants where user is owner or member
-  const loadUserRestaurants = async (
+  // Resolve user role, department scope, and custom permissions for a restaurant
+  const resolveUserRole = async (
     uid: string,
-    assignedRestaurantIds: string[],
+    restaurant: Restaurant,
     currentProfile?: UserProfile
-  ) => {
-    try {
-      // 1. Query restaurants owned by user
-      const ownedQuery = query(collection(db, 'restaurants'), where('ownerUid', '==', uid));
-      const ownedSnap = await getDocs(ownedQuery);
-      const ownedList = ownedSnap.docs.map((d) => d.data() as Restaurant);
-
-      // 2. Query any explicitly assigned restaurants
-      const memberList: Restaurant[] = [];
-      const checkedIds = new Set<string>(ownedList.map((r) => r.id));
-
-      for (const rId of assignedRestaurantIds) {
-        if (!checkedIds.has(rId)) {
-          checkedIds.add(rId);
-          const rDoc = await getDoc(doc(db, 'restaurants', rId));
-          if (rDoc.exists()) {
-            memberList.push(rDoc.data() as Restaurant);
-          }
-        }
-      }
-
-      // 3. Query active authorizations by email to catch any restaurants
-      const currentUser = auth.currentUser;
-      if (currentUser?.email) {
-        try {
-          const authGroupQuery = query(
-            collectionGroup(db, 'authorizations'),
-            where('email', '==', currentUser.email.trim().toLowerCase()),
-            where('status', '==', 'ACTIVE')
-          );
-          const authGroupSnap = await getDocs(authGroupQuery);
-          for (const d of authGroupSnap.docs) {
-            const authData = d.data() as StaffAuthorization;
-            if (authData.restaurantId && !checkedIds.has(authData.restaurantId)) {
-              checkedIds.add(authData.restaurantId);
-              const rDoc = await getDoc(doc(db, 'restaurants', authData.restaurantId));
-              if (rDoc.exists()) {
-                memberList.push(rDoc.data() as Restaurant);
-              }
-            }
-          }
-        } catch (authErr) {
-          console.error('Error querying authorizations collection group in loadUserRestaurants:', authErr);
-        }
-      }
-
-      const all = [...ownedList, ...memberList];
-      setUserRestaurants(all);
-
-      if (all.length > 0) {
-        const defaultRest = all[0];
-        setActiveRestaurant(defaultRest);
-        setActiveRestaurantId(defaultRest.id);
-        await resolveUserRole(uid, defaultRest, currentProfile);
-      } else {
-        setActiveRestaurant(null);
-        setActiveRestaurantId(null);
-        setActiveRole(null);
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'restaurants');
-    }
-  };
-
-  // Resolve user role in active restaurant and reconcile display name if updated by an admin
-  const resolveUserRole = async (uid: string, restaurant: Restaurant, currentProfile?: UserProfile) => {
+  ): Promise<{
+    allowed: boolean;
+    role: UserRole | null;
+    departmentId: string | null;
+    departmentName: string | null;
+    permissions: RolePermissionsMap;
+  }> => {
     const syncMemberDisplayNameIfNewer = async (memberName?: string, memberNameUpdatedAt?: string) => {
       if (!memberName || !memberNameUpdatedAt) return;
       const knownProfile = currentProfile || userProfile;
@@ -593,59 +689,407 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     };
 
+    if (isRestaurantDeleted(restaurant)) {
+      setActiveRole(null);
+      setActiveDepartmentId(null);
+      setActiveDepartmentName(null);
+      setActivePermissions(EMPTY_PERMISSIONS);
+      return {
+        allowed: false,
+        role: null,
+        departmentId: null,
+        departmentName: null,
+        permissions: EMPTY_PERMISSIONS,
+      };
+    }
+
     if (restaurant.ownerUid === uid) {
+      const ownerPerms = resolveEffectivePermissions('OWNER');
       setActiveRole('OWNER');
+      setActiveDepartmentId(null);
+      setActiveDepartmentName(null);
+      setActivePermissions(ownerPerms);
       try {
         const ownerMemberDoc = await getDoc(doc(db, 'restaurants', restaurant.id, 'users', uid));
         if (ownerMemberDoc.exists()) {
           const uData = ownerMemberDoc.data() as RestaurantUser;
           await syncMemberDisplayNameIfNewer(uData.name, uData.nameUpdatedAt);
+          await updateDoc(ownerMemberDoc.ref, { lastLoginAt: new Date().toISOString() }).catch(() => {});
         }
       } catch {
         // Ignore non-fatal sync error for owner
       }
-      return;
+      return {
+        allowed: true,
+        role: 'OWNER',
+        departmentId: null,
+        departmentName: null,
+        permissions: ownerPerms,
+      };
     }
 
     try {
-      const userMemberDoc = await getDoc(doc(db, 'restaurants', restaurant.id, 'users', uid));
+      const userMemberRef = doc(db, 'restaurants', restaurant.id, 'users', uid);
+      const userMemberDoc = await getDoc(userMemberRef);
       if (userMemberDoc.exists()) {
         const uData = userMemberDoc.data() as RestaurantUser;
-        setActiveRole(uData.role);
+        if (!isMembershipActiveForAccess(uData)) {
+          setActiveRole(null);
+          setActiveDepartmentId(null);
+          setActiveDepartmentName(null);
+          setActivePermissions(EMPTY_PERMISSIONS);
+          return {
+            allowed: false,
+            role: null,
+            departmentId: null,
+            departmentName: null,
+            permissions: EMPTY_PERMISSIONS,
+          };
+        }
+
+        const role = VALID_USER_ROLES.has(uData.role) ? uData.role : 'DEPARTMENT_STAFF';
+        const perms = resolveEffectivePermissions(role, uData.permissions);
+        const deptId = uData.departmentId || null;
+        const deptName = uData.departmentName || null;
+
+        setActiveRole(role);
+        setActiveDepartmentId(deptId);
+        setActiveDepartmentName(deptName);
+        setActivePermissions(perms);
+
         await syncMemberDisplayNameIfNewer(uData.name, uData.nameUpdatedAt);
-        return;
+        updateDoc(userMemberRef, { lastLoginAt: new Date().toISOString() }).catch(() => {});
+
+        return {
+          allowed: true,
+          role,
+          departmentId: deptId,
+          departmentName: deptName,
+          permissions: perms,
+        };
       }
 
-      // Fallback check in authorizations subcollection
+      // Fallback check in authorizations subcollection (by attachedUid, targetUid, email, or phone)
       const currentUser = auth.currentUser;
+      const candidateQueries = [
+        query(collection(db, 'restaurants', restaurant.id, 'authorizations'), where('attachedUid', '==', uid)),
+        query(collection(db, 'restaurants', restaurant.id, 'authorizations'), where('targetUid', '==', uid)),
+      ];
       if (currentUser?.email) {
-        const authQuery = query(
-          collection(db, 'restaurants', restaurant.id, 'authorizations'),
-          where('email', '==', currentUser.email.trim().toLowerCase()),
-          where('status', '==', 'ACTIVE')
+        candidateQueries.push(
+          query(
+            collection(db, 'restaurants', restaurant.id, 'authorizations'),
+            where('email', '==', normalizeEmailAddress(currentUser.email))
+          )
         );
-        const authSnap = await getDocs(authQuery);
-        if (!authSnap.empty) {
-          const authData = authSnap.docs[0].data() as StaffAuthorization;
-          setActiveRole(authData.role);
-          await syncMemberDisplayNameIfNewer(authData.fullName, authData.nameUpdatedAt);
-          return;
+      }
+      if (currentUser?.phoneNumber) {
+        const phoneNorm = normalizePhoneE164Loose(currentUser.phoneNumber);
+        if (phoneNorm.valid) {
+          candidateQueries.push(
+            query(
+              collection(db, 'restaurants', restaurant.id, 'authorizations'),
+              where('phone', '==', phoneNorm.e164)
+            )
+          );
         }
       }
 
-      setActiveRole('DEPARTMENT_STAFF');
+      for (const qRef of candidateQueries) {
+        try {
+          const authSnap = await getDocs(qRef);
+          if (!authSnap.empty) {
+            const authData = authSnap.docs[0].data() as StaffAuthorization;
+            if (authData.status === 'SUSPENDED' || authData.accountStatus === 'SUSPENDED') {
+              return {
+                allowed: false,
+                role: null,
+                departmentId: null,
+                departmentName: null,
+                permissions: EMPTY_PERMISSIONS,
+              };
+            }
+            const role = VALID_USER_ROLES.has(authData.role) ? authData.role : 'DEPARTMENT_STAFF';
+            const perms = resolveEffectivePermissions(role, authData.permissions);
+            const deptId = authData.departmentId || null;
+            const deptName = authData.departmentName || null;
+
+            setActiveRole(role);
+            setActiveDepartmentId(deptId);
+            setActiveDepartmentName(deptName);
+            setActivePermissions(perms);
+
+            await syncMemberDisplayNameIfNewer(authData.fullName, authData.nameUpdatedAt);
+            return {
+              allowed: true,
+              role,
+              departmentId: deptId,
+              departmentName: deptName,
+              permissions: perms,
+            };
+          }
+        } catch {
+          // continue checking fallback queries
+        }
+      }
+
+      setActiveRole(null);
+      setActiveDepartmentId(null);
+      setActiveDepartmentName(null);
+      setActivePermissions(EMPTY_PERMISSIONS);
+      return {
+        allowed: false,
+        role: null,
+        departmentId: null,
+        departmentName: null,
+        permissions: EMPTY_PERMISSIONS,
+      };
     } catch (e) {
       console.error('Error resolving role:', e);
-      setActiveRole('DEPARTMENT_STAFF');
+      setActiveRole(null);
+      setActiveDepartmentId(null);
+      setActiveDepartmentName(null);
+      setActivePermissions(EMPTY_PERMISSIONS);
+      return {
+        allowed: false,
+        role: null,
+        departmentId: null,
+        departmentName: null,
+        permissions: EMPTY_PERMISSIONS,
+      };
+    }
+  };
+
+  // Fetch restaurants where user is owner or ACTIVE member
+  const loadUserRestaurants = async (
+    uid: string,
+    assignedRestaurantIds: string[],
+    currentProfile?: UserProfile,
+    suspendedIdsFromSync: string[] = []
+  ) => {
+    try {
+      const suspendedSet = new Set<string>(suspendedIdsFromSync);
+
+      // 1. Query restaurants owned by user (exclude deleted/deactivated accounts)
+      let deletedOwnedCount = 0;
+      const ownedList: Restaurant[] = [];
+      try {
+        const ownedQuery = query(collection(db, 'restaurants'), where('ownerUid', '==', uid));
+        const ownedSnap = await getDocs(ownedQuery);
+        ownedSnap.docs.forEach((d) => {
+          const r = { ...(d.data() as Restaurant), id: d.id };
+          if (isRestaurantDeleted(r)) {
+            deletedOwnedCount += 1;
+            suspendedSet.add(r.id);
+          } else {
+            ownedList.push(r);
+          }
+        });
+      } catch (ownedErr) {
+        console.warn('Non-fatal owned restaurants query warning:', ownedErr);
+      }
+
+      // 2. Discover candidate restaurant IDs from assigned list, /accountLinks, and collectionGroup('users')
+      const candidateIds = new Set<string>(assignedRestaurantIds);
+
+      try {
+        const uidLinksSnap = await getDocs(
+          collection(db, 'accountLinks', buildUidLookupId(uid), 'restaurants')
+        );
+        uidLinksSnap.docs.forEach((d) => {
+          const data = d.data();
+          if (data?.restaurantId) {
+            if (data.status === 'SUSPENDED' || data.accountStatus === 'SUSPENDED') {
+              suspendedSet.add(data.restaurantId);
+            } else {
+              candidateIds.add(data.restaurantId);
+            }
+          }
+        });
+      } catch {
+        // Non-fatal fallback
+      }
+
+      try {
+        const directMembershipsSnap = await getDocs(
+          query(collectionGroup(db, 'users'), where('uid', '==', uid))
+        );
+        directMembershipsSnap.docs.forEach((d) => {
+          const m = d.data() as RestaurantUser;
+          if (m?.restaurantId) {
+            if (!isMembershipActiveForAccess(m)) {
+              suspendedSet.add(m.restaurantId);
+            } else {
+              candidateIds.add(m.restaurantId);
+            }
+          }
+        });
+      } catch {
+        // Collection group fallback optional
+      }
+
+      // Also check legacy email authorizations collectionGroup if email is verified
+      const currentUser = auth.currentUser;
+      if (currentUser?.email) {
+        try {
+          const authGroupQuery = query(
+            collectionGroup(db, 'authorizations'),
+            where('email', '==', normalizeEmailAddress(currentUser.email))
+          );
+          const authGroupSnap = await getDocs(authGroupQuery);
+          authGroupSnap.docs.forEach((d) => {
+            const authData = d.data() as StaffAuthorization;
+            if (authData.restaurantId) {
+              if (authData.status === 'SUSPENDED' || authData.accountStatus === 'SUSPENDED') {
+                suspendedSet.add(authData.restaurantId);
+              } else {
+                candidateIds.add(authData.restaurantId);
+              }
+            }
+          });
+        } catch {
+          // Non-fatal fallback
+        }
+      }
+
+      // 3. Load each candidate restaurant safely (never let one revoked restaurant abort login!)
+      const memberList: Restaurant[] = [];
+      const checkedIds = new Set<string>(ownedList.map((r) => r.id));
+
+      for (const rId of candidateIds) {
+        if (!rId || checkedIds.has(rId)) continue;
+        checkedIds.add(rId);
+
+        if (suspendedSet.has(rId)) {
+          continue;
+        }
+
+        try {
+          // Verify membership status first when not owner
+          let isActiveMember = true;
+          try {
+            const memberDoc = await getDoc(doc(db, 'restaurants', rId, 'users', uid));
+            if (memberDoc.exists()) {
+              const memberData = memberDoc.data() as RestaurantUser;
+              if (!isMembershipActiveForAccess(memberData)) {
+                isActiveMember = false;
+                suspendedSet.add(rId);
+              }
+            }
+          } catch {
+            // May rely on authorization doc fallback below
+          }
+
+          if (!isActiveMember) continue;
+
+          const rDoc = await getDoc(doc(db, 'restaurants', rId));
+          if (rDoc.exists()) {
+            const restData = { ...(rDoc.data() as Restaurant), id: rDoc.id };
+            if (!isRestaurantDeleted(restData)) {
+              memberList.push(restData);
+            } else {
+              suspendedSet.add(rId);
+            }
+          }
+        } catch (restErr) {
+          console.warn(`Skipping inaccessible or revoked restaurant ${rId}:`, restErr);
+        }
+      }
+
+      const all = [...ownedList, ...memberList];
+      setUserRestaurants(all);
+
+      // Update accountDirectory so other owners can reliably detect existing STOQO accounts without exposing restaurant data
+      if (auth.currentUser) {
+        upsertAccountDirectoryEntries({
+          uid,
+          displayName: currentProfile?.name || auth.currentUser.displayName || 'User',
+          email: currentUser?.email || currentProfile?.email || null,
+          phone: currentUser?.phoneNumber || currentProfile?.phone || null,
+          restaurantCount: all.length,
+        }).catch(() => {});
+      }
+
+      if (all.length > 0) {
+        setAccessSuspendedNotice(null);
+        const savedRestId = readStoredRestaurantId(uid);
+        const preferredRest =
+          (savedRestId ? all.find((r) => r.id === savedRestId) : undefined) || all[0];
+
+        setRoleLoading(true);
+        let selectedRest: Restaurant | null = null;
+        const orderedCandidates = [
+          preferredRest,
+          ...all.filter((r) => r.id !== preferredRest.id),
+        ];
+
+        for (const candidate of orderedCandidates) {
+          const resolved = await resolveUserRole(uid, candidate, currentProfile);
+          if (resolved.allowed) {
+            selectedRest = candidate;
+            break;
+          }
+        }
+
+        if (selectedRest) {
+          setActiveRestaurant(selectedRest);
+          setActiveRestaurantId(selectedRest.id);
+          writeStoredRestaurantId(uid, selectedRest.id);
+        } else {
+          setActiveRestaurant(null);
+          setActiveRestaurantId(null);
+          writeStoredRestaurantId(uid, null);
+          setAccessSuspendedNotice(
+            'Your restaurant access has been suspended or revoked. Contact the restaurant Owner.'
+          );
+        }
+        setRoleLoading(false);
+      } else {
+        setActiveRestaurant(null);
+        setActiveRestaurantId(null);
+        setActiveRole(null);
+        setActiveDepartmentId(null);
+        setActiveDepartmentName(null);
+        setActivePermissions(EMPTY_PERMISSIONS);
+        writeStoredRestaurantId(uid, null);
+        if (deletedOwnedCount > 0 && suspendedSet.size === deletedOwnedCount) {
+          setAccessSuspendedNotice(
+            'This restaurant account has been deleted and deactivated. Please contact STOQO support if you believe this is an error.'
+          );
+        } else if (suspendedSet.size > 0) {
+          setAccessSuspendedNotice(
+            'Your restaurant membership is currently suspended or the restaurant account has been deactivated.'
+          );
+        } else {
+          setAccessSuspendedNotice(null);
+        }
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, 'restaurants');
     }
   };
 
   const switchRestaurant = async (restaurantId: string) => {
     const found = userRestaurants.find((r) => r.id === restaurantId);
-    if (found && user) {
+    if (!found || !user) return;
+    if (found.id === activeRestaurantId) return;
+
+    setRoleLoading(true);
+    try {
+      // Clear previous tenant context immediately while resolving role for target restaurant
+      const resolved = await resolveUserRole(user.uid, found);
+      if (!resolved.allowed) {
+        setAccessSuspendedNotice(
+          `Your access to "${found.name}" has been suspended or removed.`
+        );
+        return;
+      }
+      setAccessSuspendedNotice(null);
       setActiveRestaurant(found);
       setActiveRestaurantId(found.id);
-      await resolveUserRole(user.uid, found);
+      writeStoredRestaurantId(user.uid, found.id);
+    } finally {
+      setRoleLoading(false);
     }
   };
 
@@ -736,6 +1180,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return allowedRoles.includes(activeRole);
   };
 
+  const hasPermission = (permission: PermissionKey): boolean => {
+    if (!activeRole) return false;
+    if (activeRole === 'OWNER') return true;
+    return hasEffectivePermission(activeRole, activePermissions, permission);
+  };
+
   const updateOwnProfileName = async (
     newName: string
   ): Promise<{ success: boolean; normalizedName?: string; error?: string }> => {
@@ -807,7 +1257,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           } else if (currentUser.email) {
             const authByEmailQuery = query(
               collection(db, 'restaurants', rId, 'authorizations'),
-              where('email', '==', currentUser.email.trim().toLowerCase()),
+              where('email', '==', normalizeEmailAddress(currentUser.email)),
               limit(1)
             );
             const authByEmailSnap = await getDocs(authByEmailQuery);
@@ -816,6 +1266,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 fullName: normalizedName,
                 nameUpdatedAt: now,
               });
+            }
+          } else if (currentUser.phoneNumber) {
+            const phoneNorm = normalizePhoneE164Loose(currentUser.phoneNumber);
+            if (phoneNorm.valid) {
+              const authByPhoneQuery = query(
+                collection(db, 'restaurants', rId, 'authorizations'),
+                where('phone', '==', phoneNorm.e164),
+                limit(1)
+              );
+              const authByPhoneSnap = await getDocs(authByPhoneQuery);
+              if (!authByPhoneSnap.empty) {
+                await updateDoc(authByPhoneSnap.docs[0].ref, {
+                  fullName: normalizedName,
+                  nameUpdatedAt: now,
+                });
+              }
             }
           }
         } catch (tenantErr) {
@@ -887,6 +1353,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         activeRestaurant,
         activeRestaurantId,
         activeRole,
+        activeDepartmentId,
+        activeDepartmentName,
+        activePermissions,
+        hasPermission,
+        roleLoading,
+        accessSuspendedNotice,
         userRestaurants,
         loading,
         loadingStage,

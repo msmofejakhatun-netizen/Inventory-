@@ -25,7 +25,11 @@ interface Message {
 }
 
 export const AIAssistantView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId, userProfile, user } = useAuth();
+  const { activeRestaurant, activeRestaurantId, userProfile, user, hasPermission } = useAuth();
+
+  const canSeeVendors = hasPermission('view_vendors') || hasPermission('view_vendor_payments');
+  const canSeePurchases = hasPermission('view_purchases') || hasPermission('view_bills');
+  const canSeeWastage = hasPermission('manage_wastage') || hasPermission('view_reports');
 
   const [items, setItems] = useState<Item[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
@@ -48,26 +52,54 @@ export const AIAssistantView: React.FC = () => {
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
   useEffect(() => {
+    setItems([]);
+    setVendors([]);
+    setPurchases([]);
+    setIssues([]);
+    setEmergencyIssues([]);
+    setWastages([]);
+
     if (!activeRestaurantId) return;
 
-    const unsubItems = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'items'), (s) =>
-      setItems(s.docs.map((d) => d.data() as Item))
+    const unsubItems = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'items'),
+      (s) => setItems(s.docs.map((d) => d.data() as Item)),
+      (err) => console.error('AI view items listener error:', err)
     );
-    const unsubVendors = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'vendors'), (s) =>
-      setVendors(s.docs.map((d) => d.data() as Vendor))
+    let unsubVendors = () => {};
+    if (canSeeVendors) {
+      unsubVendors = onSnapshot(
+        collection(db, 'restaurants', activeRestaurantId, 'vendors'),
+        (s) => setVendors(s.docs.map((d) => d.data() as Vendor)),
+        (err) => console.error('AI view vendors listener error:', err)
+      );
+    }
+    let unsubPurchases = () => {};
+    if (canSeePurchases) {
+      unsubPurchases = onSnapshot(
+        collection(db, 'restaurants', activeRestaurantId, 'purchases'),
+        (s) => setPurchases(s.docs.map((d) => d.data() as Purchase)),
+        (err) => console.error('AI view purchases listener error:', err)
+      );
+    }
+    const unsubIssues = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'issues'),
+      (s) => setIssues(s.docs.map((d) => d.data() as Issue)),
+      (err) => console.error('AI view issues listener error:', err)
     );
-    const unsubPurchases = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'purchases'), (s) =>
-      setPurchases(s.docs.map((d) => d.data() as Purchase))
+    const unsubEmerg = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'emergencyIssues'),
+      (s) => setEmergencyIssues(s.docs.map((d) => d.data() as EmergencyIssue)),
+      (err) => console.error('AI view emergency issues listener error:', err)
     );
-    const unsubIssues = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'issues'), (s) =>
-      setIssues(s.docs.map((d) => d.data() as Issue))
-    );
-    const unsubEmerg = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'emergencyIssues'), (s) =>
-      setEmergencyIssues(s.docs.map((d) => d.data() as EmergencyIssue))
-    );
-    const unsubWastage = onSnapshot(collection(db, 'restaurants', activeRestaurantId, 'wastage'), (s) =>
-      setWastages(s.docs.map((d) => d.data() as Wastage))
-    );
+    let unsubWastage = () => {};
+    if (canSeeWastage) {
+      unsubWastage = onSnapshot(
+        collection(db, 'restaurants', activeRestaurantId, 'wastage'),
+        (s) => setWastages(s.docs.map((d) => d.data() as Wastage)),
+        (err) => console.error('AI view wastage listener error:', err)
+      );
+    }
 
     return () => {
       unsubItems();
@@ -77,7 +109,7 @@ export const AIAssistantView: React.FC = () => {
       unsubEmerg();
       unsubWastage();
     };
-  }, [activeRestaurantId]);
+  }, [activeRestaurantId, canSeeVendors, canSeePurchases, canSeeWastage]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });

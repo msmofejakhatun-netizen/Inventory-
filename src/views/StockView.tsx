@@ -81,7 +81,15 @@ interface DeleteFeedbackNotice {
 }
 
 export const StockView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId, user, userProfile, activeRole, hasRole } = useAuth();
+  const {
+    activeRestaurant,
+    activeRestaurantId,
+    user,
+    userProfile,
+    activeRole,
+    activeDepartmentId,
+    hasPermission,
+  } = useAuth();
 
   const [items, setItems] = useState<Item[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
@@ -89,10 +97,13 @@ export const StockView: React.FC = () => {
   const [issues, setIssues] = useState<Issue[]>([]);
   const [loading, setLoading] = useState(true);
 
-  // RBAC: Owner & Manager follow inventory management permissions; Storekeeper & Dept Staff cannot delete
-  const canManageInventory = hasRole(['OWNER', 'MANAGER']);
-  // RBAC: Owner, Manager, and Storekeeper can perform auditable stock quantity adjustments (matches Firestore rules)
-  const canAdjustStock = hasRole(['OWNER', 'MANAGER', 'STOREKEEPER']);
+  // RBAC: Permission-driven inventory & stock adjustment controls
+  const canManageInventory = hasPermission('manage_inventory');
+  const canAdjustStock = hasPermission('adjust_stock');
+  const canAddItems = canManageInventory || (activeRole === 'STOREKEEPER' && canAdjustStock);
+  const canViewVendors = hasPermission('view_vendors') || canManageInventory || canAddItems;
+  const canViewIssuesForAvg = hasPermission('view_issues') || hasPermission('issue_stock') || canManageInventory;
+  const isDeptScoped = activeRole === 'DEPARTMENT_STAFF' && Boolean(activeDepartmentId);
 
   // Filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -161,7 +172,7 @@ export const StockView: React.FC = () => {
   useEffect(() => {
     setItems([]);
     setLoading(Boolean(activeRestaurantId));
-    setSelectedDept('ALL');
+    setSelectedDept(isDeptScoped && activeDepartmentId ? activeDepartmentId : 'ALL');
     setSelectedStatus('ALL');
     setSearchQuery('');
     setViewingItemId(null);
@@ -174,7 +185,7 @@ export const StockView: React.FC = () => {
     setSaveSuccessNotice(null);
     setAdjustingStockItemId(null);
     setAdjustmentHistorySearch('');
-  }, [activeRestaurantId]);
+  }, [activeRestaurantId, isDeptScoped, activeDepartmentId]);
 
   useEffect(() => {
     setItems([]);
@@ -219,31 +230,41 @@ export const StockView: React.FC = () => {
       (err) => console.error('Failed to subscribe to departments:', err)
     );
 
-    const unsubVendors = onSnapshot(
-      collection(db, 'restaurants', activeRestaurantId, 'vendors'),
-      (snap) => {
-        setVendors(
-          snap.docs.map((d) => {
-            const data = d.data() as Vendor;
-            return { ...data, id: d.id };
-          })
-        );
-      },
-      (err) => console.error('Failed to subscribe to vendors:', err)
-    );
+    let unsubVendors: (() => void) | undefined;
+    if (canViewVendors) {
+      unsubVendors = onSnapshot(
+        collection(db, 'restaurants', activeRestaurantId, 'vendors'),
+        (snap) => {
+          setVendors(
+            snap.docs.map((d) => {
+              const data = d.data() as Vendor;
+              return { ...data, id: d.id };
+            })
+          );
+        },
+        (err) => console.error('Failed to subscribe to vendors:', err)
+      );
+    } else {
+      setVendors([]);
+    }
 
-    const unsubIssues = onSnapshot(
-      collection(db, 'restaurants', activeRestaurantId, 'issues'),
-      (snap) => {
-        setIssues(
-          snap.docs.map((d) => {
-            const data = d.data() as Issue;
-            return { ...data, id: d.id };
-          })
-        );
-      },
-      (err) => console.error('Failed to subscribe to issues:', err)
-    );
+    let unsubIssues: (() => void) | undefined;
+    if (canViewIssuesForAvg) {
+      unsubIssues = onSnapshot(
+        collection(db, 'restaurants', activeRestaurantId, 'issues'),
+        (snap) => {
+          setIssues(
+            snap.docs.map((d) => {
+              const data = d.data() as Issue;
+              return { ...data, id: d.id };
+            })
+          );
+        },
+        (err) => console.error('Failed to subscribe to issues:', err)
+      );
+    } else {
+      setIssues([]);
+    }
 
     let unsubStockCounts: (() => void) | undefined;
     if (canAdjustStock) {
@@ -270,11 +291,11 @@ export const StockView: React.FC = () => {
     return () => {
       unsubItems();
       unsubDepts();
-      unsubVendors();
-      unsubIssues();
+      if (unsubVendors) unsubVendors();
+      if (unsubIssues) unsubIssues();
       if (unsubStockCounts) unsubStockCounts();
     };
-  }, [activeRestaurantId, canAdjustStock]);
+  }, [activeRestaurantId, canAdjustStock, canViewVendors, canViewIssuesForAvg]);
 
   /**
    * Immediately fetches the freshly committed authoritative item record from Firestore
@@ -425,8 +446,12 @@ export const StockView: React.FC = () => {
 
   const filteredItems = useMemo(() => {
     const queryLower = searchQuery.trim().toLowerCase();
+    const effectiveDeptFilter =
+      isDeptScoped && activeDepartmentId ? activeDepartmentId : selectedDept;
     const selectedDeptObj =
-      selectedDept === 'ALL' ? null : departments.find((d) => d.id === selectedDept) || null;
+      effectiveDeptFilter === 'ALL'
+        ? null
+        : departments.find((d) => d.id === effectiveDeptFilter) || null;
     const selectedDeptNameLower = (selectedDeptObj?.name || '').trim().toLowerCase();
 
     return processedItems.filter((item) => {
@@ -437,15 +462,25 @@ export const StockView: React.FC = () => {
         (item.name || '').toLowerCase().includes(queryLower) ||
         (item.category || '').toLowerCase().includes(queryLower);
       const matchDept =
-        selectedDept === 'ALL' ||
-        item.departmentId === selectedDept ||
+        effectiveDeptFilter === 'ALL' ||
+        item.departmentId === effectiveDeptFilter ||
         (!item.departmentId &&
-          Boolean(selectedDeptNameLower) &&
-          (item.departmentName || '').trim().toLowerCase() === selectedDeptNameLower);
+          (isDeptScoped ||
+            (Boolean(selectedDeptNameLower) &&
+              (item.departmentName || '').trim().toLowerCase() === selectedDeptNameLower)));
       const matchStatus = selectedStatus === 'ALL' || item.statusType === selectedStatus;
       return matchSearch && matchDept && matchStatus;
     });
-  }, [processedItems, departments, showArchived, searchQuery, selectedDept, selectedStatus]);
+  }, [
+    processedItems,
+    departments,
+    showArchived,
+    searchQuery,
+    selectedDept,
+    selectedStatus,
+    isDeptScoped,
+    activeDepartmentId,
+  ]);
 
   // Selectable items are active (non-archived) visible items
   const selectableVisibleItems = useMemo(
@@ -1015,7 +1050,7 @@ export const StockView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {hasRole(['OWNER', 'MANAGER', 'STOREKEEPER']) && (
+          {canAddItems && (
             <>
               <button
                 id="add-item-btn"
@@ -1141,16 +1176,19 @@ export const StockView: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
           <select
             id="dept-filter-select"
-            value={selectedDept}
+            value={isDeptScoped && activeDepartmentId ? activeDepartmentId : selectedDept}
+            disabled={isDeptScoped}
             onChange={(e) => setSelectedDept(e.target.value)}
-            className="px-3 py-1.5 text-xs border border-stone-200 rounded-lg bg-white focus:outline-none focus:border-amber-500 text-stone-700"
+            className="px-3 py-1.5 text-xs border border-stone-200 rounded-lg bg-white focus:outline-none focus:border-amber-500 text-stone-700 disabled:bg-stone-100 disabled:text-stone-600"
           >
-            <option value="ALL">All Departments</option>
-            {departments.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name}
-              </option>
-            ))}
+            {!isDeptScoped && <option value="ALL">All Departments</option>}
+            {departments
+              .filter((d) => !isDeptScoped || d.id === activeDepartmentId)
+              .map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name}
+                </option>
+              ))}
           </select>
 
           <select
