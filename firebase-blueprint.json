@@ -57,6 +57,8 @@
         "nameUpdatedAt": { "type": "string" },
         "email": { "type": "string", "maxLength": 150 },
         "phone": { "type": "string", "maxLength": 30 },
+        "phoneVerifiedAt": { "type": "string", "maxLength": 40 },
+        "phoneVerificationMethod": { "type": "string", "enum": ["FIREBASE_PHONE_OTP"] },
         "role": { "type": "string", "enum": ["OWNER", "MANAGER", "STOREKEEPER", "DEPARTMENT_STAFF"] },
         "permissions": { "type": "object" },
         "departmentId": { "type": "string" },
@@ -104,6 +106,8 @@
         "restaurantName": { "type": "string" },
         "email": { "type": "string" },
         "phone": { "type": "string" },
+        "phoneVerifiedAt": { "type": "string", "maxLength": 40 },
+        "phoneVerificationMethod": { "type": "string", "enum": ["FIREBASE_PHONE_OTP"] },
         "targetUid": { "type": "string" },
         "attachedUid": { "type": "string" },
         "fullName": { "type": "string" },
@@ -137,6 +141,19 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["lookupId", "uid", "displayName", "hasAccount", "belongsToAnyRestaurant", "restaurantCount", "updatedAt"]
+    },
+    "PhoneOtpVerification": {
+      "title": "PhoneOtpVerification",
+      "description": "Cryptographically verified Firebase Phone OTP proof written only by the verified phone holder",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "verifiedAt": { "type": "string", "maxLength": 40 },
+        "method": { "type": "string", "enum": ["FIREBASE_PHONE_OTP"] },
+        "lastVerifiedRestaurantId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["uid", "phone", "verifiedAt", "method"]
     },
     "AccountLink": {
       "title": "AccountLink",
@@ -805,6 +822,10 @@
     "/accountLinks/{lookupId}/restaurants/{restaurantId}": {
       "schema": "AccountLink",
       "description": "Per-identifier restaurant authorization discovery pointers"
+    },
+    "/phoneOtpVerifications/{uid}": {
+      "schema": "PhoneOtpVerification",
+      "description": "Verified Firebase Phone OTP proofs bound strictly to the authenticated phone holder UID"
     },
     "/manualSubscriptionPayments/{paymentRecordId}": {
       "schema": "ManualSubscriptionPayment",

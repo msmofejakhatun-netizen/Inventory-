@@ -50,6 +50,7 @@ import {
   VALID_USER_ROLES,
 } from '../utils/rbac';
 import {
+  buildPhoneLookupId,
   buildUidLookupId,
   normalizeEmailAddress,
   normalizePhoneE164Loose,
@@ -949,6 +950,53 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           });
         } catch {
           // Non-fatal fallback
+        }
+      }
+
+      // Also discover restaurants authorized via verified Firebase Phone Number (index-free accountLinks + fallback)
+      if (currentUser?.phoneNumber) {
+        const phoneNorm = normalizePhoneE164Loose(currentUser.phoneNumber);
+        const e164Phone = phoneNorm.valid ? phoneNorm.e164 : currentUser.phoneNumber.trim();
+        if (e164Phone) {
+          try {
+            const phoneLookupId = await buildPhoneLookupId(e164Phone);
+            const phoneLinksSnap = await getDocs(
+              query(
+                collection(db, 'accountLinks', phoneLookupId, 'restaurants'),
+                where('phone', '==', e164Phone)
+              )
+            );
+            phoneLinksSnap.docs.forEach((d) => {
+              const data = d.data();
+              if (data?.restaurantId) {
+                if (data.status === 'SUSPENDED' || data.accountStatus === 'SUSPENDED') {
+                  suspendedSet.add(data.restaurantId);
+                } else {
+                  candidateIds.add(data.restaurantId);
+                }
+              }
+            });
+          } catch {
+            // Non-fatal fallback
+          }
+
+          try {
+            const phoneAuthSnap = await getDocs(
+              query(collectionGroup(db, 'authorizations'), where('phone', '==', e164Phone))
+            );
+            phoneAuthSnap.docs.forEach((d) => {
+              const authData = d.data() as StaffAuthorization;
+              if (authData.restaurantId) {
+                if (authData.status === 'SUSPENDED' || authData.accountStatus === 'SUSPENDED') {
+                  suspendedSet.add(authData.restaurantId);
+                } else {
+                  candidateIds.add(authData.restaurantId);
+                }
+              }
+            });
+          } catch {
+            // Non-fatal fallback
+          }
         }
       }
 

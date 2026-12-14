@@ -61,6 +61,8 @@ export interface RestaurantUser {
   nameUpdatedAt?: string;
   email?: string;
   phone?: string;
+  phoneVerifiedAt?: string;
+  phoneVerificationMethod?: 'FIREBASE_PHONE_OTP';
   role: UserRole;
   permissions?: CustomPermissionsMap;
   departmentId?: string | null;
@@ -82,6 +84,8 @@ export interface StaffAuthorization {
   restaurantName?: string;
   email: string;
   phone?: string;
+  phoneVerifiedAt?: string;
+  phoneVerificationMethod?: 'FIREBASE_PHONE_OTP';
   targetUid?: string | null;
   fullName: string;
   nameUpdatedAt?: string;
@@ -98,6 +102,14 @@ export interface StaffAuthorization {
   invitedAt?: string;
   lastLoginAt?: string;
   attachedUid?: string | null;
+}
+
+export interface PhoneOtpVerificationProof {
+  uid: string;
+  phone: string;
+  verifiedAt: string;
+  method: 'FIREBASE_PHONE_OTP';
+  lastVerifiedRestaurantId?: string;
 }
 
 export interface StaffInvitation {

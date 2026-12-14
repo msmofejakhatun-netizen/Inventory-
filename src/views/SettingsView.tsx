@@ -16,7 +16,6 @@ import {
   Edit2,
   User as UserIcon,
   Phone,
-  KeyRound,
   Search,
   RefreshCw,
   ChevronDown,
@@ -41,7 +40,6 @@ import {
   CustomPermissionsMap,
 } from '../types';
 import {
-  addActiveTeamMember,
   lookupTeamMemberCandidate,
   migrateLegacyTeamMembersForRestaurant,
   MemberLookupResult,
@@ -67,8 +65,19 @@ import {
   resolveEffectivePermissions,
   ROLE_LABELS,
 } from '../utils/rbac';
-import { CountryDialOption, SUPPORTED_COUNTRIES } from '../utils/phoneNormalization';
-import { MemberIdentifierKind } from '../utils/accountLookup';
+import type { ConfirmationResult } from 'firebase/auth';
+import {
+  CountryDialOption,
+  SUPPORTED_COUNTRIES,
+  normalizeAndValidatePhoneNumber,
+} from '../utils/phoneNormalization';
+import {
+  authorizeTeamMemberApi,
+  clearTeamMemberOtpRecaptcha,
+  confirmTeamMemberPhoneOtp,
+  formatTeamPhoneOtpError,
+  sendTeamMemberPhoneOtp,
+} from '../services/teamMemberOtpService';
 
 export interface DisplayMember {
   id: string;
@@ -168,13 +177,11 @@ export const SettingsView: React.FC = () => {
   const [migratingTeam, setMigratingTeam] = useState(false);
   const migratedSessionsRef = useRef<Set<string>>(new Set());
 
-  // Add Member Modal State
+  // Add Member Modal State (Mobile OTP + optional Email)
   const [isMemberModalOpen, setIsMemberModalOpen] = useState(false);
-  const [identifierMode, setIdentifierMode] = useState<MemberIdentifierKind>('EMAIL');
   const [memberEmail, setMemberEmail] = useState('');
   const [memberPhone, setMemberPhone] = useState('');
   const [memberCountry, setMemberCountry] = useState<CountryDialOption['code']>('IN');
-  const [memberTargetUid, setMemberTargetUid] = useState('');
   const [memberName, setMemberName] = useState('');
   const [memberRole, setMemberRole] = useState<UserRole>('DEPARTMENT_STAFF');
   const [memberDeptId, setMemberDeptId] = useState('');
@@ -185,6 +192,21 @@ export const SettingsView: React.FC = () => {
   const [lookupChecking, setLookupChecking] = useState(false);
   const [lookupResult, setLookupResult] = useState<MemberLookupResult | null>(null);
   const [confirmExistingAccount, setConfirmExistingAccount] = useState(false);
+  // Mobile OTP verification state (proof token kept strictly in transient ref, never rendered/logged)
+  const [otpSending, setOtpSending] = useState(false);
+  const [otpVerifying, setOtpVerifying] = useState(false);
+  const [otpSentToE164, setOtpSentToE164] = useState<string | null>(null);
+  const [otpCodeInput, setOtpCodeInput] = useState('');
+  const [otpConfirmation, setOtpConfirmation] = useState<ConfirmationResult | null>(null);
+  const [verifiedPhoneMeta, setVerifiedPhoneMeta] = useState<{
+    phone: string;
+    uid: string;
+    isExistingAccount: boolean;
+    belongsToOtherRestaurant: boolean;
+    displayName: string | null;
+  } | null>(null);
+  const [otpInfoBanner, setOtpInfoBanner] = useState<string | null>(null);
+  const phoneOtpProofTokenRef = useRef<string | null>(null);
   const [memberSaving, setMemberSaving] = useState(false);
   const [memberError, setMemberError] = useState<string | null>(null);
   const [memberSuccess, setMemberSuccess] = useState<string | null>(null);
@@ -551,56 +573,23 @@ export const SettingsView: React.FC = () => {
     await deleteDoc(deptRef);
   };
 
-  const getPrimaryLookupInput = (): string => {
-    if (identifierMode === 'EMAIL') return memberEmail.trim();
-    if (identifierMode === 'PHONE') return memberPhone.trim();
-    return memberTargetUid.trim();
-  };
-
-  const runAccountLookup = async (): Promise<MemberLookupResult | null> => {
-    if (!activeRestaurantId) return null;
-    const primaryInput = getPrimaryLookupInput();
-    if (!primaryInput) {
-      setMemberError(
-        identifierMode === 'EMAIL'
-          ? 'Please enter an email address first.'
-          : identifierMode === 'PHONE'
-          ? 'Please enter a phone number first.'
-          : 'Please enter a Firebase User ID first.'
-      );
-      return null;
-    }
-
-    setLookupChecking(true);
-    setMemberError(null);
-    setConfirmExistingAccount(false);
-    try {
-      const res = await lookupTeamMemberCandidate(activeRestaurantId, {
-        mode: identifierMode,
-        identifier: primaryInput,
-        countryCode: memberCountry,
-      });
-      if (!res.success) {
-        setLookupResult(null);
-        setMemberError(res.error || 'Could not validate this identifier.');
-        return null;
-      }
-      setLookupResult(res);
-      if (res.resolvedDisplayName && !memberName.trim()) {
-        setMemberName(res.resolvedDisplayName);
-      }
-      return res;
-    } finally {
-      setLookupChecking(false);
-    }
+  const clearPhoneOtpState = () => {
+    clearTeamMemberOtpRecaptcha('add-member-recaptcha-container');
+    phoneOtpProofTokenRef.current = null;
+    setOtpSending(false);
+    setOtpVerifying(false);
+    setOtpSentToE164(null);
+    setOtpCodeInput('');
+    setOtpConfirmation(null);
+    setVerifiedPhoneMeta(null);
+    setOtpInfoBanner(null);
   };
 
   const resetAddMemberForm = () => {
-    setIdentifierMode('EMAIL');
+    clearPhoneOtpState();
     setMemberEmail('');
     setMemberPhone('');
     setMemberCountry('IN');
-    setMemberTargetUid('');
     setMemberName('');
     setMemberRole('DEPARTMENT_STAFF');
     setMemberDeptId('');
@@ -612,10 +601,189 @@ export const SettingsView: React.FC = () => {
     setMemberSuccess(null);
   };
 
+  const runEmailAccountLookup = async (): Promise<MemberLookupResult | null> => {
+    if (!activeRestaurantId) return null;
+    const trimmedEmail = memberEmail.trim();
+    if (!trimmedEmail) {
+      setMemberError('Please enter an email address first.');
+      return null;
+    }
+
+    setLookupChecking(true);
+    setMemberError(null);
+    setConfirmExistingAccount(false);
+    try {
+      const res = await lookupTeamMemberCandidate(activeRestaurantId, {
+        mode: 'EMAIL',
+        identifier: trimmedEmail,
+      });
+      if (!res.success) {
+        setLookupResult(null);
+        setMemberError(res.error || 'Could not validate this email address.');
+        return null;
+      }
+      if (res.lookupCase === 'ALREADY_IN_RESTAURANT') {
+        setLookupResult({ ...res, message: 'Member already exists' });
+        setMemberError('Member already exists');
+        return { ...res, message: 'Member already exists' };
+      }
+      setLookupResult(res);
+      if (res.resolvedDisplayName && !memberName.trim()) {
+        setMemberName(res.resolvedDisplayName);
+      }
+      return res;
+    } finally {
+      setLookupChecking(false);
+    }
+  };
+
+  const handleSendMemberPhoneOtp = async () => {
+    if (!activeRestaurantId) return;
+    setMemberError(null);
+    setMemberSuccess(null);
+    setOtpInfoBanner(null);
+
+    const validation = normalizeAndValidatePhoneNumber(memberPhone, memberCountry);
+    if (!validation.isValid || !validation.e164) {
+      setMemberError(validation.error || 'Please enter a valid mobile number.');
+      return;
+    }
+
+    try {
+      setOtpSending(true);
+
+      // Pre-OTP duplicate & existing STOQO account check (avoids unnecessary SMS)
+      const phoneLookup = await lookupTeamMemberCandidate(activeRestaurantId, {
+        mode: 'PHONE',
+        identifier: validation.e164,
+        countryCode: memberCountry,
+      });
+
+      if (!phoneLookup.success) {
+        setMemberError(phoneLookup.error || 'Unable to validate this mobile number.');
+        return;
+      }
+
+      if (phoneLookup.lookupCase === 'ALREADY_IN_RESTAURANT') {
+        setLookupResult({ ...phoneLookup, message: 'Member already exists' });
+        setMemberError('Member already exists');
+        return;
+      }
+
+      // If email was also entered, ensure email is not already in this restaurant
+      if (memberEmail.trim()) {
+        const emailLookup = await lookupTeamMemberCandidate(activeRestaurantId, {
+          mode: 'EMAIL',
+          identifier: memberEmail.trim(),
+        });
+        if (!emailLookup.success) {
+          setMemberError(emailLookup.error || 'Please enter a valid email address.');
+          return;
+        }
+        if (emailLookup.lookupCase === 'ALREADY_IN_RESTAURANT') {
+          setLookupResult({ ...emailLookup, message: 'Member already exists' });
+          setMemberError('Member already exists');
+          return;
+        }
+      }
+
+      if (phoneLookup.resolvedDisplayName && !memberName.trim()) {
+        setMemberName(phoneLookup.resolvedDisplayName);
+      }
+      setLookupResult(phoneLookup);
+
+      // Send real Firebase Phone Auth OTP on isolated secondary auth instance (owner stays signed in!)
+      const confirmation = await sendTeamMemberPhoneOtp(
+        validation.e164,
+        'add-member-recaptcha-container'
+      );
+      setOtpConfirmation(confirmation);
+      setOtpSentToE164(validation.e164);
+      setOtpCodeInput('');
+      setVerifiedPhoneMeta(null);
+      phoneOtpProofTokenRef.current = null;
+      setOtpInfoBanner(
+        `OTP sent to ${validation.e164}. Enter the 6-digit SMS code below to verify before granting access.`
+      );
+    } catch (err: any) {
+      setOtpConfirmation(null);
+      setOtpSentToE164(null);
+      setMemberError(formatTeamPhoneOtpError(err));
+    } finally {
+      setOtpSending(false);
+    }
+  };
+
+  const handleVerifyMemberPhoneOtp = async () => {
+    if (!activeRestaurantId || !otpConfirmation || !otpSentToE164) {
+      setMemberError('Please send an OTP to the mobile number first.');
+      return;
+    }
+
+    const cleanedOtp = otpCodeInput.replace(/\D/g, '');
+    if (cleanedOtp.length !== 6) {
+      setMemberError('Please enter the 6-digit OTP code.');
+      return;
+    }
+
+    setMemberError(null);
+    setMemberSuccess(null);
+
+    try {
+      setOtpVerifying(true);
+      const verified = await confirmTeamMemberPhoneOtp({
+        restaurantId: activeRestaurantId,
+        e164Phone: otpSentToE164,
+        countryCode: memberCountry,
+        otpCode: cleanedOtp,
+        confirmationResult: otpConfirmation,
+        fullName: memberName.trim() || undefined,
+      });
+
+      phoneOtpProofTokenRef.current = verified.proofToken;
+      setVerifiedPhoneMeta({
+        phone: verified.verifiedPhone,
+        uid: verified.verifiedUid,
+        isExistingAccount: verified.isExistingAccount,
+        belongsToOtherRestaurant: verified.belongsToOtherRestaurant,
+        displayName: verified.displayName,
+      });
+      setOtpConfirmation(null);
+      setOtpCodeInput('');
+      setOtpInfoBanner(null);
+
+      if (verified.displayName && !memberName.trim()) {
+        setMemberName(verified.displayName);
+      }
+
+      setMemberSuccess(
+        verified.belongsToOtherRestaurant
+          ? `Mobile number ${verified.verifiedPhone} verified! Existing STOQO account detected — you can now add them to ${activeRestaurant?.name || 'this restaurant'} with an independent role & department.`
+          : verified.isExistingAccount
+          ? `Mobile number ${verified.verifiedPhone} verified! Existing Firebase account will be linked without creating a duplicate.`
+          : `Mobile number ${verified.verifiedPhone} verified via Firebase OTP. Click "Add Team Member" to grant access.`
+      );
+    } catch (err: any) {
+      phoneOtpProofTokenRef.current = null;
+      setVerifiedPhoneMeta(null);
+      if (err?.code === 'ALREADY_IN_RESTAURANT') {
+        setLookupResult({
+          success: true,
+          lookupCase: 'ALREADY_IN_RESTAURANT',
+          message: 'Member already exists',
+        });
+        setMemberError('Member already exists');
+      } else {
+        setMemberError(formatTeamPhoneOtpError(err));
+      }
+    } finally {
+      setOtpVerifying(false);
+    }
+  };
+
   const handleAddTeamMember = async (e: React.FormEvent) => {
     e.preventDefault();
     setMemberError(null);
-    setMemberSuccess(null);
 
     if (!activeRestaurantId || !activeRestaurant) {
       setMemberError('No active restaurant selected.');
@@ -627,75 +795,95 @@ export const SettingsView: React.FC = () => {
       return;
     }
 
-    if (!memberName.trim() || memberName.trim().length < 2) {
-      setMemberError('Please enter a valid staff full name.');
+    const trimmedName = memberName.trim();
+    if (!trimmedName || trimmedName.length < 2) {
+      setMemberError('Please enter a valid Staff Full Name.');
       return;
     }
 
-    const primaryInput = getPrimaryLookupInput();
-    if (!primaryInput) {
-      setMemberError('Please provide an email address, phone number, or user ID.');
+    const trimmedPhone = memberPhone.trim();
+    const trimmedEmail = memberEmail.trim();
+
+    if (!trimmedPhone && !trimmedEmail) {
+      setMemberError('Please provide a Mobile Number, an Email Address, or both.');
       return;
     }
 
-    // Run lookup first if not already checked or if identifier changed
-    let verifiedLookup = lookupResult;
-    if (!verifiedLookup || verifiedLookup.identifierKind !== identifierMode) {
-      verifiedLookup = await runAccountLookup();
-      if (!verifiedLookup) return;
-    }
+    // If Mobile Number is provided, strictly require completed Firebase OTP verification
+    let normalizedPhoneE164: string | undefined;
+    if (trimmedPhone) {
+      const phoneCheck = normalizeAndValidatePhoneNumber(trimmedPhone, memberCountry);
+      if (!phoneCheck.isValid || !phoneCheck.e164) {
+        setMemberError(phoneCheck.error || 'Please enter a valid mobile number.');
+        return;
+      }
+      normalizedPhoneE164 = phoneCheck.e164;
 
-    if (verifiedLookup.lookupCase === 'ALREADY_IN_RESTAURANT') {
-      setMemberError('This member is already added to your restaurant.');
-      return;
+      if (
+        !verifiedPhoneMeta ||
+        verifiedPhoneMeta.phone !== normalizedPhoneE164 ||
+        !phoneOtpProofTokenRef.current
+      ) {
+        setMemberError(
+          'Please send and verify the Firebase OTP for this mobile number before granting access.'
+        );
+        return;
+      }
+    } else if (trimmedEmail) {
+      // Email-only flow: run account lookup if not already checked
+      let emailLookup = lookupResult;
+      if (!emailLookup || emailLookup.identifierKind !== 'EMAIL') {
+        emailLookup = await runEmailAccountLookup();
+        if (!emailLookup) return;
+      }
+      if (emailLookup.lookupCase === 'ALREADY_IN_RESTAURANT') {
+        setMemberError('Member already exists');
+        return;
+      }
+      if (emailLookup.lookupCase === 'EXISTS_OTHER_RESTAURANT' && !confirmExistingAccount) {
+        setMemberError(
+          'Please confirm adding this existing STOQO account to your restaurant using the confirmation checkbox below.'
+        );
+        return;
+      }
     }
-
-    if (verifiedLookup.lookupCase === 'EXISTS_OTHER_RESTAURANT' && !confirmExistingAccount) {
-      setMemberError(
-        'Please confirm adding this existing STOQO account to your restaurant using the confirmation box below.'
-      );
-      return;
-    }
-
-    const callerRole = (activeRole as UserRole) || 'OWNER';
 
     try {
       setMemberSaving(true);
       const selectedDept = departments.find((d) => d.id === memberDeptId);
       const customPerms = buildCustomDiffFromRole(memberRole, memberPermsDraft);
 
-      const res = await addActiveTeamMember(
-        activeRestaurantId,
-        activeRestaurant.name,
-        {
-          uid: user.uid,
-          name: userProfile?.name || user.displayName || 'Authorized Manager',
-          role: callerRole,
-        },
-        {
-          fullName: memberName.trim(),
-          email: memberEmail.trim() || undefined,
-          phone: memberPhone.trim() || undefined,
-          targetUid: memberTargetUid.trim() || undefined,
-          identifierMode,
-          countryCode: memberCountry,
-          role: memberRole,
-          permissions: customPerms,
-          departmentId: memberDeptId || null,
-          departmentName: selectedDept?.name || null,
-          confirmExistingAccount,
-        }
-      );
+      const res = await authorizeTeamMemberApi({
+        restaurantId: activeRestaurantId,
+        fullName: trimmedName,
+        phone: normalizedPhoneE164,
+        email: trimmedEmail || undefined,
+        countryCode: memberCountry,
+        role: memberRole,
+        permissions: customPerms,
+        departmentId: memberDeptId || null,
+        departmentName: selectedDept?.name || null,
+        confirmExistingAccount: normalizedPhoneE164 ? true : confirmExistingAccount,
+        memberPhoneIdToken: normalizedPhoneE164 ? phoneOtpProofTokenRef.current : undefined,
+      });
 
-      if (!res.success) {
+      if (!res.ok) {
+        if (res.code === 'ALREADY_IN_RESTAURANT') {
+          setLookupResult({
+            success: true,
+            lookupCase: 'ALREADY_IN_RESTAURANT',
+            message: 'Member already exists',
+          });
+          setMemberError('Member already exists');
+          return;
+        }
         if (res.requiresExistingAccountConfirmation) {
           setLookupResult({
             success: true,
             lookupCase: 'EXISTS_OTHER_RESTAURANT',
-            identifierKind: identifierMode,
-            normalizedIdentifier: primaryInput,
+            identifierKind: 'EMAIL',
+            normalizedIdentifier: trimmedEmail,
             resolvedUid: res.resolvedUid,
-            resolvedDisplayName: res.resolvedDisplayName,
             message: res.error,
           });
         }
@@ -705,16 +893,16 @@ export const SettingsView: React.FC = () => {
 
       setTeamBanner({
         type: 'success',
-        text:
-          res.membershipStatus === 'ACTIVE'
-            ? `${memberName.trim()} added as ${memberRole} (Active immediately).`
-            : `${memberName.trim()} invited as ${memberRole}. Access activates automatically on first login.`,
+        text: normalizedPhoneE164
+          ? `${trimmedName} verified via Mobile OTP and added as ${memberRole} (Active immediately).`
+          : res.membershipStatus === 'ACTIVE'
+          ? `${trimmedName} added as ${memberRole} (Active immediately).`
+          : `${trimmedName} invited as ${memberRole}. Access activates automatically on first login.`,
       });
       setTimeout(() => setTeamBanner(null), 5000);
       resetAddMemberForm();
       setIsMemberModalOpen(false);
     } catch (err: any) {
-      console.error('[handleAddTeamMember] Error authorizing team member:', err);
       setMemberError(err?.message || 'Unable to add team member. Please try again.');
     } finally {
       setMemberSaving(false);
@@ -1698,20 +1886,23 @@ export const SettingsView: React.FC = () => {
         </form>
       </Modal>
 
-      {/* Add Team Member Modal (Email, Phone, or UID + Account Detection) */}
+      {/* Add Team Member Modal (Mobile Number Firebase OTP + Optional Email) */}
       <Modal
         isOpen={isMemberModalOpen}
         onClose={() => {
-          if (!memberSaving) {
+          if (!memberSaving && !otpSending && !otpVerifying) {
             setIsMemberModalOpen(false);
             resetAddMemberForm();
           }
         }}
         title="Add Team Member"
-        subtitle={`Authorize access for ${activeRestaurant?.name || 'this restaurant'} using Email, Phone, or User ID`}
+        subtitle={`Authorize staff access for ${activeRestaurant?.name || 'this restaurant'} using Mobile Number (OTP), Email Address, or both`}
         maxWidth="lg"
       >
         <form onSubmit={handleAddTeamMember} className="space-y-4">
+          {/* Isolated reCAPTCHA anchor for Firebase Phone Auth OTP */}
+          <div id="add-member-recaptcha-container" />
+
           {memberError && (
             <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-start gap-2">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
@@ -1730,181 +1921,265 @@ export const SettingsView: React.FC = () => {
             </div>
           )}
 
-          {/* Identifier Mode Tabs */}
+          {/* 1. Staff Full Name (Required) */}
           <div>
-            <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1.5">
-              Lookup & Login Method
+            <label
+              htmlFor="member-full-name-input"
+              className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1"
+            >
+              Staff Full Name *
             </label>
-            <div className="grid grid-cols-3 gap-2">
-              {(
-                [
-                  { id: 'EMAIL', label: 'Email Address', icon: Mail },
-                  { id: 'PHONE', label: 'Phone OTP', icon: Phone },
-                  { id: 'UID', label: 'User ID (UID)', icon: KeyRound },
-                ] as const
-              ).map((opt) => {
-                const Icon = opt.icon;
-                const active = identifierMode === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    disabled={memberSaving}
-                    onClick={() => {
-                      setIdentifierMode(opt.id);
-                      setLookupResult(null);
-                      setConfirmExistingAccount(false);
-                      setMemberError(null);
+            <input
+              id="member-full-name-input"
+              type="text"
+              required
+              disabled={memberSaving}
+              placeholder="e.g. Chef Rahul Verma"
+              value={memberName}
+              onChange={(e) => {
+                setMemberName(e.target.value);
+                if (memberError) setMemberError(null);
+              }}
+              className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500 disabled:bg-stone-100"
+            />
+          </div>
+
+          {/* Contact Methods Hint */}
+          <div className="rounded-lg bg-stone-50 border border-stone-200 px-3 py-2 text-[11px] text-stone-600">
+            Add a member using <strong>Mobile Number only</strong>, <strong>Email Address only</strong>, or <strong>both</strong> (at least one contact method is required). Mobile numbers must be verified via Firebase OTP before access is granted.
+          </div>
+
+          {/* 2. Mobile Number (Country Code default +91 India) + Firebase OTP Verification */}
+          <div className="space-y-2.5 p-3 rounded-xl border border-stone-200 bg-white">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="member-phone-input"
+                className="block text-xs font-bold text-stone-700 uppercase tracking-wider"
+              >
+                Mobile Number (Firebase OTP)
+              </label>
+              {verifiedPhoneMeta ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  OTP Verified
+                </span>
+              ) : memberPhone.trim() ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800">
+                  OTP Required
+                </span>
+              ) : (
+                <span className="text-[11px] text-stone-400">Optional if Email provided</span>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2">
+              <select
+                id="member-country-code-select"
+                aria-label="Country code"
+                value={memberCountry}
+                disabled={memberSaving || otpSending || otpVerifying}
+                onChange={(e) => {
+                  setMemberCountry(e.target.value as CountryDialOption['code']);
+                  clearPhoneOtpState();
+                  setLookupResult(null);
+                  setMemberError(null);
+                  setMemberSuccess(null);
+                }}
+                className="px-2.5 py-2 text-xs font-medium border border-stone-300 rounded-lg bg-stone-50 text-stone-800"
+              >
+                {SUPPORTED_COUNTRIES.map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {c.name} ({c.dialCode})
+                  </option>
+                ))}
+              </select>
+              <div className="relative flex-1 flex items-center">
+                <Phone className="w-3.5 h-3.5 text-stone-400 absolute left-3 pointer-events-none" />
+                <input
+                  id="member-phone-input"
+                  type="tel"
+                  inputMode="tel"
+                  disabled={memberSaving || otpSending || otpVerifying}
+                  placeholder="e.g. 9876543210"
+                  value={memberPhone}
+                  onChange={(e) => {
+                    setMemberPhone(e.target.value);
+                    if (otpSentToE164 || verifiedPhoneMeta || phoneOtpProofTokenRef.current) {
+                      clearPhoneOtpState();
+                    }
+                    setLookupResult(null);
+                    setMemberError(null);
+                    setMemberSuccess(null);
+                  }}
+                  className="w-full pl-8 pr-3 py-2 text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500 disabled:bg-stone-100"
+                />
+              </div>
+              {memberPhone.trim() && !verifiedPhoneMeta && (
+                <button
+                  id="send-member-otp-btn"
+                  type="button"
+                  disabled={otpSending || otpVerifying || memberSaving}
+                  onClick={handleSendMemberPhoneOtp}
+                  className="px-3.5 py-2 bg-[#0D2149] hover:bg-[#14326B] text-white rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50 transition-colors"
+                >
+                  {otpSending ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Sending OTP...</span>
+                    </>
+                  ) : (
+                    <span>{otpSentToE164 ? 'Resend OTP' : 'Send OTP'}</span>
+                  )}
+                </button>
+              )}
+              {verifiedPhoneMeta && (
+                <button
+                  type="button"
+                  disabled={memberSaving}
+                  onClick={() => {
+                    clearPhoneOtpState();
+                    setMemberSuccess(null);
+                  }}
+                  className="px-3 py-2 bg-stone-100 hover:bg-stone-200 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold shrink-0"
+                >
+                  Change
+                </button>
+              )}
+            </div>
+
+            {memberPhone.trim() && !verifiedPhoneMeta && (() => {
+              const preview = normalizeAndValidatePhoneNumber(memberPhone, memberCountry);
+              return preview.isValid ? (
+                <p className="text-[11px] text-emerald-700">
+                  Mobile format: <span className="font-mono font-semibold">{preview.e164}</span>
+                </p>
+              ) : null;
+            })()}
+
+            {otpInfoBanner && !verifiedPhoneMeta && (
+              <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                <span>{otpInfoBanner}</span>
+              </div>
+            )}
+
+            {/* OTP Verification Code Box */}
+            {otpSentToE164 && !verifiedPhoneMeta && (
+              <div className="pt-2 border-t border-stone-100 space-y-2">
+                <label
+                  htmlFor="member-otp-code-input"
+                  className="block text-[11px] font-bold text-stone-700 uppercase tracking-wider"
+                >
+                  Enter 6-Digit SMS OTP sent to {otpSentToE164}
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="member-otp-code-input"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    disabled={otpVerifying || memberSaving}
+                    placeholder="6-digit OTP"
+                    value={otpCodeInput}
+                    onChange={(e) => {
+                      setOtpCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6));
+                      if (memberError) setMemberError(null);
                     }}
-                    className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors min-h-[40px] ${
-                      active
-                        ? 'bg-[#0D2149] text-white border-[#0D2149]'
-                        : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100'
-                    }`}
+                    className="flex-1 px-3 py-2 text-sm font-mono font-bold tracking-widest text-center border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500"
+                  />
+                  <button
+                    id="verify-member-otp-btn"
+                    type="button"
+                    disabled={otpVerifying || otpCodeInput.length !== 6 || memberSaving}
+                    onClick={handleVerifyMemberPhoneOtp}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50 transition-colors"
                   >
-                    <Icon className="w-3.5 h-3.5 shrink-0" />
-                    <span>{opt.label}</span>
+                    {otpVerifying ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Verifying...</span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Verify OTP</span>
+                      </>
+                    )}
                   </button>
-                );
-              })}
+                </div>
+              </div>
+            )}
+
+            {verifiedPhoneMeta && (
+              <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs space-y-1">
+                <p className="font-semibold flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>Verified mobile number: {verifiedPhoneMeta.phone}</span>
+                </p>
+                {verifiedPhoneMeta.belongsToOtherRestaurant && (
+                  <p className="text-[11px] text-emerald-800">
+                    Existing STOQO user from another restaurant detected — will be linked to{' '}
+                    <strong>{activeRestaurant?.name || 'this restaurant'}</strong> with an independent role &amp; department (no duplicate account created).
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 3. Email Address (Optional) */}
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label
+                htmlFor="member-email-input"
+                className="block text-xs font-bold text-stone-700 uppercase tracking-wider"
+              >
+                Email Address (Optional)
+              </label>
+              <span className="text-[11px] text-stone-400">
+                {memberPhone.trim() ? 'Optional backup / Google login' : 'Required if Mobile Number is blank'}
+              </span>
+            </div>
+            <div className="flex gap-2">
+              <div className="relative flex-1 flex items-center">
+                <Mail className="w-3.5 h-3.5 text-stone-400 absolute left-3 pointer-events-none" />
+                <input
+                  id="member-email-input"
+                  type="email"
+                  disabled={memberSaving}
+                  placeholder="e.g. rahul@restaurant.com"
+                  value={memberEmail}
+                  onChange={(e) => {
+                    setMemberEmail(e.target.value);
+                    if (!memberPhone.trim()) {
+                      setLookupResult(null);
+                    }
+                    setConfirmExistingAccount(false);
+                    if (memberError) setMemberError(null);
+                  }}
+                  className="w-full pl-8 pr-3 py-2 text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500 disabled:bg-stone-100"
+                />
+              </div>
+              {memberEmail.trim() && !memberPhone.trim() && (
+                <button
+                  id="check-member-account-btn"
+                  type="button"
+                  disabled={lookupChecking || memberSaving}
+                  onClick={runEmailAccountLookup}
+                  className="px-3 py-2 bg-stone-100 hover:bg-stone-200 border border-stone-300 text-stone-800 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+                >
+                  {lookupChecking ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5" />
+                  )}
+                  <span>Check Account</span>
+                </button>
+              )}
             </div>
           </div>
 
-          {/* Primary Identifier Input + Account Check */}
-          <div>
-            {identifierMode === 'EMAIL' && (
-              <div>
-                <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
-                  Member Email Address *
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    id="member-email-input"
-                    type="email"
-                    required
-                    disabled={memberSaving}
-                    placeholder="e.g. rahul@restaurant.com"
-                    value={memberEmail}
-                    onChange={(e) => {
-                      setMemberEmail(e.target.value);
-                      setLookupResult(null);
-                      setConfirmExistingAccount(false);
-                    }}
-                    className="flex-1 px-3 py-2 text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500 disabled:bg-stone-100"
-                  />
-                  <button
-                    id="check-member-account-btn"
-                    type="button"
-                    disabled={lookupChecking || memberSaving}
-                    onClick={runAccountLookup}
-                    className="px-3 py-2 bg-stone-100 hover:bg-stone-200 border border-stone-300 text-stone-800 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
-                  >
-                    {lookupChecking ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Search className="w-3.5 h-3.5" />
-                    )}
-                    <span>Check Account</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {identifierMode === 'PHONE' && (
-              <div>
-                <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
-                  Member Phone Number (OTP Login) *
-                </label>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <select
-                    value={memberCountry}
-                    disabled={memberSaving}
-                    onChange={(e) => {
-                      setMemberCountry(e.target.value as CountryDialOption['code']);
-                      setLookupResult(null);
-                      setConfirmExistingAccount(false);
-                    }}
-                    className="px-2.5 py-2 text-xs border border-stone-300 rounded-lg bg-white"
-                  >
-                    {SUPPORTED_COUNTRIES.map((c) => (
-                      <option key={c.code} value={c.code}>
-                        {c.name} ({c.dialCode})
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    id="member-phone-input"
-                    type="tel"
-                    required
-                    disabled={memberSaving}
-                    placeholder="e.g. 9876543210"
-                    value={memberPhone}
-                    onChange={(e) => {
-                      setMemberPhone(e.target.value);
-                      setLookupResult(null);
-                      setConfirmExistingAccount(false);
-                    }}
-                    className="flex-1 px-3 py-2 text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500 disabled:bg-stone-100"
-                  />
-                  <button
-                    id="check-member-account-btn"
-                    type="button"
-                    disabled={lookupChecking || memberSaving}
-                    onClick={runAccountLookup}
-                    className="px-3 py-2 bg-stone-100 hover:bg-stone-200 border border-stone-300 text-stone-800 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
-                  >
-                    {lookupChecking ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Search className="w-3.5 h-3.5" />
-                    )}
-                    <span>Check Account</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {identifierMode === 'UID' && (
-              <div>
-                <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
-                  Firebase User ID (UID) *
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    id="member-uid-input"
-                    type="text"
-                    required
-                    disabled={memberSaving}
-                    placeholder="Paste user's STOQO Firebase UID"
-                    value={memberTargetUid}
-                    onChange={(e) => {
-                      setMemberTargetUid(e.target.value);
-                      setLookupResult(null);
-                      setConfirmExistingAccount(false);
-                    }}
-                    className="flex-1 px-3 py-2 text-xs font-mono border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500 disabled:bg-stone-100"
-                  />
-                  <button
-                    id="check-member-account-btn"
-                    type="button"
-                    disabled={lookupChecking || memberSaving}
-                    onClick={runAccountLookup}
-                    className="px-3 py-2 bg-stone-100 hover:bg-stone-200 border border-stone-300 text-stone-800 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
-                  >
-                    {lookupChecking ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Search className="w-3.5 h-3.5" />
-                    )}
-                    <span>Check Account</span>
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Account Detection Result Banner (Cases A / B / C) */}
-          {lookupResult && (
+          {/* Account Detection Result Banner (Email-only or Pre-OTP info) */}
+          {lookupResult && !verifiedPhoneMeta && (
             <div
               className={`p-3 rounded-lg border text-xs space-y-2 ${
                 lookupResult.lookupCase === 'ALREADY_IN_RESTAURANT'
@@ -1932,7 +2207,7 @@ export const SettingsView: React.FC = () => {
                 </div>
               </div>
 
-              {lookupResult.lookupCase === 'EXISTS_OTHER_RESTAURANT' && (
+              {lookupResult.lookupCase === 'EXISTS_OTHER_RESTAURANT' && !memberPhone.trim() && (
                 <label className="flex items-start gap-2 pt-2 border-t border-indigo-200/70 cursor-pointer">
                   <input
                     id="confirm-existing-stoqo-account-checkbox"
@@ -1945,67 +2220,21 @@ export const SettingsView: React.FC = () => {
                     className="mt-0.5 rounded border-indigo-300 text-indigo-700 focus:ring-indigo-500"
                   />
                   <span className="text-[11px] font-semibold text-indigo-950">
-                    Confirm: Add this existing STOQO account to {activeRestaurant?.name || 'this restaurant'} with an independent role &amp; permissions (no duplicate account will be created).
+                    Confirm: Add this existing STOQO account to {activeRestaurant?.name || 'this restaurant'} with an independent role &amp; department (no duplicate account will be created).
                   </span>
                 </label>
               )}
             </div>
           )}
 
+          {/* 4. Role & Department Assigned */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
-                Staff Full Name *
-              </label>
-              <input
-                id="member-full-name-input"
-                type="text"
-                required
-                disabled={memberSaving}
-                placeholder="e.g. Chef Rahul Verma"
-                value={memberName}
-                onChange={(e) => setMemberName(e.target.value)}
-                className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500 disabled:bg-stone-100"
-              />
-            </div>
-
-            {identifierMode !== 'EMAIL' && (
-              <div>
-                <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
-                  Optional Email (Secondary)
-                </label>
-                <input
-                  type="email"
-                  disabled={memberSaving}
-                  placeholder="Optional backup email"
-                  value={memberEmail}
-                  onChange={(e) => setMemberEmail(e.target.value)}
-                  className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500 disabled:bg-stone-100"
-                />
-              </div>
-            )}
-
-            {identifierMode === 'EMAIL' && (
-              <div>
-                <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
-                  Optional Phone (Secondary)
-                </label>
-                <input
-                  type="tel"
-                  disabled={memberSaving}
-                  placeholder="e.g. +919876543210"
-                  value={memberPhone}
-                  onChange={(e) => setMemberPhone(e.target.value)}
-                  className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-amber-500 disabled:bg-stone-100"
-                />
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
-                Assigned Role *
+              <label
+                htmlFor="member-role-select"
+                className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1"
+              >
+                Role *
               </label>
               <select
                 id="member-role-select"
@@ -2030,7 +2259,10 @@ export const SettingsView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
+              <label
+                htmlFor="member-department-select"
+                className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1"
+              >
                 Department Assigned
               </label>
               <select
@@ -2077,7 +2309,7 @@ export const SettingsView: React.FC = () => {
           <div className="pt-3 flex justify-end gap-2 border-t border-stone-100">
             <button
               type="button"
-              disabled={memberSaving}
+              disabled={memberSaving || otpSending || otpVerifying}
               onClick={() => {
                 setIsMemberModalOpen(false);
                 resetAddMemberForm();
@@ -2092,20 +2324,25 @@ export const SettingsView: React.FC = () => {
               disabled={
                 memberSaving ||
                 lookupChecking ||
-                lookupResult?.lookupCase === 'ALREADY_IN_RESTAURANT'
+                otpSending ||
+                otpVerifying ||
+                lookupResult?.lookupCase === 'ALREADY_IN_RESTAURANT' ||
+                (Boolean(memberPhone.trim()) && !verifiedPhoneMeta) ||
+                (!memberPhone.trim() && !memberEmail.trim())
               }
               className="flex items-center gap-1.5 px-5 py-2 bg-stone-900 hover:bg-stone-800 text-white text-xs font-semibold rounded-lg disabled:opacity-50 transition-colors"
             >
               {memberSaving ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Adding Member...</span>
+                  <span>Authorizing Member...</span>
                 </>
               ) : (
                 <span>
-                  {lookupResult?.lookupCase === 'EXISTS_OTHER_RESTAURANT'
+                  {verifiedPhoneMeta?.belongsToOtherRestaurant ||
+                  lookupResult?.lookupCase === 'EXISTS_OTHER_RESTAURANT'
                     ? 'Add Existing User to Restaurant'
-                    : 'Save Team Member'}
+                    : 'Add Team Member'}
                 </span>
               )}
             </button>

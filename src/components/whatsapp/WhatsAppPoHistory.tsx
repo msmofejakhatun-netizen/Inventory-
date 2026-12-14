@@ -11,7 +11,7 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { collection, query, where, onSnapshot } from 'firebase/firestore';
-import { db } from '../../firebase';
+import { db } from '../../firebase/config';
 import { PurchaseOrder, WhatsAppMessageRecord } from '../../types';
 
 interface Props {

@@ -103,6 +103,30 @@ service cloud.firestore {
       return status in ['RECEIVED', 'FULFILLED', 'CANCELLED'];
     }
 
+    function isValidPhoneOtpVerification(data, uid) {
+      return data.keys().hasAll(['uid', 'phone', 'verifiedAt', 'method']) &&
+             data.keys().hasOnly(['uid', 'phone', 'verifiedAt', 'method', 'lastVerifiedRestaurantId']) &&
+             data.uid == uid &&
+             data.uid == request.auth.uid &&
+             data.phone is string &&
+             data.phone.size() >= 8 &&
+             data.phone.size() <= 30 &&
+             matchesAuthPhone(data.phone) &&
+             isIsoTimestampString(data.verifiedAt) &&
+             data.method == 'FIREBASE_PHONE_OTP' &&
+             (!('lastVerifiedRestaurantId' in data) || isValidId(data.lastVerifiedRestaurantId));
+    }
+
+    function hasVerifiedPhoneOtpProof(targetUid, phoneVal) {
+      return isValidId(targetUid) &&
+             phoneVal is string &&
+             phoneVal.size() >= 8 &&
+             phoneVal.size() <= 30 &&
+             exists(/databases/$(database)/documents/phoneOtpVerifications/$(targetUid)) &&
+             get(/databases/$(database)/documents/phoneOtpVerifications/$(targetUid)).data.phone == phoneVal &&
+             get(/databases/$(database)/documents/phoneOtpVerifications/$(targetUid)).data.method == 'FIREBASE_PHONE_OTP';
+    }
+
     function isValidBillCorrection(data, restaurantId, correctionId) {
       return data.id == correctionId &&
              data.restaurantId == restaurantId &&
@@ -551,6 +575,16 @@ service cloud.firestore {
                     );
     }
 
+    // Cryptographically Verified Firebase Phone OTP Proofs (writable ONLY by verified phone holder)
+    match /phoneOtpVerifications/{uid} {
+      allow get: if isValidId(uid) && (isUser(uid) || isPlatformAdmin());
+      allow list: if false;
+      allow create, update: if isValidId(uid) &&
+                            isUser(uid) &&
+                            isValidPhoneOtpVerification(request.resource.data, uid);
+      allow delete: if false;
+    }
+
     // Immutable Manual Cash/UPI/Bank Subscription Payment Audit Ledger (Platform Owner Only)
     match /manualSubscriptionPayments/{paymentRecordId} {
       allow get, list: if isPlatformAdmin();
@@ -640,7 +674,23 @@ service cloud.firestore {
                         request.resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF']
                       ) &&
                       (!('permissions' in request.resource.data) || request.resource.data.permissions is map) &&
-                      request.resource.data.authorizedByUid == request.auth.uid;
+                      request.resource.data.authorizedByUid == request.auth.uid &&
+                      (
+                        !('phone' in request.resource.data) ||
+                        request.resource.data.phone == '' ||
+                        request.resource.data.phone == null ||
+                        (
+                          request.resource.data.get('phoneVerificationMethod', '') == 'FIREBASE_PHONE_OTP' &&
+                          'targetUid' in request.resource.data &&
+                          hasVerifiedPhoneOtpProof(request.resource.data.targetUid, request.resource.data.phone)
+                        ) ||
+                        (
+                          'attachedUid' in request.resource.data &&
+                          isValidId(request.resource.data.attachedUid) &&
+                          exists(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.resource.data.attachedUid))
+                        ) ||
+                        exists(/databases/$(database)/documents/restaurants/$(restaurantId)/invitations/$(authorizationId))
+                      );
         allow update: if (
           isPlatformAdmin() &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'accountStatus', 'revokedAt', 'updatedAt'])
@@ -749,6 +799,15 @@ service cloud.firestore {
           (
             (isRestaurantOwner(restaurantId) && request.resource.data.role in ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF']) ||
             request.resource.data.role in ['STOREKEEPER', 'DEPARTMENT_STAFF']
+          ) &&
+          (
+            !('phone' in request.resource.data) ||
+            request.resource.data.phone == '' ||
+            request.resource.data.phone == null ||
+            (
+              request.resource.data.get('phoneVerificationMethod', '') == 'FIREBASE_PHONE_OTP' &&
+              hasVerifiedPhoneOtpProof(userId, request.resource.data.phone)
+            )
           )
         ) || (
           // Safe bootstrap for new restaurant OWNER membership

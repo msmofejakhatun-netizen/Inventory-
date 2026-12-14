@@ -12,6 +12,7 @@ import {
 } from './subscriptionCore.js';
 import { createAdminCore } from './adminCore.js';
 import { createProcurementCore } from './procurementCore.js';
+import { createTeamCore } from './teamCore.js';
 
 export {
   STOQO_PRO_MONTHLY_PLAN,
@@ -62,6 +63,13 @@ export function createApiRouter(deps: ApiRouterDependencies = {}) {
     nowMs: deps.nowMs,
   });
   router.use('/procurement', procurementRouter);
+
+  // Server-authoritative Team Member Mobile OTP Verification & Restaurant Authorization routes
+  const { teamRouter } = createTeamCore({
+    fetchImpl: deps.fetchImpl,
+    nowMs: deps.nowMs,
+  });
+  router.use('/team', teamRouter);
 
   // ============================================================================
   // PROTECTED AI ROUTES (ENFORCE AUTH + TENANT ISOLATION + RBAC + ENTITLEMENT)
