@@ -167,6 +167,8 @@ export async function sendPoViaWhatsAppApi(payload: {
   vendorId?: string;
   vendorPhone?: string;
   messageBody?: string;
+  messageKind?: 'INITIAL_PO' | 'UPDATED_PO' | 'RESEND_PO';
+  poRevisionTag?: string;
   po?: import('../types').PurchaseOrder;
   userUid: string;
   userName: string;

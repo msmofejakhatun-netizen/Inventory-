@@ -202,6 +202,8 @@ export interface PurchaseItemRow {
 
 export type PurchasePaymentStatus = 'UNPAID' | 'PARTIALLY_PAID' | 'PAID' | 'unpaid' | 'partially_paid' | 'paid';
 
+export type PurchaseBillStatus = 'LOCKED' | 'PARTIALLY_RECEIVED' | 'OPEN';
+
 export interface Purchase {
   id: string;
   billNumber: string;
@@ -228,6 +230,19 @@ export interface Purchase {
   poNumber?: string;
   receiveSubmissionId?: string;
   receivedAt?: string;
+  receivingBatchNumber?: number;
+  isLocked?: boolean;
+  billStatus?: PurchaseBillStatus;
+  lockedAt?: string;
+  lockedByUid?: string;
+  lockedByName?: string;
+  lockedReason?: string;
+  originalTotalAmount?: number;
+  correctedTotalAmount?: number;
+  correctionAdjustmentTotal?: number;
+  correctionCount?: number;
+  lastCorrectionAt?: string;
+  lastCorrectionId?: string;
   invoiceImageUrl?: string;
   invoiceImagePath?: string;
   recordedByUid: string;
@@ -237,12 +252,61 @@ export interface Purchase {
   updatedAt?: string;
 }
 
+export interface BillCorrectionItemDelta {
+  itemId: string;
+  itemName: string;
+  unit: string;
+  stockTreatment: PurchaseStockTreatment;
+  isCustomItem?: boolean;
+  previousQuantity: number;
+  correctedQuantity: number;
+  quantityDelta: number;
+  previousRate: number;
+  correctedRate: number;
+  rateDelta: number;
+  previousAmount: number;
+  correctedAmount: number;
+  amountDelta: number;
+  stockAdjusted: boolean;
+  previousItemStock?: number;
+  newItemStock?: number;
+  stockTransactionId?: string;
+}
+
+export interface BillCorrectionRecord {
+  id: string;
+  restaurantId: string;
+  originalBillId: string;
+  billNumber: string;
+  originalPoId?: string;
+  originalPoNumber?: string;
+  vendorId: string;
+  vendorName: string;
+  originalItems: PurchaseItemRow[];
+  correctedItems: PurchaseItemRow[];
+  itemDeltas: BillCorrectionItemDelta[];
+  previousAmount: number;
+  correctedAmount: number;
+  differenceAmount: number;
+  stockAdjusted: boolean;
+  stockAdjustmentTransactionIds: string[];
+  vendorBalanceAdjusted: boolean;
+  correctionReason: string;
+  actorUid: string;
+  actorName: string;
+  actorEmail?: string;
+  actorRole: 'OWNER' | 'SUPER_ADMIN';
+  idempotencyKey: string;
+  createdAt: string;
+}
+
 export type StockTransactionType =
   | 'PURCHASE_RECEIVE'
   | 'DEPT_ISSUE'
   | 'EMERGENCY_ISSUE'
   | 'WASTAGE'
-  | 'PHYSICAL_ADJUSTMENT';
+  | 'PHYSICAL_ADJUSTMENT'
+  | 'BILL_CORRECTION_ADJUSTMENT';
 
 export interface StockTransaction {
   id: string;
@@ -451,6 +515,49 @@ export interface PurchaseOrderItem {
   actualAmount?: number;
   previouslyReceivedQty?: number;
   itemStatus?: 'RECEIVED' | 'PARTIALLY_RECEIVED' | 'MISSING';
+  isAddedAfterCreation?: boolean;
+  addedAt?: string;
+  addedByUid?: string;
+  addedByName?: string;
+  isCustomItem?: boolean;
+  stockTreatment?: PurchaseStockTreatment;
+  category?: string;
+}
+
+export interface PurchaseOrderRevisionEntry {
+  id: string;
+  addedAt: string;
+  addedByUid: string;
+  addedByName: string;
+  addedByRole?: string;
+  poStatusAtAddition: PurchaseOrderStatus;
+  itemsAddedCount: number;
+  addedEstimatedAmount: number;
+  items: Array<{
+    itemId: string;
+    itemName: string;
+    unit: string;
+    orderedQty: number;
+    estimatedRate: number;
+    estimatedAmount: number;
+    isCustomItem?: boolean;
+  }>;
+  note?: string;
+}
+
+export interface PurchaseOrderReceivingEntry {
+  id: string;
+  purchaseId: string;
+  billNumber: string;
+  billDate: string;
+  receivedAt: string;
+  receivedByUid: string;
+  receivedByName: string;
+  itemsReceivedCount: number;
+  receivedAmount: number;
+  vendorInvoiceTotal: number;
+  poStatusAfter: PurchaseOrderStatus;
+  receiveSubmissionId?: string;
 }
 
 export interface PurchaseOrder {
@@ -461,6 +568,7 @@ export interface PurchaseOrder {
   vendorPhone?: string;
   status: PurchaseOrderStatus;
   items: PurchaseOrderItem[];
+  itemCount?: number;
   totalEstimatedAmount?: number; // legacy support
   estimatedTotal: number;
   actualReceivedTotal?: number;
@@ -472,6 +580,17 @@ export interface PurchaseOrder {
   receivedByName?: string;
   whatsappMessageId?: string;
   whatsappSessionInfo?: string;
+  hasPendingWhatsAppUpdate?: boolean;
+  lastItemsAddedAt?: string;
+  lastItemsAddedByUid?: string;
+  lastItemsAddedByName?: string;
+  lastUpdatedWhatsAppSentAt?: string;
+  whatsappDispatchCount?: number;
+  revisionHistory?: PurchaseOrderRevisionEntry[];
+  receivingHistory?: PurchaseOrderReceivingEntry[];
+  lockedAt?: string;
+  lockedByUid?: string;
+  lockedByName?: string;
   purchaseId?: string;
   invoiceId?: string;
   billNumber?: string;
@@ -937,6 +1056,9 @@ export interface WhatsAppMessageRecord {
   vendorPhone: string;
   messageId: string;
   status: WhatsAppMessageStatus;
+  mediaType?: string;
+  messageKind?: 'INITIAL_PO' | 'UPDATED_PO' | 'RESEND_PO';
+  poRevisionTag?: string;
   messageBody: string;
   createdAt: string;
   sentAt?: string;

@@ -23,6 +23,8 @@ import {
   Ban,
   FileCheck,
   Pencil,
+  Lock,
+  PackagePlus,
 } from 'lucide-react';
 import {
   collection,
@@ -56,6 +58,8 @@ import {
   SmartSupplierPoWorkspace,
   type CreatedPurchaseOrderSummary,
 } from '../components/purchaseOrders/SmartSupplierPoWorkspace';
+import { AddMorePoItemsModal } from '../components/purchaseOrders/AddMorePoItemsModal';
+import { buildUpdatedPoWhatsAppMessage } from '../services/procurementService';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 import { getLocalDateKey } from '../utils/issueManagement';
@@ -86,6 +90,10 @@ interface WhatsAppModalState {
   po: PurchaseOrder | null;
   vendorPhone: string;
   messageText: string;
+  messageKind: 'INITIAL_PO' | 'UPDATED_PO' | 'RESEND_PO';
+  poRevisionTag?: string;
+  updatedMode: 'FULL_UPDATED' | 'ADDED_ONLY';
+  confirmedSend: boolean;
   isSending: boolean;
   isNotConnected?: boolean;
   errorMessage?: string;
@@ -121,6 +129,8 @@ export const PurchaseOrdersView: React.FC = () => {
 
   const canManagePo = hasPermission('manage_po');
   const canReceivePo = hasPermission('receive_po');
+  const canAddPoItems = activeRole === 'OWNER' || activeRole === 'MANAGER';
+  const [addMoreItemsPo, setAddMoreItemsPo] = useState<PurchaseOrder | null>(null);
 
   const [orders, setOrders] = useState<PurchaseOrder[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
@@ -183,6 +193,10 @@ export const PurchaseOrdersView: React.FC = () => {
     po: null,
     vendorPhone: '',
     messageText: '',
+    messageKind: 'INITIAL_PO',
+    poRevisionTag: undefined,
+    updatedMode: 'FULL_UPDATED',
+    confirmedSend: false,
     isSending: false,
     errorMessage: '',
     successMessage: '',
@@ -392,7 +406,10 @@ ${itemsTable}
 Please confirm receipt and delivery schedule.`;
   };
 
-  const handleInitiateWhatsAppSend = async (po: PurchaseOrder) => {
+  const handleInitiateWhatsAppSend = async (
+    po: PurchaseOrder,
+    options?: { messageKind?: 'INITIAL_PO' | 'UPDATED_PO' | 'RESEND_PO'; updatedMode?: 'FULL_UPDATED' | 'ADDED_ONLY' }
+  ) => {
     if (!activeRestaurantId) return;
 
     // Check if vendor has phone number
@@ -412,7 +429,15 @@ Please confirm receipt and delivery schedule.`;
       return;
     }
 
-    const messageText = generateWhatsAppMessage(po, po.vendorName);
+    const messageKind = options?.messageKind || 'INITIAL_PO';
+    const updatedMode = options?.updatedMode || 'FULL_UPDATED';
+    const revCount = Array.isArray(po.revisionHistory) ? po.revisionHistory.length : 1;
+    const poRevisionTag = messageKind === 'UPDATED_PO' ? `Rev ${revCount}` : undefined;
+
+    const messageText =
+      messageKind === 'UPDATED_PO'
+        ? buildUpdatedPoWhatsAppMessage(po, activeRestaurant?.name || 'STOQO', updatedMode)
+        : generateWhatsAppMessage(po, po.vendorName);
 
     // Check official WhatsApp Cloud API connection status in background
     let isConnected = false;
@@ -428,6 +453,10 @@ Please confirm receipt and delivery schedule.`;
       po,
       vendorPhone: phone,
       messageText,
+      messageKind,
+      poRevisionTag,
+      updatedMode,
+      confirmedSend: messageKind !== 'UPDATED_PO',
       isSending: false,
       isNotConnected: !isConnected,
       errorMessage: '',
@@ -437,6 +466,19 @@ Please confirm receipt and delivery schedule.`;
 
   const handleOpenInWhatsAppManual = async () => {
     if (!whatsappModal.po) return;
+    if (whatsappModal.messageKind === 'UPDATED_PO' && !whatsappModal.confirmedSend) {
+      setWhatsappModal((prev) => ({
+        ...prev,
+        errorMessage: 'Please confirm sending the updated Purchase Order before proceeding.',
+      }));
+      return;
+    }
+
+    const targetPo = whatsappModal.po;
+    const currentStatus = normalizePurchaseOrderStatus(targetPo.status);
+    const nextStatus: PurchaseOrderStatus =
+      currentStatus === 'PARTIALLY_RECEIVED' ? 'PARTIALLY_RECEIVED' : 'SENT';
+
     const phone = whatsappModal.vendorPhone;
     const cleanDigits = phone.replace(/[^0-9]/g, '');
     const encodedText = encodeURIComponent(whatsappModal.messageText);
@@ -445,29 +487,32 @@ Please confirm receipt and delivery schedule.`;
       : `https://wa.me/?text=${encodedText}`;
     window.open(waUrl, '_blank', 'noopener,noreferrer');
 
-    // Also update PO status in Firestore to SENT so user can immediately receive the order
-    if (activeRestaurantId && whatsappModal.po.id) {
+    if (activeRestaurantId && targetPo.id) {
       try {
         await updatePurchaseOrderStatus(
           activeRestaurantId,
-          whatsappModal.po.id,
-          'SENT',
+          targetPo.id,
+          nextStatus,
           user?.uid || 'system',
           userProfile?.name || 'Staff User',
           {
             vendorPhone: whatsappModal.vendorPhone,
-            whatsappSessionInfo: 'Order opened via WhatsApp Web / App',
+            whatsappSessionInfo:
+              whatsappModal.messageKind === 'UPDATED_PO'
+                ? 'Updated PO opened via WhatsApp Web / App'
+                : 'Order opened via WhatsApp Web / App',
           }
         );
 
         setOrders((prev) =>
           prev.map((o) =>
-            o.id === whatsappModal.po!.id
+            o.id === targetPo.id
               ? {
                   ...o,
-                  status: 'SENT',
+                  status: nextStatus,
                   vendorPhone: whatsappModal.vendorPhone,
-                  sentAt: new Date().toISOString(),
+                  hasPendingWhatsAppUpdate: false,
+                  sentAt: o.sentAt || new Date().toISOString(),
                 }
               : o
           )
@@ -486,64 +531,92 @@ Please confirm receipt and delivery schedule.`;
 
   const handleExecuteWhatsAppSend = async () => {
     if (!activeRestaurantId || !whatsappModal.po) return;
+    if (whatsappModal.messageKind === 'UPDATED_PO' && !whatsappModal.confirmedSend) {
+      setWhatsappModal((prev) => ({
+        ...prev,
+        errorMessage: 'Please check the confirmation box before sending the updated Purchase Order.',
+      }));
+      return;
+    }
+
     const targetPo = whatsappModal.po;
+    const currentStatus = normalizePurchaseOrderStatus(targetPo.status);
+    const nextStatus: PurchaseOrderStatus =
+      currentStatus === 'PARTIALLY_RECEIVED' ? 'PARTIALLY_RECEIVED' : 'SENT';
 
     try {
       setWhatsappModal((prev) => ({ ...prev, isSending: true, errorMessage: '' }));
 
-      // Call dedicated WhatsApp backend server
+      // Call dedicated WhatsApp backend server (preserves original message history and records UPDATED_PO separately)
       const res = await sendPoViaWhatsAppApi({
         restaurantId: activeRestaurantId,
         purchaseOrderId: targetPo.id,
         vendorId: targetPo.vendorId,
         vendorPhone: whatsappModal.vendorPhone,
         messageBody: whatsappModal.messageText,
+        messageKind: whatsappModal.messageKind,
+        poRevisionTag: whatsappModal.poRevisionTag,
         po: targetPo,
         userUid: user?.uid || 'staff',
         userName: userProfile?.name || 'Staff User',
         userRole: activeRole || 'DEPARTMENT_STAFF',
       });
 
-      // Update PO status to SENT in Firestore (Source of Truth)
+      // Keep Firestore PO status synced without downgrading PARTIALLY_RECEIVED
       try {
         await updatePurchaseOrderStatus(
           activeRestaurantId,
           targetPo.id,
-          'SENT',
+          nextStatus,
           user?.uid || 'system',
           userProfile?.name || 'Authorized User',
           {
             whatsappMessageId: res.messageId,
             vendorPhone: whatsappModal.vendorPhone,
-            whatsappSessionInfo: 'Order sent via official WhatsApp Business Cloud API',
+            whatsappSessionInfo:
+              whatsappModal.messageKind === 'UPDATED_PO'
+                ? 'Updated PO sent via official WhatsApp Business Cloud API'
+                : 'Order sent via official WhatsApp Business Cloud API',
           }
         );
       } catch (statusErr) {
         console.warn('Status update warning:', statusErr);
       }
 
-      // Invalidate and update local state immediately so Receive Order button shows up right away
+      const nowIso = new Date().toISOString();
       setOrders((prev) =>
         prev.map((o) =>
           o.id === targetPo.id
             ? {
                 ...o,
-                status: 'SENT',
+                status: nextStatus,
                 whatsappMessageId: res.messageId,
                 vendorPhone: whatsappModal.vendorPhone,
-                sentAt: new Date().toISOString(),
+                hasPendingWhatsAppUpdate: false,
+                sentAt: o.sentAt || nowIso,
+                ...(whatsappModal.messageKind === 'UPDATED_PO'
+                  ? { lastUpdatedWhatsAppSentAt: nowIso }
+                  : {}),
               }
             : o
         )
       );
 
-      // If user is currently filtering by DRAFT, switch to ALL so the updated SENT order remains in view
       if (statusFilter === 'DRAFT') {
         setStatusFilter('ALL');
       }
 
       setWhatsappModal((prev) => ({ ...prev, isOpen: false, isSending: false, errorMessage: '' }));
-      alert(`PO #${targetPo.poNumber} successfully sent to vendor via WhatsApp! Status updated to SENT. You can now receive this order.`);
+      setPoSuccessNotice({
+        title:
+          whatsappModal.messageKind === 'UPDATED_PO'
+            ? `Updated PO ${targetPo.poNumber} sent on WhatsApp`
+            : `PO ${targetPo.poNumber} sent to ${targetPo.vendorName} via WhatsApp`,
+        detail:
+          whatsappModal.messageKind === 'UPDATED_PO'
+            ? `Sent text-only updated item list (no prices or rates) to ${whatsappModal.vendorPhone}. Original and updated dispatch statuses are preserved separately in the WhatsApp log.`
+            : `Order dispatched to ${whatsappModal.vendorPhone}. Status is now ${nextStatus.replace(/_/g, ' ')}.`,
+      });
     } catch (err: any) {
       console.error('Failed to dispatch PO via WhatsApp Cloud API:', err);
       const errMsg = err.message || 'WhatsApp Cloud API dispatch failed. Please retry.';
@@ -1071,8 +1144,15 @@ Please confirm receipt and delivery schedule.`;
                             : 'bg-stone-400'
                         }`}
                       />
-                      {status.replace(/_/g, ' ')}
+                      {status === 'RECEIVED' ? 'RECEIVED – BILL LOCKED' : status.replace(/_/g, ' ')}
                     </span>
+
+                    {status === 'RECEIVED' && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-300">
+                        <Lock className="w-3 h-3 text-slate-600" />
+                        Locked
+                      </span>
+                    )}
 
                     {/* Vendor Contact pill */}
                     {vendorPhone ? (
@@ -1118,6 +1198,18 @@ Please confirm receipt and delivery schedule.`;
                       <Printer className="w-3.5 h-3.5" /> Print / PDF
                     </button>
 
+                    {/* + ADD MORE ITEMS: OWNER & MANAGER on DRAFT, SENT, and PARTIALLY_RECEIVED POs */}
+                    {canAddPoItems &&
+                      (status === 'DRAFT' || status === 'SENT' || status === 'PARTIALLY_RECEIVED') && (
+                        <button
+                          id={`btn-add-more-items-${po.id}`}
+                          onClick={() => setAddMoreItemsPo(po)}
+                          className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold shadow-2xs transition-colors shrink-0"
+                        >
+                          <PackagePlus className="w-3.5 h-3.5" /> + ADD MORE ITEMS
+                        </button>
+                      )}
+
                     {/* DRAFT actions: Edit PO, WhatsApp Order, Cancel */}
                     {status === 'DRAFT' && canManagePo && (
                       <>
@@ -1130,7 +1222,7 @@ Please confirm receipt and delivery schedule.`;
                         </button>
                         <button
                           id={`btn-whatsapp-order-${po.id}`}
-                          onClick={() => handleInitiateWhatsAppSend(po)}
+                          onClick={() => handleInitiateWhatsAppSend(po, { messageKind: 'INITIAL_PO' })}
                           className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-semibold shadow-2xs transition-colors shrink-0"
                         >
                           <MessageSquare className="w-3.5 h-3.5" /> WhatsApp Order
@@ -1157,6 +1249,29 @@ Please confirm receipt and delivery schedule.`;
                       </button>
                     )}
 
+                    {/* SEND UPDATED PO ON WHATSAPP: When items were added to SENT or PARTIALLY_RECEIVED PO */}
+                    {(status === 'SENT' || status === 'PARTIALLY_RECEIVED') &&
+                      canManagePo &&
+                      (po.hasPendingWhatsAppUpdate ||
+                        (Array.isArray(po.revisionHistory) && po.revisionHistory.length > 0)) && (
+                        <button
+                          id={`btn-send-updated-whatsapp-${po.id}`}
+                          onClick={() =>
+                            handleInitiateWhatsAppSend(po, {
+                              messageKind: 'UPDATED_PO',
+                              updatedMode: 'FULL_UPDATED',
+                            })
+                          }
+                          className={`flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg font-bold shadow-2xs transition-colors shrink-0 ${
+                            po.hasPendingWhatsAppUpdate
+                              ? 'bg-emerald-600 hover:bg-emerald-700 text-white ring-2 ring-emerald-300'
+                              : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300'
+                          }`}
+                        >
+                          <Send className="w-3.5 h-3.5" /> SEND UPDATED PO ON WHATSAPP
+                        </button>
+                      )}
+
                     {/* SENT actions: show "Receive Order" */}
                     {status === 'SENT' && canReceivePo && (
                       <button
@@ -1175,20 +1290,31 @@ Please confirm receipt and delivery schedule.`;
                         onClick={() => openReceiveModal(po)}
                         className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs bg-sky-600 hover:bg-sky-700 text-white rounded-lg font-semibold shadow-2xs transition-colors shrink-0"
                       >
-                        <PackageCheck className="w-4 h-4" /> Receive Order
+                        <PackageCheck className="w-4 h-4" /> Receive Pending Items
                       </button>
                     )}
 
-                    {/* RECEIVED: show "View Receiving Details" */}
+                    {/* RECEIVED: Locked PO — View Details + Create New PO */}
                     {status === 'RECEIVED' && (
-                      <button
-                        id={`btn-view-receiving-${po.id}`}
-                        onClick={() => openReceiveModal(po)}
-                        className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg font-medium border border-stone-200 transition-colors shrink-0"
-                      >
-                        <FileCheck className="w-3.5 h-3.5 text-teal-600" />
-                        {po.billNumber ? `Bill #${po.billNumber} • View Details` : 'View Receiving Details'}
-                      </button>
+                      <>
+                        <button
+                          id={`btn-view-receiving-${po.id}`}
+                          onClick={() => openReceiveModal(po)}
+                          className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg font-medium border border-stone-200 transition-colors shrink-0"
+                        >
+                          <FileCheck className="w-3.5 h-3.5 text-teal-600" />
+                          {po.billNumber ? `Bill #${po.billNumber} • View Details` : 'View Receiving Details'}
+                        </button>
+                        {canManagePo && (
+                          <button
+                            id={`btn-create-new-po-from-locked-${po.id}`}
+                            onClick={() => setIsCreateOpen(true)}
+                            className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg font-bold transition-colors shrink-0"
+                          >
+                            <Plus className="w-3.5 h-3.5" /> Create New PO
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -1203,7 +1329,7 @@ Please confirm receipt and delivery schedule.`;
                         {(status === 'RECEIVED' || status === 'PARTIALLY_RECEIVED') && (
                           <>
                             <th className="py-2 px-2 text-right text-teal-700">Received</th>
-                            <th className="py-2 px-2 text-right text-amber-700">Missing</th>
+                            <th className="py-2 px-2 text-right text-amber-700">Pending</th>
                             <th className="py-2 px-2 text-right">Actual Rate</th>
                           </>
                         )}
@@ -1215,7 +1341,7 @@ Please confirm receipt and delivery schedule.`;
                       {(po.items || []).map((item, i) => {
                         const ordered = Number(item.orderedQty || item.recommendedQuantity || 0) || 0;
                         const received = Number(item.receivedQty || 0) || 0;
-                        const missing = item.missingQty ?? Math.max(0, ordered - received);
+                        const pending = Math.max(0, Number((ordered - received).toFixed(2)));
                         const estRate = Number(item.estimatedRate || 0) || 0;
                         const actualRate = Number(item.actualRate || estRate) || 0;
                         const isReceivedStatus =
@@ -1225,9 +1351,35 @@ Please confirm receipt and delivery schedule.`;
                           : Number((ordered * estRate).toFixed(2));
 
                         return (
-                          <tr key={i} className="hover:bg-stone-50/60">
+                          <tr
+                            key={`${item.itemId || item.itemName}_${i}`}
+                            className={`hover:bg-stone-50/60 ${
+                              item.isAddedAfterCreation ? 'bg-indigo-50/30' : ''
+                            }`}
+                          >
                             <td className="py-2 px-2 font-medium text-stone-800">
-                              {item.itemName}
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span>{item.itemName}</span>
+                                {item.isAddedAfterCreation && (
+                                  <span
+                                    title={
+                                      item.addedAt
+                                        ? `Added by ${item.addedByName || 'Manager'} on ${new Date(
+                                            item.addedAt
+                                          ).toLocaleString('en-IN')}`
+                                        : 'Added after PO creation'
+                                    }
+                                    className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-200"
+                                  >
+                                    Added Later
+                                  </span>
+                                )}
+                                {item.isCustomItem && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">
+                                    Custom
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="py-2 px-2 text-right font-bold text-stone-900">
                               {ordered} {item.unit}
@@ -1238,7 +1390,7 @@ Please confirm receipt and delivery schedule.`;
                                   {received} {item.unit}
                                 </td>
                                 <td className="py-2 px-2 text-right font-semibold text-amber-700">
-                                  {missing > 0 ? `${missing} ${item.unit}` : '—'}
+                                  {pending > 0 ? `${pending} ${item.unit}` : '—'}
                                 </td>
                                 <td className="py-2 px-2 text-right text-stone-700 font-mono">
                                   {currencySymbol}
@@ -1261,10 +1413,53 @@ Please confirm receipt and delivery schedule.`;
                   </table>
                 </div>
 
+                {/* Protected Confirmed Receiving History (for partial & full deliveries) */}
+                {Array.isArray(po.receivingHistory) && po.receivingHistory.length > 0 && (
+                  <div className="p-2.5 rounded-xl bg-teal-50/60 border border-teal-200/80 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-bold text-teal-900">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Lock className="w-3.5 h-3.5 text-teal-700" />
+                        Confirmed Receiving Entries ({po.receivingHistory.length}) — Protected &amp; Locked
+                      </span>
+                      <span className="text-[10px] font-semibold text-teal-700">
+                        View full details in Bill Records
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {po.receivingHistory.map((entry, idx) => (
+                        <div
+                          key={entry.id || idx}
+                          className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-teal-100 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-bold text-stone-900">
+                              #{idx + 1} Bill {entry.billNumber}
+                            </span>
+                            <span className="text-stone-500 ml-1.5">
+                              {new Date(entry.receivedAt).toLocaleDateString('en-IN')} • {entry.itemsReceivedCount} item(s)
+                            </span>
+                          </div>
+                          <span className="font-bold text-teal-800 font-mono shrink-0">
+                            {currencySymbol}
+                            {Number(entry.receivedAmount || 0).toFixed(2)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {/* Footer Metadata */}
                 <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs pt-2 border-t border-stone-100 text-stone-500">
                   <div className="flex flex-wrap items-center gap-3 text-[11px]">
                     <span>Created: {new Date(po.createdAt).toLocaleDateString()}</span>
+                    <span>• {(po.items || []).length} items</span>
+                    {po.lastItemsAddedAt && (
+                      <span className="text-indigo-700 font-semibold">
+                        • Updated: {new Date(po.lastItemsAddedAt).toLocaleDateString()} by{' '}
+                        {po.lastItemsAddedByName || 'Manager'}
+                      </span>
+                    )}
                     {po.sentAt && (
                       <span className="text-emerald-700">
                         • Dispatched: {new Date(po.sentAt).toLocaleDateString()}
@@ -1301,7 +1496,15 @@ Please confirm receipt and delivery schedule.`;
                 <WhatsAppPoHistory
                   restaurantId={activeRestaurantId}
                   po={po}
-                  onResend={handleInitiateWhatsAppSend}
+                  onResend={(target) =>
+                    handleInitiateWhatsAppSend(target, {
+                      messageKind:
+                        target.hasPendingWhatsAppUpdate ||
+                        (Array.isArray(target.revisionHistory) && target.revisionHistory.length > 0)
+                          ? 'UPDATED_PO'
+                          : 'RESEND_PO',
+                    })
+                  }
                   isSending={whatsappModal.isSending && whatsappModal.po?.id === po.id}
                 />
               </div>
@@ -1309,6 +1512,43 @@ Please confirm receipt and delivery schedule.`;
           })
         )}
       </div>
+
+      {/* ADD MORE ITEMS TO EXISTING PO MODAL */}
+      {activeRestaurantId && addMoreItemsPo && (
+        <AddMorePoItemsModal
+          restaurantId={activeRestaurantId}
+          po={addMoreItemsPo}
+          items={items}
+          vendors={vendors}
+          userUid={user?.uid || 'system'}
+          userName={userProfile?.name || user?.displayName || 'Manager'}
+          onClose={() => setAddMoreItemsPo(null)}
+          onSuccess={(result) => {
+            const targetPoNum = addMoreItemsPo.poNumber;
+            setAddMoreItemsPo(null);
+            const parts: string[] = [];
+            if (result.addedToCurrentPoCount > 0) {
+              parts.push(
+                `Added ${result.addedToCurrentPoCount} item(s) to PO ${targetPoNum}.`
+              );
+            }
+            if (result.createdSeparatePoNumbers.length > 0) {
+              parts.push(
+                `Created separate PO(s) for other vendor(s): ${result.createdSeparatePoNumbers.join(', ')}.`
+              );
+            }
+            if (result.poWasSentOrPartial && result.addedToCurrentPoCount > 0) {
+              parts.push(
+                'Use "SEND UPDATED PO ON WHATSAPP" on this PO card when ready to notify the vendor.'
+              );
+            }
+            setPoSuccessNotice({
+              title: `Purchase Order ${targetPoNum} updated successfully`,
+              detail: parts.join(' '),
+            });
+          }}
+        />
+      )}
 
       {/* ------------------------------------------------------------------- */}
       {/* FULL-SCREEN SMART SUPPLIER-WISE PURCHASE ORDER WORKSPACE            */}
@@ -1413,7 +1653,11 @@ Please confirm receipt and delivery schedule.`;
       <Modal
         isOpen={whatsappModal.isOpen}
         onClose={() => setWhatsappModal((prev) => ({ ...prev, isOpen: false }))}
-        title="WhatsApp Order"
+        title={
+          whatsappModal.messageKind === 'UPDATED_PO'
+            ? `Send Updated PO on WhatsApp${whatsappModal.poRevisionTag ? ` (${whatsappModal.poRevisionTag})` : ''}`
+            : 'WhatsApp Order'
+        }
         subtitle={`Purchase Order ${whatsappModal.po?.poNumber || ''} • ${whatsappModal.po?.vendorName || ''}`}
         maxWidth="lg"
       >
@@ -1429,6 +1673,63 @@ Please confirm receipt and delivery schedule.`;
               <span>{whatsappModal.vendorPhone}</span>
             </div>
           </div>
+
+          {/* Updated PO Mode Toggle (Full Updated List vs Newly Added Items Only) */}
+          {whatsappModal.messageKind === 'UPDATED_PO' && whatsappModal.po && (
+            <div className="p-3 bg-indigo-50 rounded-xl border border-indigo-200 space-y-2">
+              <p className="font-bold text-indigo-950 text-xs">
+                Updated PO Message Format (Item Names, Quantities &amp; Units ONLY)
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!whatsappModal.po) return;
+                    const text = buildUpdatedPoWhatsAppMessage(
+                      whatsappModal.po,
+                      activeRestaurant?.name || 'STOQO',
+                      'FULL_UPDATED'
+                    );
+                    setWhatsappModal((prev) => ({
+                      ...prev,
+                      updatedMode: 'FULL_UPDATED',
+                      messageText: text,
+                    }));
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors ${
+                    whatsappModal.updatedMode === 'FULL_UPDATED'
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-white text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                  }`}
+                >
+                  Complete Updated Order List
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!whatsappModal.po) return;
+                    const text = buildUpdatedPoWhatsAppMessage(
+                      whatsappModal.po,
+                      activeRestaurant?.name || 'STOQO',
+                      'ADDED_ONLY'
+                    );
+                    setWhatsappModal((prev) => ({
+                      ...prev,
+                      updatedMode: 'ADDED_ONLY',
+                      messageText: text,
+                    }));
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors ${
+                    whatsappModal.updatedMode === 'ADDED_ONLY'
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-white text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                  }`}
+                >
+                  Newly Added Items Only
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Automatic Mode Status Notice */}
           {whatsappModal.isNotConnected ? (
@@ -1451,7 +1752,7 @@ Please confirm receipt and delivery schedule.`;
                   Official WhatsApp Cloud API Ready
                 </p>
                 <p className="text-[11px] text-emerald-800">
-                  Order message containing only items, quantities, and units will be sent directly to vendor's registered WhatsApp number.
+                  Order message containing only items, quantities, and units will be sent directly to vendor&apos;s registered WhatsApp number. Original message history is preserved separately.
                 </p>
               </div>
             </div>
@@ -1476,7 +1777,7 @@ Please confirm receipt and delivery schedule.`;
                 WhatsApp Message (Item + Qty + Unit only)
               </label>
               <span className="text-[10px] font-semibold text-stone-500 bg-stone-100 px-2 py-0.5 rounded">
-                {whatsappModal.po?.items?.length || 0} ITEMS • NO PRICES
+                {whatsappModal.po?.items?.length || 0} ITEMS • NO PRICES / NO PDF
               </span>
             </div>
 
@@ -1484,9 +1785,30 @@ Please confirm receipt and delivery schedule.`;
               {whatsappModal.messageText}
             </div>
             <p className="text-[10px] text-stone-500 italic">
-              * Rates, amounts, and totals are strictly excluded from the WhatsApp order.
+              * Rates, prices, totals, and PDF attachments are strictly excluded from WhatsApp PO messages.
             </p>
           </div>
+
+          {/* Explicit Confirmation Gate for Updated PO WhatsApp Dispatch */}
+          {whatsappModal.messageKind === 'UPDATED_PO' && (
+            <label className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 border border-amber-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={whatsappModal.confirmedSend}
+                onChange={(e) =>
+                  setWhatsappModal((prev) => ({
+                    ...prev,
+                    confirmedSend: e.target.checked,
+                    errorMessage: '',
+                  }))
+                }
+                className="mt-0.5 h-4 w-4 rounded border-amber-400 text-emerald-600 focus:ring-emerald-500"
+              />
+              <span className="text-xs font-semibold text-amber-950">
+                I have reviewed this updated item list and confirm sending the Updated Purchase Order on WhatsApp to {whatsappModal.po?.vendorName} ({whatsappModal.vendorPhone}).
+              </span>
+            </label>
+          )}
 
           {/* Action Buttons: Cancel, Open in WhatsApp, Send WhatsApp Order */}
           <div className="pt-3 border-t border-stone-200 flex flex-wrap items-center justify-between gap-2">
@@ -1502,8 +1824,9 @@ Please confirm receipt and delivery schedule.`;
               {/* Fallback / Manual Open in WhatsApp */}
               <button
                 type="button"
+                disabled={whatsappModal.messageKind === 'UPDATED_PO' && !whatsappModal.confirmedSend}
                 onClick={handleOpenInWhatsAppManual}
-                className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg shadow-2xs transition-colors"
+                className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg shadow-2xs disabled:opacity-50 transition-colors"
               >
                 <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
                 Open in WhatsApp
@@ -1513,7 +1836,10 @@ Please confirm receipt and delivery schedule.`;
               {!whatsappModal.isNotConnected && (
                 <button
                   type="button"
-                  disabled={whatsappModal.isSending}
+                  disabled={
+                    whatsappModal.isSending ||
+                    (whatsappModal.messageKind === 'UPDATED_PO' && !whatsappModal.confirmedSend)
+                  }
                   onClick={handleExecuteWhatsAppSend}
                   className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-2xs disabled:opacity-50 transition-colors"
                 >
@@ -1525,7 +1851,9 @@ Please confirm receipt and delivery schedule.`;
                   ) : (
                     <>
                       <Send className="w-3.5 h-3.5" />
-                      Send WhatsApp Order
+                      {whatsappModal.messageKind === 'UPDATED_PO'
+                        ? 'Confirm & Send Updated PO'
+                        : 'Send WhatsApp Order'}
                     </>
                   )}
                 </button>

@@ -92,6 +92,46 @@ service cloud.firestore {
              data.idempotencyKey.size() <= 80;
     }
 
+    function isLockedPurchaseRecord(data) {
+      return data.get('isLocked', false) == true ||
+             data.get('billStatus', '') in ['LOCKED', 'PARTIALLY_RECEIVED'] ||
+             data.get('source', '') == 'PURCHASE_ORDER' ||
+             (data.get('poId', '') is string && data.get('poId', '').size() > 0);
+    }
+
+    function isLockedPurchaseOrderStatus(status) {
+      return status in ['RECEIVED', 'FULFILLED', 'CANCELLED'];
+    }
+
+    function isValidBillCorrection(data, restaurantId, correctionId) {
+      return data.id == correctionId &&
+             data.restaurantId == restaurantId &&
+             data.originalBillId is string &&
+             data.originalBillId.size() > 0 &&
+             data.originalBillId.size() <= 128 &&
+             data.billNumber is string &&
+             data.billNumber.size() > 0 &&
+             data.billNumber.size() <= 100 &&
+             data.vendorId is string &&
+             data.vendorId.size() > 0 &&
+             data.vendorId.size() <= 128 &&
+             data.previousAmount is number &&
+             data.correctedAmount is number &&
+             data.correctedAmount >= 0 &&
+             data.differenceAmount is number &&
+             data.correctionReason is string &&
+             data.correctionReason.size() >= 5 &&
+             data.correctionReason.size() <= 500 &&
+             data.actorUid == request.auth.uid &&
+             data.actorRole in ['OWNER', 'SUPER_ADMIN'] &&
+             data.idempotencyKey is string &&
+             data.idempotencyKey.size() >= 6 &&
+             data.idempotencyKey.size() <= 120 &&
+             data.createdAt is string &&
+             data.createdAt.size() >= 10 &&
+             data.createdAt.size() <= 40;
+    }
+
     function isValidAdminDeletionAuditLog(data, auditId) {
       return data.id == auditId &&
              isValidId(data.tenantId) &&
@@ -885,6 +925,12 @@ service cloud.firestore {
               hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_wastage')
             ) &&
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currentStock', 'updatedAt'])
+          ) ||
+          (
+            isPlatformAdmin() &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'currentStock', 'averageStockRate', 'lastPurchaseRate', 'updatedAt'
+            ])
           )
         );
         allow delete: if (hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') &&
@@ -900,7 +946,7 @@ service cloud.firestore {
         allow delete: if (hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_vendors') &&
                          hasActiveEntitlement(restaurantId)) ||
                          (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
-        allow update: if hasActiveEntitlement(restaurantId) && (
+        allow update: if (hasActiveEntitlement(restaurantId) && (
           hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_vendors') ||
           (
             (
@@ -912,35 +958,76 @@ service cloud.firestore {
               'totalPurchases', 'totalPaid', 'currentDue', 'phone', 'mobile', 'updatedAt'
             ])
           )
+        )) || (
+          isPlatformAdmin() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'totalPurchases', 'totalPaid', 'currentDue', 'updatedAt'
+          ])
         );
       }
 
-      // Purchases & Inward Goods (Preserved during operational purge for financial & billing retention)
+      // Purchases & Inward Goods (Locked after PO receiving; preserved for financial & billing retention)
       match /purchases/{purchaseId} {
         allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
         allow create: if hasActiveEntitlement(restaurantId) && (
           hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
           hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po')
         );
-        allow update: if hasActiveEntitlement(restaurantId) && (
-          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_vendor_payments') ||
-          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
-          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po')
+        allow update: if (
+          // 1. Authorized vendor payment reconciliation (even on locked bills)
+          hasActiveEntitlement(restaurantId) &&
+          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_vendor_payments') &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'paidAmount', 'remainingAmount', 'paymentStatus', 'updatedAt'
+          ])
+        ) || (
+          // 2. Authorized OWNER or STOQO SUPER ADMIN post-receiving correction summary metadata ONLY
+          //    Original items, billNumber, billDate, vendor, totalAmount, netAmount, and lock status remain 100% immutable
+          (isRestaurantOwner(restaurantId) || isPlatformAdmin()) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'correctedTotalAmount', 'correctionAdjustmentTotal', 'correctionCount',
+            'lastCorrectionAt', 'lastCorrectionId', 'remainingAmount', 'paymentStatus', 'updatedAt'
+          ])
+        ) || (
+          // 3. Unlocked non-PO bills only
+          hasActiveEntitlement(restaurantId) &&
+          !isLockedPurchaseRecord(resource.data) && (
+            hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
+            hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po')
+          )
         );
-        allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
+        // Locked / PO-received bills can NEVER be deleted by any user
+        allow delete: if !isLockedPurchaseRecord(resource.data) &&
+                         isRestaurantOwner(restaurantId) &&
+                         hasActiveEntitlement(restaurantId);
+      }
+
+      // Immutable Post-Receiving Bill Corrections (OWNER or STOQO SUPER ADMIN only)
+      match /billCorrections/{correctionId} {
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create: if isValidBillCorrection(request.resource.data, restaurantId, correctionId) && (
+          (request.resource.data.actorRole == 'OWNER' && isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId)) ||
+          (request.resource.data.actorRole == 'SUPER_ADMIN' && isPlatformAdmin())
+        );
+        allow update, delete: if false;
       }
 
       // Stock Transactions Ledger
       match /stockTransactions/{transactionId} {
         allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
-        allow create: if isActiveMemberOfRestaurant(restaurantId) &&
-                      hasActiveEntitlement(restaurantId) && (
-                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
-                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po') ||
-                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') ||
-                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'], 'create_emergency_issue') ||
-                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_wastage') ||
-                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'adjust_stock')
+        allow create: if (
+                        isActiveMemberOfRestaurant(restaurantId) &&
+                        hasActiveEntitlement(restaurantId) && (
+                          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
+                          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po') ||
+                          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') ||
+                          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'], 'create_emergency_issue') ||
+                          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_wastage') ||
+                          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'adjust_stock')
+                        )
+                      ) || (
+                        isPlatformAdmin() &&
+                        request.resource.data.get('type', '') == 'BILL_CORRECTION_ADJUSTMENT'
                       );
         allow update: if false; // Immutable ledger
         allow delete: if isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId);
@@ -1095,19 +1182,45 @@ service cloud.firestore {
         allow delete: if isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId);
       }
 
-      // Purchase Orders
+      // Purchase Orders (Locked once RECEIVED / FULFILLED / CANCELLED; item additions restricted to OWNER & MANAGER)
       match /purchaseOrders/{poId} {
         allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
-        allow create, update: if hasActiveEntitlement(restaurantId) && (
+        allow create: if hasActiveEntitlement(restaurantId) && (
           hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_po') ||
           hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po')
         );
-        allow delete: if (hasActiveEntitlement(restaurantId) && (
-          isRestaurantOwner(restaurantId) || (
-            hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_po') &&
-            resource.data.status == 'DRAFT'
-          )
-        )) || (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
+        allow update: if hasActiveEntitlement(restaurantId) &&
+                      !isLockedPurchaseOrderStatus(resource.data.get('status', '')) && (
+                        // OWNER and MANAGER can manage POs, add items to DRAFT/SENT/PARTIALLY_RECEIVED, send WhatsApp, or receive
+                        isRestaurantManager(restaurantId) ||
+                        // Authorized receivers (STOREKEEPER+) can record receiving updates only (cannot alter PO header/vendor or add items)
+                        (
+                          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po') &&
+                          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                            'status', 'items', 'purchaseId', 'invoiceId', 'billNumber',
+                            'receivedAt', 'receivedByUid', 'receivedByName',
+                            'actualReceivedTotal', 'invoiceTotal', 'calculatedInvoiceTotal',
+                            'totalDifference', 'lastReceiveSubmissionId', 'receivingHistory',
+                            'lockedAt', 'lockedByUid', 'lockedByName', 'updatedAt'
+                          ])
+                        ) ||
+                        // Authorized PO managers can update WhatsApp dispatch metadata on eligible POs
+                        (
+                          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_po') &&
+                          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                            'status', 'sentAt', 'sentByUid', 'sentByName',
+                            'whatsappMessageId', 'vendorPhone', 'whatsappSessionInfo',
+                            'hasPendingWhatsAppUpdate', 'lastUpdatedWhatsAppSentAt',
+                            'whatsappDispatchCount', 'updatedAt'
+                          ])
+                        )
+                      );
+        allow delete: if (hasActiveEntitlement(restaurantId) &&
+                          resource.data.get('status', '') == 'DRAFT' && (
+                            isRestaurantOwner(restaurantId) ||
+                            hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_po')
+                          )) ||
+                         (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
       }
 
       // Notifications

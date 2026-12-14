@@ -604,12 +604,15 @@ export async function executePurchaseTransaction(
         vendorName: purchaseData.vendorName,
         totalAmount: grandTotal,
         subtotalAmount: grandTotal,
+        originalTotalAmount: grandTotal,
         taxAmount: 0,
         netAmount: grandTotal,
         paidAmount: initialPaidAmount,
         remainingAmount: initialRemainingAmount,
         paymentStatus: initialStatus,
         source: 'PURCHASE_INWARD',
+        billStatus: 'OPEN',
+        isLocked: false,
         stockPurchaseSubtotal,
         nonStockPurchaseSubtotal,
         customItemsCount,
@@ -2274,11 +2277,19 @@ export async function receivePurchaseOrderTransaction(
 
       const poData = poSnap.data() as PurchaseOrder;
 
-      if (receiveSubmissionId && poData.lastReceiveSubmissionId === receiveSubmissionId) {
+      const existingReceivingHistory = Array.isArray(poData.receivingHistory)
+        ? poData.receivingHistory
+        : [];
+
+      if (
+        receiveSubmissionId &&
+        (poData.lastReceiveSubmissionId === receiveSubmissionId ||
+          existingReceivingHistory.some((h) => h.receiveSubmissionId === receiveSubmissionId))
+      ) {
         throw new Error(`Delivery receipt for ${poData.poNumber} has already been recorded.`);
       }
-      if (poData.status === 'RECEIVED') {
-        throw new Error(`Purchase Order ${poData.poNumber} has already been fully received.`);
+      if (poData.status === 'RECEIVED' || poData.status === 'FULFILLED') {
+        throw new Error(`Purchase Order ${poData.poNumber} has already been fully received and locked.`);
       }
       if (poData.status === 'CANCELLED') {
         throw new Error(`Purchase Order ${poData.poNumber} was cancelled and cannot be received.`);
@@ -2298,9 +2309,33 @@ export async function receivePurchaseOrderTransaction(
         throw new Error('Please specify a received quantity greater than 0 for at least one item.');
       }
 
-      // Read all corresponding item documents
-      const itemSnaps: { itemDoc: Item; itemRef: any; input: ReceiveOrderLineItem }[] = [];
+      const existingPoItems = poData.items || [];
+      const poItemById = new Map(existingPoItems.map((it) => [it.itemId, it]));
+
+      // Read all corresponding inventory item documents (custom/bill-only PO items skip inventory lookup)
+      const itemSnaps: {
+        itemDoc: Item | null;
+        itemRef: any | null;
+        input: ReceiveOrderLineItem;
+        isCustomBillOnly: boolean;
+      }[] = [];
+
       for (const row of receivedItems) {
+        const poLine = poItemById.get(row.itemId);
+        const isCustomItem = Boolean(poLine?.isCustomItem) || row.itemId.startsWith('custom_');
+        const isBillRecordOnly =
+          isCustomItem || poLine?.stockTreatment === 'BILL_RECORD_ONLY';
+
+        if (isBillRecordOnly) {
+          itemSnaps.push({
+            itemDoc: null,
+            itemRef: null,
+            input: row,
+            isCustomBillOnly: true,
+          });
+          continue;
+        }
+
         const itemRef = getTenantDoc(restaurantId, 'items', row.itemId);
         const itemSnap = await transaction.get(itemRef);
         if (!itemSnap.exists()) {
@@ -2310,160 +2345,11 @@ export async function receivePurchaseOrderTransaction(
           itemDoc: itemSnap.data() as Item,
           itemRef,
           input: row,
+          isCustomBillOnly: false,
         });
       }
 
-      // Calculate calculated invoice total
-      let calculatedInvoiceTotal = 0;
-      const purchaseItemRows: PurchaseItemRow[] = [];
-      const priceHikesDetected: { name: string; oldRate: number; newRate: number; pct: number }[] = [];
-
-      for (const { itemDoc, itemRef, input } of itemSnaps) {
-        const lineTotal = Number((input.newlyReceivedQty * input.actualRate).toFixed(2));
-        calculatedInvoiceTotal = Number((calculatedInvoiceTotal + lineTotal).toFixed(2));
-
-        const prevRate = itemDoc.lastPurchaseRate || itemDoc.averageStockRate || input.estimatedRate;
-        const hikeAbs = Math.max(0, input.actualRate - prevRate);
-        const hikePct = prevRate > 0 ? (hikeAbs / prevRate) * 100 : 0;
-        const isHike = hikePct >= priceHikeThresholdPercent;
-
-        purchaseItemRows.push({
-          itemId: input.itemId,
-          itemName: input.itemName,
-          category: itemDoc.category || 'General',
-          unit: input.unit,
-          quantity: input.newlyReceivedQty,
-          rate: input.actualRate,
-          purchaseRate: input.actualRate,
-          taxPercent: 0,
-          total: lineTotal,
-          amount: lineTotal,
-          stockTreatment: 'ADD_TO_INVENTORY',
-          previousRate: prevRate,
-          priceHikeAbsolute: Number(hikeAbs.toFixed(2)),
-          priceHikePercent: Number(hikePct.toFixed(2)),
-          isPriceHike: isHike,
-          currentStock: itemDoc.currentStock || 0,
-          targetStockDays: itemDoc.targetStockDays || 15,
-          isAboveTarget: (itemDoc.currentStock || 0) + input.newlyReceivedQty > (itemDoc.maximumStock || 9999),
-        });
-
-        // Price hike check
-        const baselineRate = itemDoc.lastPurchaseRate || input.estimatedRate;
-        if (baselineRate > 0 && input.actualRate > baselineRate) {
-          const hikePct = ((input.actualRate - baselineRate) / baselineRate) * 100;
-          if (hikePct >= priceHikeThresholdPercent) {
-            priceHikesDetected.push({
-              name: input.itemName,
-              oldRate: baselineRate,
-              newRate: input.actualRate,
-              pct: Number(hikePct.toFixed(2)),
-            });
-          }
-        }
-
-        // Recalculate WAC strictly using the actual purchase rate
-        const currentStock = getAuthoritativeAvailableStock(itemDoc);
-        const currentRate = getAuthoritativeAverageRate(itemDoc) || input.actualRate;
-        const newAverageStockRate = calculateWeightedAverageCost(
-          currentStock,
-          currentRate,
-          input.newlyReceivedQty,
-          input.actualRate
-        );
-        const newStock = Number((currentStock + input.newlyReceivedQty).toFixed(2));
-
-        // Update item in inventory
-        transaction.update(itemRef, {
-          currentStock: newStock,
-          averageStockRate: newAverageStockRate,
-          lastPurchaseRate: input.actualRate,
-          updatedAt: now,
-        });
-      }
-
-      // Total difference check
-      const totalDifference = Number(Math.abs(calculatedInvoiceTotal - vendorInvoiceTotal).toFixed(2));
-
-      // Generate Purchase ID
-      const purchaseRef = doc(getTenantCol(restaurantId, 'purchases'));
-      const purchaseId = purchaseRef.id;
-
-      // Stock transaction entries
-      for (const { itemDoc, input } of itemSnaps) {
-        const stockTxRef = doc(getTenantCol(restaurantId, 'stockTransactions'));
-        const stockTx: StockTransaction = {
-          id: stockTxRef.id,
-          itemId: input.itemId,
-          itemName: input.itemName,
-          unit: input.unit || itemDoc.unit,
-          type: 'PURCHASE_RECEIVE',
-          quantity: input.newlyReceivedQty,
-          rate: input.actualRate,
-          value: Number((input.newlyReceivedQty * input.actualRate).toFixed(2)),
-          referenceId: purchaseId,
-          reason: `PO ${poData.poNumber} Receive (Bill #${billNumber})`,
-          restaurantId,
-          createdAt: now,
-          actorUid: recordedByUid,
-          actorName: recordedByName,
-        };
-        transaction.set(stockTxRef, stockTx);
-      }
-
-      // Update Vendor Due & Total Purchases
-      const currentVendorPurchases = vendorData.totalPurchases || 0;
-      const currentVendorDue = vendorData.currentDue || 0;
-      transaction.update(vendorRef, {
-        totalPurchases: Number((currentVendorPurchases + calculatedInvoiceTotal).toFixed(2)),
-        currentDue: Number((currentVendorDue + calculatedInvoiceTotal).toFixed(2)),
-        updatedAt: now,
-      });
-
-      // Create Purchase Record
-      const purchaseRecord: Purchase = {
-        id: purchaseId,
-        billNumber,
-        billDate,
-        vendorId: poData.vendorId,
-        vendorName: poData.vendorName,
-        totalAmount: calculatedInvoiceTotal,
-        subtotalAmount: calculatedInvoiceTotal,
-        taxAmount: 0,
-        netAmount: calculatedInvoiceTotal,
-        paidAmount: 0,
-        remainingAmount: calculatedInvoiceTotal,
-        paymentStatus: 'UNPAID',
-        source: 'PURCHASE_ORDER',
-        stockPurchaseSubtotal: calculatedInvoiceTotal,
-        nonStockPurchaseSubtotal: 0,
-        customItemsCount: 0,
-        isOverride: Boolean(isOverride || priceHikesDetected.length > 0 || totalDifference > 0.01),
-        overrideReason:
-          overrideReason ||
-          (priceHikesDetected.length > 0
-            ? `Price hike verified on ${priceHikesDetected.map((h) => h.name).join(', ')}`
-            : totalDifference > 0.01
-            ? `Invoice amount difference ₹${totalDifference.toFixed(2)} accepted`
-            : 'Standard receipt'),
-        itemsCount: purchaseItemRows.length,
-        items: purchaseItemRows,
-        poId: poData.id,
-        poNumber: poData.poNumber,
-        ...(receiveSubmissionId ? { receiveSubmissionId } : {}),
-        receivedAt: now,
-        invoiceImageUrl: invoiceImageUrl || '',
-        invoiceImagePath: invoiceImagePath || '',
-        recordedByUid,
-        recordedByName,
-        restaurantId,
-        createdAt: now,
-        updatedAt: now,
-      };
-      transaction.set(purchaseRef, purchaseRecord);
-
-      // Compute updated PO items and overall status
-      const existingPoItems = poData.items || [];
+      // Compute updated PO items and overall PO status BEFORE writing the Purchase bill so lock status is exact
       let totalOrderedAll = 0;
       let totalReceivedAll = 0;
 
@@ -2507,7 +2393,224 @@ export async function receivePurchaseOrderTransaction(
           ? 'PARTIALLY_RECEIVED'
           : poData.status;
 
-      // Update PO
+      // Calculate calculated invoice total
+      let calculatedInvoiceTotal = 0;
+      let stockPurchaseSubtotal = 0;
+      let nonStockPurchaseSubtotal = 0;
+      let customItemsCount = 0;
+      const purchaseItemRows: PurchaseItemRow[] = [];
+      const priceHikesDetected: { name: string; oldRate: number; newRate: number; pct: number }[] = [];
+
+      for (const { itemDoc, itemRef, input, isCustomBillOnly } of itemSnaps) {
+        const lineTotal = Number((input.newlyReceivedQty * input.actualRate).toFixed(2));
+        calculatedInvoiceTotal = Number((calculatedInvoiceTotal + lineTotal).toFixed(2));
+
+        if (isCustomBillOnly || !itemDoc || !itemRef) {
+          nonStockPurchaseSubtotal = Number((nonStockPurchaseSubtotal + lineTotal).toFixed(2));
+          customItemsCount += 1;
+          purchaseItemRows.push({
+            itemId: input.itemId,
+            itemName: input.itemName,
+            category: poItemById.get(input.itemId)?.category || 'Custom / Non-Stock',
+            unit: input.unit,
+            quantity: input.newlyReceivedQty,
+            rate: input.actualRate,
+            purchaseRate: input.actualRate,
+            taxPercent: 0,
+            total: lineTotal,
+            amount: lineTotal,
+            stockTreatment: 'BILL_RECORD_ONLY',
+            isCustomItem: true,
+            previousRate: input.estimatedRate,
+            priceHikeAbsolute: 0,
+            priceHikePercent: 0,
+            isPriceHike: false,
+            currentStock: 0,
+            targetStockDays: 0,
+            isAboveTarget: false,
+          });
+          continue;
+        }
+
+        stockPurchaseSubtotal = Number((stockPurchaseSubtotal + lineTotal).toFixed(2));
+
+        const prevRate = itemDoc.lastPurchaseRate || itemDoc.averageStockRate || input.estimatedRate;
+        const hikeAbs = Math.max(0, input.actualRate - prevRate);
+        const hikePct = prevRate > 0 ? (hikeAbs / prevRate) * 100 : 0;
+        const isHike = hikePct >= priceHikeThresholdPercent;
+
+        purchaseItemRows.push({
+          itemId: input.itemId,
+          itemName: input.itemName,
+          category: itemDoc.category || 'General',
+          unit: input.unit,
+          quantity: input.newlyReceivedQty,
+          rate: input.actualRate,
+          purchaseRate: input.actualRate,
+          taxPercent: 0,
+          total: lineTotal,
+          amount: lineTotal,
+          stockTreatment: 'ADD_TO_INVENTORY',
+          previousRate: prevRate,
+          priceHikeAbsolute: Number(hikeAbs.toFixed(2)),
+          priceHikePercent: Number(hikePct.toFixed(2)),
+          isPriceHike: isHike,
+          currentStock: itemDoc.currentStock || 0,
+          targetStockDays: itemDoc.targetStockDays || 15,
+          isAboveTarget: (itemDoc.currentStock || 0) + input.newlyReceivedQty > (itemDoc.maximumStock || 9999),
+        });
+
+        // Price hike check
+        const baselineRate = itemDoc.lastPurchaseRate || input.estimatedRate;
+        if (baselineRate > 0 && input.actualRate > baselineRate) {
+          const hikePctCheck = ((input.actualRate - baselineRate) / baselineRate) * 100;
+          if (hikePctCheck >= priceHikeThresholdPercent) {
+            priceHikesDetected.push({
+              name: input.itemName,
+              oldRate: baselineRate,
+              newRate: input.actualRate,
+              pct: Number(hikePctCheck.toFixed(2)),
+            });
+          }
+        }
+
+        // Recalculate WAC strictly using the actual purchase rate (existing STOQO formula untouched)
+        const currentStock = getAuthoritativeAvailableStock(itemDoc);
+        const currentRate = getAuthoritativeAverageRate(itemDoc) || input.actualRate;
+        const newAverageStockRate = calculateWeightedAverageCost(
+          currentStock,
+          currentRate,
+          input.newlyReceivedQty,
+          input.actualRate
+        );
+        const newStock = Number((currentStock + input.newlyReceivedQty).toFixed(2));
+
+        // Update item in inventory
+        transaction.update(itemRef, {
+          currentStock: newStock,
+          averageStockRate: newAverageStockRate,
+          lastPurchaseRate: input.actualRate,
+          updatedAt: now,
+        });
+      }
+
+      // Total difference check
+      const totalDifference = Number(Math.abs(calculatedInvoiceTotal - vendorInvoiceTotal).toFixed(2));
+
+      // Generate Purchase ID
+      const purchaseRef = doc(getTenantCol(restaurantId, 'purchases'));
+      const purchaseId = purchaseRef.id;
+
+      // Stock transaction entries (only for inventory-tracked items)
+      for (const { itemDoc, input, isCustomBillOnly } of itemSnaps) {
+        if (isCustomBillOnly || !itemDoc) continue;
+        const currentStock = getAuthoritativeAvailableStock(itemDoc);
+        const newStock = Number((currentStock + input.newlyReceivedQty).toFixed(2));
+        const stockTxRef = doc(getTenantCol(restaurantId, 'stockTransactions'));
+        const stockTx: StockTransaction = {
+          id: stockTxRef.id,
+          itemId: input.itemId,
+          itemName: input.itemName,
+          unit: input.unit || itemDoc.unit,
+          type: 'PURCHASE_RECEIVE',
+          quantity: input.newlyReceivedQty,
+          previousStock: currentStock,
+          newStock,
+          rate: input.actualRate,
+          value: Number((input.newlyReceivedQty * input.actualRate).toFixed(2)),
+          referenceId: purchaseId,
+          reason: `PO ${poData.poNumber} Receive (Bill #${billNumber})`,
+          restaurantId,
+          createdAt: now,
+          actorUid: recordedByUid,
+          actorName: recordedByName,
+        };
+        transaction.set(stockTxRef, stockTx);
+      }
+
+      // Update Vendor Due & Total Purchases
+      const currentVendorPurchases = vendorData.totalPurchases || 0;
+      const currentVendorDue = vendorData.currentDue || 0;
+      transaction.update(vendorRef, {
+        totalPurchases: Number((currentVendorPurchases + calculatedInvoiceTotal).toFixed(2)),
+        currentDue: Number((currentVendorDue + calculatedInvoiceTotal).toFixed(2)),
+        updatedAt: now,
+      });
+
+      const receivingBatchNumber = existingReceivingHistory.length + 1;
+      const billStatus: import('../types').PurchaseBillStatus =
+        poStatus === 'RECEIVED' ? 'LOCKED' : 'PARTIALLY_RECEIVED';
+
+      // Create Automatically Locked Purchase Record
+      const purchaseRecord: Purchase = {
+        id: purchaseId,
+        billNumber,
+        billDate,
+        vendorId: poData.vendorId,
+        vendorName: poData.vendorName,
+        totalAmount: calculatedInvoiceTotal,
+        subtotalAmount: calculatedInvoiceTotal,
+        originalTotalAmount: calculatedInvoiceTotal,
+        taxAmount: 0,
+        netAmount: calculatedInvoiceTotal,
+        paidAmount: 0,
+        remainingAmount: calculatedInvoiceTotal,
+        paymentStatus: 'UNPAID',
+        source: 'PURCHASE_ORDER',
+        stockPurchaseSubtotal,
+        nonStockPurchaseSubtotal,
+        customItemsCount,
+        isOverride: Boolean(isOverride || priceHikesDetected.length > 0 || totalDifference > 0.01),
+        overrideReason:
+          overrideReason ||
+          (priceHikesDetected.length > 0
+            ? `Price hike verified on ${priceHikesDetected.map((h) => h.name).join(', ')}`
+            : totalDifference > 0.01
+            ? `Invoice amount difference ₹${totalDifference.toFixed(2)} accepted`
+            : 'Standard receipt'),
+        itemsCount: purchaseItemRows.length,
+        items: purchaseItemRows,
+        poId: poData.id,
+        poNumber: poData.poNumber,
+        ...(receiveSubmissionId ? { receiveSubmissionId } : {}),
+        receivedAt: now,
+        receivingBatchNumber,
+        isLocked: true,
+        billStatus,
+        lockedAt: now,
+        lockedByUid: recordedByUid,
+        lockedByName: recordedByName,
+        lockedReason:
+          poStatus === 'RECEIVED'
+            ? `Automatically locked upon full receipt of PO #${poData.poNumber}`
+            : `Confirmed partial receipt #${receivingBatchNumber} of PO #${poData.poNumber} protected from direct edits`,
+        invoiceImageUrl: invoiceImageUrl || '',
+        invoiceImagePath: invoiceImagePath || '',
+        recordedByUid,
+        recordedByName,
+        restaurantId,
+        createdAt: now,
+        updatedAt: now,
+      };
+      transaction.set(purchaseRef, purchaseRecord);
+
+      // Append protected receiving history entry on PO
+      const receivingHistoryEntry: import('../types').PurchaseOrderReceivingEntry = {
+        id: `rcv_${receivingBatchNumber}_${purchaseId.slice(0, 8)}`,
+        purchaseId,
+        billNumber,
+        billDate,
+        receivedAt: now,
+        receivedByUid: recordedByUid,
+        receivedByName: recordedByName,
+        itemsReceivedCount: purchaseItemRows.length,
+        receivedAmount: calculatedInvoiceTotal,
+        vendorInvoiceTotal,
+        poStatusAfter: poStatus,
+        ...(receiveSubmissionId ? { receiveSubmissionId } : {}),
+      };
+
+      // Update PO (lock PO once fully RECEIVED)
       const poUpdates: Partial<PurchaseOrder> & Record<string, any> = {
         status: poStatus,
         items: updatedPoItems,
@@ -2521,7 +2624,15 @@ export async function receivePurchaseOrderTransaction(
         invoiceTotal: vendorInvoiceTotal,
         calculatedInvoiceTotal,
         totalDifference,
+        receivingHistory: [...existingReceivingHistory, receivingHistoryEntry],
         ...(receiveSubmissionId ? { lastReceiveSubmissionId: receiveSubmissionId } : {}),
+        ...(poStatus === 'RECEIVED'
+          ? {
+              lockedAt: now,
+              lockedByUid: recordedByUid,
+              lockedByName: recordedByName,
+            }
+          : {}),
         updatedAt: now,
       };
 
@@ -2536,12 +2647,12 @@ export async function receivePurchaseOrderTransaction(
         id: auditRef1.id,
         actorUid: recordedByUid,
         actorName: recordedByName,
-        action: poStatus === 'RECEIVED' ? 'PURCHASE_ORDER_RECEIVED' : 'PURCHASE_ORDER_PARTIALLY_RECEIVED',
+        action: poStatus === 'RECEIVED' ? 'PURCHASE_ORDER_RECEIVED_AND_LOCKED' : 'PURCHASE_ORDER_PARTIALLY_RECEIVED',
         entity: 'PurchaseOrder',
         entityId: poData.id,
         details: `Received inward delivery for ${poData.poNumber} (Bill #${billNumber}, ₹${calculatedInvoiceTotal.toFixed(
           2
-        )}). Status: ${poStatus}.`,
+        )}). PO Status: ${poStatus}. Bill Status: ${billStatus} (Locked).`,
         restaurantId,
         createdAt: now,
       };

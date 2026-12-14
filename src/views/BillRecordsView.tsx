@@ -14,12 +14,22 @@ import {
   ExternalLink,
   PackageCheck,
   FileSpreadsheet,
+  Lock,
+  ShieldAlert,
+  History,
+  CheckCircle2,
 } from 'lucide-react';
 import { collection, onSnapshot, orderBy, query } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
-import { Purchase } from '../types';
+import { BillCorrectionRecord, Purchase } from '../types';
 import { getPurchasePaymentInfo } from '../services/calculations';
+import { checkIsPlatformAdmin } from '../services/adminService';
+import {
+  isBillLockedForEditing,
+  subscribeToBillCorrections,
+} from '../services/procurementService';
+import { BillCorrectionModal } from '../components/bills/BillCorrectionModal';
 import {
   exportInwardPurchaseBillPdf,
   exportToCsv,
@@ -58,11 +68,13 @@ const DATE_PRESETS: { id: BillDatePreset; label: string }[] = [
 ];
 
 export const BillRecordsView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId } = useAuth();
+  const { activeRestaurant, activeRestaurantId, activeRole, user } = useAuth();
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
   const timeZone = resolveSafeTimeZone(activeRestaurant?.timezone);
 
   const [rawPurchases, setRawPurchases] = useState<Purchase[]>([]);
+  const [billCorrections, setBillCorrections] = useState<BillCorrectionRecord[]>([]);
+  const [isPlatformAdmin, setIsPlatformAdmin] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -78,8 +90,30 @@ export const BillRecordsView: React.FC = () => {
   const [treatmentFilter, setTreatmentFilter] = useState<BillTreatmentFilter>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Bill Details Modal
-  const [viewingBill, setViewingBill] = useState<Purchase | null>(null);
+  // Bill Details Modal & Authorized Post-Receiving Correction Modal
+  const [viewingBillId, setViewingBillId] = useState<string | null>(null);
+  const [correctingBill, setCorrectingBill] = useState<Purchase | null>(null);
+  const [correctionSuccessMsg, setCorrectionSuccessMsg] = useState<string | null>(null);
+
+  const canApplyBillCorrection = activeRole === 'OWNER' || isPlatformAdmin;
+
+  useEffect(() => {
+    let active = true;
+    if (!user?.uid) {
+      setIsPlatformAdmin(false);
+      return;
+    }
+    checkIsPlatformAdmin()
+      .then((res) => {
+        if (active) setIsPlatformAdmin(Boolean(res?.isAdmin));
+      })
+      .catch(() => {
+        if (active) setIsPlatformAdmin(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user?.uid]);
 
   useEffect(() => {
     if (!activeRestaurantId) return;
@@ -108,12 +142,34 @@ export const BillRecordsView: React.FC = () => {
       }
     );
 
-    return () => unsubscribe();
+    const unsubscribeCorrections = subscribeToBillCorrections(activeRestaurantId, (records) => {
+      setBillCorrections(records);
+    });
+
+    return () => {
+      unsubscribe();
+      unsubscribeCorrections();
+    };
   }, [activeRestaurantId]);
 
   const allBills = useMemo(
     () => deduplicateBills(rawPurchases, timeZone),
     [rawPurchases, timeZone]
+  );
+
+  const correctionsByBillId = useMemo(() => {
+    const map = new Map<string, BillCorrectionRecord[]>();
+    billCorrections.forEach((rec) => {
+      const list = map.get(rec.originalBillId) || [];
+      list.push(rec);
+      map.set(rec.originalBillId, list);
+    });
+    return map;
+  }, [billCorrections]);
+
+  const viewingBill = useMemo(
+    () => (viewingBillId ? allBills.find((b) => b.id === viewingBillId) || null : null),
+    [allBills, viewingBillId]
   );
 
   const activeDateRange = useMemo(
@@ -587,6 +643,14 @@ export const BillRecordsView: React.FC = () => {
                     const payInfo = getPurchasePaymentInfo(bill);
                     const billDateKey = normalizeBillDateKey(bill, timeZone);
                     const itemsCount = Array.isArray(bill.items) ? bill.items.length : 0;
+                    const locked = isBillLockedForEditing(bill);
+                    const billCorrectionList = correctionsByBillId.get(bill.id) || [];
+                    const hasCorrections =
+                      billCorrectionList.length > 0 || (Number(bill.correctionCount) || 0) > 0;
+                    const effectiveTotal =
+                      bill.correctedTotalAmount !== undefined && bill.correctedTotalAmount !== null
+                        ? Number(bill.correctedTotalAmount)
+                        : breakdown.grandTotal;
 
                     return (
                       <tr
@@ -594,7 +658,7 @@ export const BillRecordsView: React.FC = () => {
                         className="hover:bg-stone-50/70 transition-colors"
                       >
                         <td className="py-3 px-4">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="font-mono font-bold text-stone-900">
                               {bill.billNumber || '—'}
                             </span>
@@ -610,6 +674,20 @@ export const BillRecordsView: React.FC = () => {
                               </a>
                             )}
                           </div>
+                          {locked && (
+                            <span className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-teal-50 text-teal-800 border border-teal-200">
+                              <Lock className="w-2.5 h-2.5" />
+                              {bill.billStatus === 'PARTIALLY_RECEIVED'
+                                ? 'PARTIALLY RECEIVED'
+                                : 'RECEIVED – BILL LOCKED'}
+                            </span>
+                          )}
+                          {hasCorrections && (
+                            <span className="mt-1 ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                              <History className="w-2.5 h-2.5" />
+                              Corrected ({billCorrectionList.length || bill.correctionCount})
+                            </span>
+                          )}
                         </td>
                         <td className="py-3 px-4 font-medium text-stone-900">
                           {bill.vendorName || 'Vendor'}
@@ -652,7 +730,12 @@ export const BillRecordsView: React.FC = () => {
                           )}
                         </td>
                         <td className="py-3 px-4 text-right font-mono font-bold text-stone-900 tabular-nums whitespace-nowrap">
-                          {formatMoney(breakdown.grandTotal)}
+                          <span>{formatMoney(effectiveTotal)}</span>
+                          {hasCorrections && Math.abs(effectiveTotal - breakdown.grandTotal) > 0.009 && (
+                            <span className="block text-[10px] font-normal text-stone-400 line-through">
+                              Orig: {formatMoney(breakdown.grandTotal)}
+                            </span>
+                          )}
                         </td>
                         <td className="py-3 px-4 text-center">
                           <Badge variant={payInfo.badgeVariant}>{payInfo.displayStatus}</Badge>
@@ -661,7 +744,7 @@ export const BillRecordsView: React.FC = () => {
                           <div className="inline-flex items-center justify-end gap-1.5">
                             <button
                               type="button"
-                              onClick={() => setViewingBill(bill)}
+                              onClick={() => setViewingBillId(bill.id)}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 text-stone-700 font-semibold transition-colors whitespace-nowrap"
                             >
                               <Eye className="w-3.5 h-3.5" />
@@ -702,6 +785,14 @@ export const BillRecordsView: React.FC = () => {
               const payInfo = getPurchasePaymentInfo(bill);
               const billDateKey = normalizeBillDateKey(bill, timeZone);
               const itemsCount = Array.isArray(bill.items) ? bill.items.length : 0;
+              const locked = isBillLockedForEditing(bill);
+              const billCorrectionList = correctionsByBillId.get(bill.id) || [];
+              const hasCorrections =
+                billCorrectionList.length > 0 || (Number(bill.correctionCount) || 0) > 0;
+              const effectiveTotal =
+                bill.correctedTotalAmount !== undefined && bill.correctedTotalAmount !== null
+                  ? Number(bill.correctedTotalAmount)
+                  : breakdown.grandTotal;
 
               return (
                 <div
@@ -710,10 +801,23 @@ export const BillRecordsView: React.FC = () => {
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="font-mono font-bold text-sm text-stone-900 truncate">
                           {bill.billNumber || '—'}
                         </span>
+                        {locked && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-teal-50 text-teal-800 border border-teal-200">
+                            <Lock className="w-2.5 h-2.5" />
+                            {bill.billStatus === 'PARTIALLY_RECEIVED'
+                              ? 'PARTIAL'
+                              : 'RECEIVED – BILL LOCKED'}
+                          </span>
+                        )}
+                        {hasCorrections && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                            Corrected ({billCorrectionList.length || bill.correctionCount})
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs font-semibold text-stone-700 mt-0.5 truncate">
                         {bill.vendorName || 'Vendor'}
@@ -759,17 +863,17 @@ export const BillRecordsView: React.FC = () => {
                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-stone-100">
                     <div>
                       <span className="text-[10px] uppercase font-semibold text-stone-500 block">
-                        Total Amount
+                        {hasCorrections ? 'Adjusted Total' : 'Total Amount'}
                       </span>
                       <span className="text-base font-bold font-mono text-stone-900 tabular-nums">
-                        {formatMoney(breakdown.grandTotal)}
+                        {formatMoney(effectiveTotal)}
                       </span>
                     </div>
 
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => setViewingBill(bill)}
+                        onClick={() => setViewingBillId(bill.id)}
                         className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 text-stone-800 text-xs font-semibold whitespace-nowrap"
                       >
                         <Eye className="w-4 h-4" />
@@ -805,7 +909,10 @@ export const BillRecordsView: React.FC = () => {
         <Modal
           id="bill-record-details-modal"
           isOpen={!!viewingBill}
-          onClose={() => setViewingBill(null)}
+          onClose={() => {
+            setViewingBillId(null);
+            setCorrectionSuccessMsg(null);
+          }}
           title={`Bill Details — #${viewingBill.billNumber || 'Invoice'}`}
           subtitle={`Vendor: ${viewingBill.vendorName || 'Supplier'} · Invoice Date: ${formatDateKeyReadable(
             normalizeBillDateKey(viewingBill, timeZone)
@@ -821,9 +928,44 @@ export const BillRecordsView: React.FC = () => {
               breakdown.taxAmount > 0 ||
               itemsList.some((it) => (Number(it.taxPercent) || 0) > 0);
             const entryTimestamp = viewingBill.receivedAt || viewingBill.createdAt;
+            const locked = isBillLockedForEditing(viewingBill);
+            const billCorrectionList = correctionsByBillId.get(viewingBill.id) || [];
+            const hasCorrections = billCorrectionList.length > 0;
+            const effectiveTotal =
+              viewingBill.correctedTotalAmount !== undefined && viewingBill.correctedTotalAmount !== null
+                ? Number(viewingBill.correctedTotalAmount)
+                : breakdown.grandTotal;
 
             return (
               <div className="space-y-4 text-xs">
+                {correctionSuccessMsg && (
+                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 flex items-start gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                    <span className="font-semibold">{correctionSuccessMsg}</span>
+                  </div>
+                )}
+
+                {/* Bill Lock Status Banner */}
+                {locked && (
+                  <div className="p-3.5 rounded-xl bg-teal-50 border border-teal-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-start gap-2.5 text-teal-950">
+                      <Lock className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-bold text-xs">
+                          {viewingBill.billStatus === 'PARTIALLY_RECEIVED'
+                            ? 'PARTIALLY RECEIVED — CONFIRMED ENTRY LOCKED'
+                            : 'RECEIVED – BILL LOCKED'}
+                        </p>
+                        <p className="text-[11px] text-teal-800 mt-0.5">
+                          Original received items, quantities, rates, vendor, and invoice details are permanently locked against direct edits or deletion.
+                          {viewingBill.lockedAt &&
+                            ` Locked on ${formatDateTimeInTimeZone(viewingBill.lockedAt, timeZone)}.`}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {/* Bill Metadata Summary */}
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 p-3.5 bg-stone-50 rounded-xl border border-stone-200">
                   <div>
@@ -862,7 +1004,7 @@ export const BillRecordsView: React.FC = () => {
                   </div>
                   <div>
                     <span className="text-[10px] font-bold uppercase text-stone-500 block">
-                      Entry Date
+                      Receiving / Entry Date
                     </span>
                     <span className="font-medium text-stone-800">
                       {formatDateTimeInTimeZone(entryTimestamp, timeZone)}
@@ -883,8 +1025,16 @@ export const BillRecordsView: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Line Items Table */}
+                {/* Original Received Line Items Table */}
                 <div className="border border-stone-200 rounded-xl overflow-hidden">
+                  <div className="px-3 py-2 bg-stone-50 border-b border-stone-200 flex items-center justify-between text-[11px] font-bold text-stone-700">
+                    <span>Original Recorded Bill Items</span>
+                    {locked && (
+                      <span className="text-[10px] text-teal-700 inline-flex items-center gap-1">
+                        <Lock className="w-3 h-3" /> Read-Only Original Record
+                      </span>
+                    )}
+                  </div>
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-xs text-stone-700">
                       <thead className="bg-stone-50 border-b border-stone-200 text-[10px] uppercase font-bold text-stone-500">
@@ -988,9 +1138,9 @@ export const BillRecordsView: React.FC = () => {
                       </>
                     )}
                     <div className="flex justify-between w-64 text-stone-600">
-                      <span>Subtotal:</span>
+                      <span>Original Bill Total:</span>
                       <span className="font-mono tabular-nums">
-                        {formatMoney(breakdown.itemsSubtotal)}
+                        {formatMoney(breakdown.grandTotal)}
                       </span>
                     </div>
                     {showTax && (
@@ -1001,14 +1151,101 @@ export const BillRecordsView: React.FC = () => {
                         </span>
                       </div>
                     )}
+                    {hasCorrections && (
+                      <div className="flex justify-between w-64 text-amber-800 font-semibold">
+                        <span>Correction Adjustment:</span>
+                        <span className="font-mono tabular-nums">
+                          {(viewingBill.correctionAdjustmentTotal || 0) >= 0 ? '+' : ''}
+                          {formatMoney(viewingBill.correctionAdjustmentTotal || 0)}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex justify-between w-64 text-stone-900 font-bold text-sm pt-1.5 border-t border-stone-200">
-                      <span>Grand Total:</span>
+                      <span>{hasCorrections ? 'Adjusted Net Total:' : 'Grand Total:'}</span>
                       <span className="font-mono tabular-nums">
-                        {formatMoney(breakdown.grandTotal)}
+                        {formatMoney(effectiveTotal)}
                       </span>
                     </div>
                   </div>
                 </div>
+
+                {/* Full Correction History (Immutable Audit Records) */}
+                {hasCorrections && (
+                  <div className="border border-amber-200 rounded-xl overflow-hidden bg-amber-50/40">
+                    <div className="px-3.5 py-2.5 bg-amber-100/70 border-b border-amber-200 flex items-center justify-between">
+                      <span className="font-bold text-amber-950 inline-flex items-center gap-1.5">
+                        <History className="w-3.5 h-3.5 text-amber-700" />
+                        Post-Receiving Correction History ({billCorrectionList.length})
+                      </span>
+                      <span className="text-[10px] font-semibold text-amber-800">
+                        Immutable Audit Trail
+                      </span>
+                    </div>
+                    <div className="divide-y divide-amber-200/70">
+                      {billCorrectionList.map((corr) => (
+                        <div key={corr.id} className="p-3.5 space-y-2 bg-white/80">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-200">
+                                {corr.actorRole === 'SUPER_ADMIN' ? 'STOQO SUPER ADMIN' : 'OWNER'}
+                              </span>
+                              <span className="font-bold text-stone-900">{corr.actorName}</span>
+                              <span className="text-[11px] text-stone-500">
+                                {formatDateTimeInTimeZone(corr.createdAt, timeZone)}
+                              </span>
+                            </div>
+                            <div className="font-mono font-bold text-xs">
+                              <span className="text-stone-500">{formatMoney(corr.previousAmount)}</span>
+                              <span className="mx-1 text-stone-400">→</span>
+                              <span className="text-stone-900">{formatMoney(corr.correctedAmount)}</span>
+                              <span
+                                className={`ml-1.5 ${
+                                  corr.differenceAmount > 0
+                                    ? 'text-amber-700'
+                                    : corr.differenceAmount < 0
+                                    ? 'text-emerald-700'
+                                    : 'text-stone-500'
+                                }`}
+                              >
+                                ({corr.differenceAmount >= 0 ? '+' : ''}
+                                {formatMoney(corr.differenceAmount)})
+                              </span>
+                            </div>
+                          </div>
+
+                          <p className="text-xs text-stone-800 bg-amber-50/70 px-2.5 py-1.5 rounded-lg border border-amber-100">
+                            <strong className="text-amber-900">Reason:</strong> {corr.correctionReason}
+                          </p>
+
+                          <div className="space-y-1">
+                            {(corr.itemDeltas || [])
+                              .filter((d) => d.quantityDelta !== 0 || d.rateDelta !== 0)
+                              .map((delta, dIdx) => (
+                                <div
+                                  key={`${corr.id}_${delta.itemId}_${dIdx}`}
+                                  className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-700 px-2 py-1 rounded bg-stone-50"
+                                >
+                                  <span className="font-semibold text-stone-900">
+                                    {delta.itemName}
+                                  </span>
+                                  <span className="font-mono">
+                                    Qty: {delta.previousQuantity} → <strong>{delta.correctedQuantity}</strong> {delta.unit}
+                                    {' · '}
+                                    Rate: {formatMoney(delta.previousRate)} → <strong>{formatMoney(delta.correctedRate)}</strong>
+                                    {delta.stockAdjusted && (
+                                      <span className="ml-1.5 text-indigo-700 font-sans font-semibold">
+                                        [Stock Adjusted]
+                                      </span>
+                                    )}
+                                  </span>
+                                </div>
+                              ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Bill Photo / Attachment if uploaded */}
                 {viewingBill.billPhotoUrl && (
@@ -1034,35 +1271,74 @@ export const BillRecordsView: React.FC = () => {
                   </p>
                 )}
 
-                <div className="pt-2 flex flex-wrap justify-end gap-2 border-t border-stone-100">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      exportInwardPurchaseBillPdf(
-                        viewingBill,
-                        activeRestaurant?.name || 'Restaurant',
-                        currencySymbol,
-                        activeRestaurant?.address,
-                        timeZone
-                      )
-                    }
-                    className="min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 px-4 py-2 bg-[#0D2149] hover:bg-[#16336e] text-white text-xs font-semibold rounded-lg transition-colors"
-                  >
-                    <Printer className="w-3.5 h-3.5" />
-                    <span>Download PDF</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewingBill(null)}
-                    className="min-h-[44px] sm:min-h-[36px] px-4 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 rounded-lg"
-                  >
-                    Close
-                  </button>
+                <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-stone-100">
+                  <div>
+                    {canApplyBillCorrection && itemsList.length > 0 && (
+                      <button
+                        type="button"
+                        id={`btn-apply-bill-correction-${viewingBill.id}`}
+                        onClick={() => setCorrectingBill(viewingBill)}
+                        className="min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-xs font-bold rounded-lg transition-colors"
+                      >
+                        <ShieldAlert className="w-3.5 h-3.5 text-amber-700" />
+                        <span>Apply Post-Receiving Correction</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        exportInwardPurchaseBillPdf(
+                          viewingBill,
+                          activeRestaurant?.name || 'Restaurant',
+                          currencySymbol,
+                          activeRestaurant?.address,
+                          timeZone
+                        )
+                      }
+                      className="min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 px-4 py-2 bg-[#0D2149] hover:bg-[#16336e] text-white text-xs font-semibold rounded-lg transition-colors"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>Download PDF</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setViewingBillId(null);
+                        setCorrectionSuccessMsg(null);
+                      }}
+                      className="min-h-[44px] sm:min-h-[36px] px-4 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 rounded-lg"
+                    >
+                      Close
+                    </button>
+                  </div>
                 </div>
               </div>
             );
           })()}
         </Modal>
+      )}
+
+      {/* Authorized OWNER / STOQO SUPER ADMIN Post-Receiving Bill Correction Modal */}
+      {activeRestaurantId && correctingBill && canApplyBillCorrection && (
+        <BillCorrectionModal
+          restaurantId={activeRestaurantId}
+          bill={correctingBill}
+          priorCorrections={correctionsByBillId.get(correctingBill.id) || []}
+          currencySymbol={currencySymbol}
+          actorRoleLabel={isPlatformAdmin && activeRole !== 'OWNER' ? 'SUPER_ADMIN' : 'OWNER'}
+          onClose={() => setCorrectingBill(null)}
+          onSuccess={(record) => {
+            setCorrectingBill(null);
+            setCorrectionSuccessMsg(
+              `Correction recorded (${record.id}). Net adjustment: ${
+                record.differenceAmount >= 0 ? '+' : ''
+              }${formatMoney(record.differenceAmount)}. Original bill preserved intact.`
+            );
+          }}
+        />
       )}
     </div>
   );

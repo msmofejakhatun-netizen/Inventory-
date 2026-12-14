@@ -9,6 +9,9 @@
     "api/admin/[action].ts": {
       "includeFiles": "firebase-applet-config.json"
     },
+    "api/procurement/[action].ts": {
+      "includeFiles": "firebase-applet-config.json"
+    },
     "api/whatsapp/handler.ts": {
       "includeFiles": "firebase-applet-config.json"
     },

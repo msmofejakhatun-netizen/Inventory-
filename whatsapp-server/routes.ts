@@ -786,7 +786,14 @@ whatsappRouter.post('/send-po', async (req: Request, res: Response) => {
       vendorPhone: bodyVendorPhone,
       messageBody: bodyMessageBody,
       po: bodyPo,
+      messageKind: rawMessageKind,
+      poRevisionTag,
     } = req.body;
+
+    const messageKind: 'INITIAL_PO' | 'UPDATED_PO' | 'RESEND_PO' =
+      rawMessageKind === 'UPDATED_PO' || rawMessageKind === 'RESEND_PO'
+        ? rawMessageKind
+        : 'INITIAL_PO';
 
     if (!restaurantId || !purchaseOrderId) {
       return res.status(400).json({ error: 'restaurantId and purchaseOrderId are required' });
@@ -905,6 +912,10 @@ whatsappRouter.post('/send-po', async (req: Request, res: Response) => {
         messageId: failedMsgId,
         status: 'FAILED',
         mediaType: 'text',
+        messageKind,
+        ...(typeof poRevisionTag === 'string' && poRevisionTag.trim()
+          ? { poRevisionTag: poRevisionTag.trim() }
+          : {}),
         messageBody,
         createdAt: new Date().toISOString(),
         failedAt: new Date().toISOString(),
@@ -925,9 +936,9 @@ whatsappRouter.post('/send-po', async (req: Request, res: Response) => {
         restaurantId,
         actorUid: userUid || 'system',
         actorName: userName || 'Staff',
-        action: 'PO_WHATSAPP_FAILED',
+        action: messageKind === 'UPDATED_PO' ? 'UPDATED_PO_WHATSAPP_FAILED' : 'PO_WHATSAPP_FAILED',
         entityId: po.id,
-        details: `Failed to dispatch PO #${po.poNumber} via WhatsApp: ${errMsg}`,
+        details: `Failed to dispatch ${messageKind === 'UPDATED_PO' ? 'Updated ' : ''}PO #${po.poNumber} via WhatsApp: ${errMsg}`,
         idToken,
       });
 
@@ -951,6 +962,10 @@ whatsappRouter.post('/send-po', async (req: Request, res: Response) => {
       messageId,
       status: 'SENT',
       mediaType: 'text',
+      messageKind,
+      ...(typeof poRevisionTag === 'string' && poRevisionTag.trim()
+        ? { poRevisionTag: poRevisionTag.trim() }
+        : {}),
       messageBody,
       createdAt: now,
       sentAt: now,
@@ -965,18 +980,34 @@ whatsappRouter.post('/send-po', async (req: Request, res: Response) => {
           messageRecord,
           idToken
         );
+
+        const nextStatus =
+          po.status === 'PARTIALLY_RECEIVED' ? 'PARTIALLY_RECEIVED' : 'SENT';
+        const nextDispatchCount = (Number(po.whatsappDispatchCount) || 0) + 1;
+        const poUpdatePayload: Record<string, unknown> = {
+          status: nextStatus,
+          whatsappMessageId: messageId,
+          vendorPhone: normalizedPhone,
+          whatsappSessionInfo:
+            messageKind === 'UPDATED_PO'
+              ? 'Updated Purchase Order dispatched via official WhatsApp Business Cloud API'
+              : 'Order dispatched via official WhatsApp Business Cloud API',
+          hasPendingWhatsAppUpdate: false,
+          whatsappDispatchCount: nextDispatchCount,
+          updatedAt: now,
+        };
+
+        if (messageKind === 'UPDATED_PO') {
+          poUpdatePayload.lastUpdatedWhatsAppSentAt = now;
+        } else {
+          poUpdatePayload.sentAt = po.sentAt || now;
+          poUpdatePayload.sentByUid = po.sentByUid || userUid || 'system';
+          poUpdatePayload.sentByName = po.sentByName || userName || 'Staff';
+        }
+
         await firestoreRestPatchDoc(
           `restaurants/${restaurantId}/purchaseOrders/${purchaseOrderId}`,
-          {
-            status: 'SENT',
-            sentAt: now,
-            sentByUid: userUid || 'system',
-            sentByName: userName || 'Staff',
-            whatsappMessageId: messageId,
-            vendorPhone: normalizedPhone,
-            whatsappSessionInfo: 'Order dispatched via official WhatsApp Business Cloud API',
-            updatedAt: now,
-          },
+          poUpdatePayload,
           idToken
         );
       }
@@ -993,9 +1024,9 @@ whatsappRouter.post('/send-po', async (req: Request, res: Response) => {
         restaurantId,
         actorUid: userUid || 'system',
         actorName: userName || 'Staff',
-        action: 'PO_WHATSAPP_SENT',
+        action: messageKind === 'UPDATED_PO' ? 'UPDATED_PO_WHATSAPP_SENT' : 'PO_WHATSAPP_SENT',
         entityId: po.id,
-        details: `Successfully dispatched PO #${po.poNumber} text order via WhatsApp Cloud API (Message ID: ${messageId}) to ${normalizedPhone}`,
+        details: `Dispatched ${messageKind === 'UPDATED_PO' ? 'Updated ' : ''}PO #${po.poNumber} to ${po.vendorName} (${normalizedPhone}) via official WhatsApp Cloud API (Msg ID: ${messageId}).`,
         idToken,
       });
     } catch (fsErr) {
