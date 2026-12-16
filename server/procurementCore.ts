@@ -31,9 +31,17 @@ import {
   type GstSupplyType,
   type RoundOffMode,
 } from '../src/utils/purchaseTaxDiscount.js';
+import {
+  canUserEditDepartmentIssue,
+  computeIssueEditPlan,
+  type IssueEditLineInput,
+} from '../src/utils/issueCorrection.js';
+import { hasEffectivePermission } from '../src/utils/rbac.js';
 import type {
   BillCorrectionItemDelta,
   BillCorrectionRecord,
+  Issue,
+  IssueSession,
   Item,
   Purchase,
   PurchaseItemRow,
@@ -42,6 +50,7 @@ import type {
   PurchaseOrderRevisionEntry,
   PurchaseStockTreatment,
   StockTransaction,
+  UserRole,
 } from '../src/types/index.js';
 
 export interface ProcurementFirestoreAdapter {
@@ -1614,6 +1623,320 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       return res.status(500).json({
         code: 'BILL_CORRECTION_FAILED',
         error: err instanceof Error ? err.message : 'Failed to apply bill correction.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // 4. POST /validate-issue-edit — Authoritative Server Validation for
+  //    Store to Kitchen → Department Issued Edit / Correction
+  // ============================================================================
+  router.post('/validate-issue-edit', async (req: Request, res: Response) => {
+    try {
+      const auth = await authenticateRequest(req);
+      if (auth.ok === false) {
+        return res.status(auth.status).json({ code: auth.code, error: auth.error });
+      }
+
+      const {
+        restaurantId,
+        sessionId,
+        isLegacy: rawIsLegacy,
+        legacyIssueId: rawLegacyIssueId,
+        editedLines,
+        updatedDepartmentId,
+        updatedDepartmentName,
+        updatedIssueDate,
+        updatedNotes,
+        correctionReason,
+        todayDateKey: clientTodayDateKey,
+      } = req.body || {};
+
+      if (!isValidTenantId(restaurantId)) {
+        return res.status(400).json({
+          code: 'INVALID_REQUEST',
+          error: 'Valid restaurantId is required.',
+        });
+      }
+
+      if (!sessionId || typeof sessionId !== 'string' || sessionId.length > 160) {
+        return res.status(400).json({
+          code: 'INVALID_REQUEST',
+          error: 'Valid issue session ID is required.',
+        });
+      }
+
+      const ctx = await resolveTenantContext(auth.db, restaurantId, auth.user);
+      if (!ctx.restaurant || ctx.isDeleted) {
+        return res.status(404).json({
+          code: 'RESTAURANT_NOT_FOUND',
+          error: 'Restaurant not found or inactive.',
+        });
+      }
+
+      if (!ctx.role) {
+        return res.status(403).json({
+          code: 'CROSS_TENANT_FORBIDDEN',
+          error: 'You do not have access to this restaurant.',
+        });
+      }
+
+      if (!ctx.isEntitled) {
+        return res.status(403).json({
+          code: 'SUBSCRIPTION_REQUIRED',
+          error: 'An active subscription or trial is required to edit department issue records.',
+        });
+      }
+
+      const actorRole = ctx.role as UserRole;
+      const customPermissions =
+        ctx.member?.permissions && typeof ctx.member.permissions === 'object'
+          ? ctx.member.permissions
+          : undefined;
+      const hasIssueStockPermission = hasEffectivePermission(
+        actorRole,
+        customPermissions,
+        'issue_stock'
+      );
+
+      if (!canUserEditDepartmentIssue({ role: actorRole, hasIssueStockPermission })) {
+        return res.status(403).json({
+          code: 'FORBIDDEN_ROLE',
+          error: 'You do not have permission to edit Department Issued records.',
+        });
+      }
+
+      const isLegacy = Boolean(rawIsLegacy || sessionId.startsWith('legacy_'));
+      const resolvedLegacyId = isLegacy
+        ? String(rawLegacyIssueId || sessionId.replace(/^legacy_/, '')).trim()
+        : '';
+
+      // Read live issue session (or legacy issue) from Firestore
+      let liveSession: IssueSession;
+      if (isLegacy) {
+        if (!isValidTenantId(resolvedLegacyId)) {
+          return res.status(400).json({
+            code: 'INVALID_REQUEST',
+            error: 'Valid legacy issue ID is required.',
+          });
+        }
+        const legDoc = (await auth.db.getDocument(
+          `restaurants/${restaurantId}/issues/${resolvedLegacyId}`
+        )) as Issue | null;
+        if (!legDoc || legDoc.restaurantId !== restaurantId) {
+          return res.status(404).json({
+            code: 'ISSUE_NOT_FOUND',
+            error: 'Department issue record not found.',
+          });
+        }
+        liveSession = {
+          id: sessionId,
+          issueNumber: legDoc.issueNumber || `LEGACY-${legDoc.id.slice(-5).toUpperCase()}`,
+          issueDate:
+            legDoc.issueDate && /^\d{4}-\d{2}-\d{2}$/.test(legDoc.issueDate)
+              ? legDoc.issueDate
+              : String(legDoc.createdAt || '').slice(0, 10),
+          issueTime: '00:00',
+          timezone: String(ctx.restaurant.timezone || 'Asia/Kolkata'),
+          isBackdated: legDoc.isBackdated,
+          restaurantId: legDoc.restaurantId,
+          departmentId: legDoc.departmentId,
+          departmentName: legDoc.departmentName,
+          shift: legDoc.shift || 'GENERAL',
+          issuedByUid: legDoc.issuedByUid,
+          issuedByName: legDoc.issuedByName,
+          receivedByUid: null,
+          receivedByName: legDoc.staffName || 'Staff',
+          notes: legDoc.notes || '',
+          items: [
+            {
+              itemId: legDoc.itemId,
+              itemName: legDoc.itemName,
+              quantity: Number(legDoc.quantity) || 0,
+              unit: legDoc.unit || 'Unit',
+              rate: Number(legDoc.rate) || 0,
+              value: Number(legDoc.value) || 0,
+              issueRecordId: legDoc.id,
+            },
+          ],
+          totalItems: 1,
+          totalValue: Number(legDoc.value) || 0,
+          managerSignature: { status: 'PENDING' },
+          receiverSignature: { status: 'PENDING' },
+          editCount: legDoc.editCount || 0,
+          isLegacy: true,
+          createdAt: legDoc.createdAt,
+        };
+      } else {
+        const sessDoc = (await auth.db.getDocument(
+          `restaurants/${restaurantId}/issueSessions/${sessionId}`
+        )) as IssueSession | null;
+        if (!sessDoc || sessDoc.restaurantId !== restaurantId) {
+          return res.status(404).json({
+            code: 'ISSUE_NOT_FOUND',
+            error: 'Department issue session not found.',
+          });
+        }
+        liveSession = sessDoc;
+      }
+
+      // Enforce department scope if DEPARTMENT_STAFF was explicitly granted issue_stock
+      if (
+        actorRole === 'DEPARTMENT_STAFF' &&
+        ctx.member?.departmentId &&
+        (liveSession.departmentId !== ctx.member.departmentId ||
+          String(updatedDepartmentId || '') !== ctx.member.departmentId)
+      ) {
+        return res.status(403).json({
+          code: 'DEPARTMENT_SCOPE_FORBIDDEN',
+          error: 'You can only edit issue records for your assigned department.',
+        });
+      }
+
+      // Validate target department exists in this tenant
+      if (!isValidTenantId(updatedDepartmentId)) {
+        return res.status(400).json({
+          code: 'INVALID_DEPARTMENT',
+          error: 'Please select a valid department.',
+        });
+      }
+      const deptDoc = await auth.db.getDocument(
+        `restaurants/${restaurantId}/departments/${updatedDepartmentId}`
+      );
+      if (!deptDoc || (deptDoc.restaurantId && deptDoc.restaurantId !== restaurantId)) {
+        return res.status(404).json({
+          code: 'DEPARTMENT_NOT_FOUND',
+          error: 'Selected department was not found.',
+        });
+      }
+
+      const parsedEditedLines: IssueEditLineInput[] = Array.isArray(editedLines)
+        ? editedLines.map((row: any, idx: number) => ({
+            lineIndex: idx,
+            itemId: String(row?.itemId || '').trim(),
+            quantity: Number(row?.quantity),
+          }))
+        : [];
+
+      // Fetch live inventory items involved in original OR updated lines
+      const allItemIds = new Set<string>();
+      for (const it of liveSession.items || []) {
+        if (it.itemId) allItemIds.add(it.itemId);
+      }
+      for (const line of parsedEditedLines) {
+        if (line.itemId) allItemIds.add(line.itemId);
+      }
+
+      const itemsById = new Map<string, Item>();
+      for (const itemId of allItemIds) {
+        if (!isValidTenantId(itemId)) continue;
+        const itemDoc = (await auth.db.getDocument(
+          `restaurants/${restaurantId}/items/${itemId}`
+        )) as Item | null;
+        if (itemDoc && itemDoc.restaurantId === restaurantId) {
+          itemsById.set(itemId, itemDoc);
+        }
+      }
+
+      // Check for subsequent stock transactions created after the original issue timestamp
+      const subsequentTxnsByItemId = new Map<string, { count: number; lastAt?: string }>();
+      try {
+        const allTxns = await auth.db.listCollection(`restaurants/${restaurantId}/stockTransactions`);
+        const origCreatedAt = String(liveSession.createdAt || '');
+        for (const entry of allTxns) {
+          const txn = entry.data as StockTransaction;
+          if (!txn?.itemId || !allItemIds.has(txn.itemId)) continue;
+          if (txn.referenceId && txn.referenceId === liveSession.id) continue;
+          const txnCreatedAt = String(txn.createdAt || '');
+          if (origCreatedAt && txnCreatedAt > origCreatedAt) {
+            const existing = subsequentTxnsByItemId.get(txn.itemId);
+            if (existing) {
+              existing.count += 1;
+              if (!existing.lastAt || txnCreatedAt > existing.lastAt) {
+                existing.lastAt = txnCreatedAt;
+              }
+            } else {
+              subsequentTxnsByItemId.set(txn.itemId, {
+                count: 1,
+                lastAt: txnCreatedAt,
+              });
+            }
+          }
+        }
+      } catch (txnListErr) {
+        console.warn('Could not inspect subsequent stockTransactions:', txnListErr);
+      }
+
+      // Determine server authoritative local today date key in restaurant timezone
+      let serverTodayDateKey = new Date(nowMs()).toISOString().slice(0, 10);
+      try {
+        const tz = String(ctx.restaurant.timezone || 'Asia/Kolkata');
+        const parts = new Intl.DateTimeFormat('en-CA', {
+          timeZone: tz,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).formatToParts(new Date(nowMs()));
+        const y = parts.find((p) => p.type === 'year')?.value;
+        const m = parts.find((p) => p.type === 'month')?.value;
+        const d = parts.find((p) => p.type === 'day')?.value;
+        if (y && m && d) serverTodayDateKey = `${y}-${m}-${d}`;
+      } catch {
+        if (typeof clientTodayDateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(clientTodayDateKey)) {
+          serverTodayDateKey = clientTodayDateKey;
+        }
+      }
+
+      const plan = computeIssueEditPlan({
+        session: liveSession,
+        editedLines: parsedEditedLines,
+        updatedDepartmentId,
+        updatedDepartmentName: String(deptDoc.name || updatedDepartmentName || '').trim(),
+        updatedIssueDate: String(updatedIssueDate || liveSession.issueDate || '').trim(),
+        updatedNotes: typeof updatedNotes === 'string' ? updatedNotes : '',
+        correctionReason: String(correctionReason || '').trim(),
+        itemsById,
+        todayDateKey: serverTodayDateKey,
+        actorRole,
+        hasIssueStockPermission,
+        subsequentTxnsByItemId,
+      });
+
+      if (!plan.valid) {
+        const isAuthFailure =
+          plan.requiresAuthorizedReview && !plan.actorCanReviewUnsafeEdit;
+        return res.status(isAuthFailure ? 403 : 400).json({
+          code: plan.hasNegativeStockError
+            ? 'INSUFFICIENT_STOCK'
+            : isAuthFailure
+            ? 'AUTHORIZED_REVIEW_REQUIRED'
+            : 'ISSUE_EDIT_VALIDATION_FAILED',
+          error: plan.errors[0] || 'Issue edit validation failed.',
+          errors: plan.errors,
+          warnings: plan.warnings,
+          plan,
+        });
+      }
+
+      const subsequentTxnsSummary: Record<string, { count: number; lastAt?: string }> = {};
+      for (const [k, v] of subsequentTxnsByItemId.entries()) {
+        subsequentTxnsSummary[k] = v;
+      }
+
+      return res.json({
+        ok: true,
+        validatedBy: 'SERVER',
+        validatedAt: new Date(nowMs()).toISOString(),
+        plan,
+        warnings: plan.warnings,
+        requiresAuthorizedReview: plan.requiresAuthorizedReview,
+        subsequentTxnsByItemId: subsequentTxnsSummary,
+      });
+    } catch (err) {
+      console.error('POST /api/procurement/validate-issue-edit error:', err);
+      return res.status(500).json({
+        code: 'ISSUE_EDIT_VALIDATION_ERROR',
+        error: err instanceof Error ? err.message : 'Failed to validate department issue edit.',
       });
     }
   });

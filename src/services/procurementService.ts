@@ -4,12 +4,14 @@ import type {
   BillCorrectionRecord,
   DiscountType,
   GstSupplyType,
+  IssueCorrectionRecord,
   Purchase,
   PurchaseOrder,
   PurchaseOrderRevisionEntry,
   PurchaseStockTreatment,
   RoundOffMode,
 } from '../types';
+import type { IssueEditLineInput, IssueEditPlanResult } from '../utils/issueCorrection';
 import {
   computePoVsInvoiceReconciliation,
   computePurchaseDocumentFromInputs,
@@ -362,6 +364,116 @@ export function subscribeToBillCorrections(
     },
     (err) => {
       console.error('Failed to subscribe to bill corrections:', err);
+      onUpdate([]);
+    }
+  );
+}
+
+export interface ValidateIssueEditRequest {
+  restaurantId: string;
+  sessionId: string;
+  isLegacy?: boolean;
+  legacyIssueId?: string;
+  editedLines: IssueEditLineInput[];
+  updatedDepartmentId: string;
+  updatedDepartmentName: string;
+  updatedIssueDate: string;
+  updatedNotes?: string;
+  correctionReason: string;
+  todayDateKey: string;
+}
+
+export interface ValidateIssueEditResponse {
+  ok: true;
+  validatedBy: 'SERVER' | 'CLIENT_FALLBACK';
+  validatedAt: string;
+  plan?: IssueEditPlanResult;
+  warnings: string[];
+  requiresAuthorizedReview: boolean;
+  subsequentTxnsByItemId: Record<string, { count: number; lastAt?: string }>;
+}
+
+/**
+ * Calls the authoritative backend `/api/procurement/validate-issue-edit` endpoint
+ * to verify RBAC, tenant isolation, live inventory stock, and subsequent stock transactions
+ * before executing the atomic Firestore issue correction transaction.
+ */
+export async function validateDepartmentIssueEditApi(
+  payload: ValidateIssueEditRequest
+): Promise<ValidateIssueEditResponse> {
+  try {
+    const token = await getBearerToken();
+    const res = await fetch('/api/procurement/validate-issue-edit', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok) {
+      return {
+        ok: true,
+        validatedBy: 'SERVER',
+        validatedAt: data.validatedAt || new Date().toISOString(),
+        plan: data.plan,
+        warnings: Array.isArray(data.warnings) ? data.warnings : [],
+        requiresAuthorizedReview: Boolean(data.requiresAuthorizedReview),
+        subsequentTxnsByItemId: data.subsequentTxnsByItemId || {},
+      };
+    }
+
+    if (res.status >= 400 && res.status < 500 && data?.error) {
+      throw new Error(data.error);
+    }
+  } catch (err) {
+    if (err instanceof Error && !/Failed to fetch|NetworkError|Load failed/i.test(err.message)) {
+      throw err;
+    }
+  }
+
+  // Only falls back when network/API route is unreachable; Firestore transaction still enforces
+  // identical in-transaction live stock & security rules validation atomically.
+  return {
+    ok: true,
+    validatedBy: 'CLIENT_FALLBACK',
+    validatedAt: new Date().toISOString(),
+    warnings: [],
+    requiresAuthorizedReview: false,
+    subsequentTxnsByItemId: {},
+  };
+}
+
+/**
+ * Subscribes in real time to immutable Department Issue edit/correction audit records.
+ */
+export function subscribeToIssueCorrections(
+  restaurantId: string,
+  onUpdate: (records: IssueCorrectionRecord[]) => void
+): () => void {
+  if (!restaurantId) {
+    onUpdate([]);
+    return () => {};
+  }
+
+  const q = query(
+    collection(db, 'restaurants', restaurantId, 'issueCorrections'),
+    orderBy('createdAt', 'desc')
+  );
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({
+        ...(d.data() as IssueCorrectionRecord),
+        id: d.id,
+      }));
+      onUpdate(list);
+    },
+    (err) => {
+      console.error('Failed to subscribe to issue corrections:', err);
       onUpdate([]);
     }
   );

@@ -314,7 +314,7 @@
         "itemId": { "type": "string" },
         "itemName": { "type": "string" },
         "unit": { "type": "string", "maxLength": 30 },
-        "type": { "type": "string", "enum": ["PURCHASE_RECEIVE", "DEPT_ISSUE", "EMERGENCY_ISSUE", "WASTAGE", "PHYSICAL_ADJUSTMENT", "BILL_CORRECTION_ADJUSTMENT"] },
+        "type": { "type": "string", "enum": ["PURCHASE_RECEIVE", "DEPT_ISSUE", "EMERGENCY_ISSUE", "WASTAGE", "PHYSICAL_ADJUSTMENT", "BILL_CORRECTION_ADJUSTMENT", "ISSUE_CORRECTION"] },
         "quantity": { "type": "number" },
         "previousStock": { "type": "number" },
         "newStock": { "type": "number" },
@@ -356,8 +356,15 @@
         "issuedByUid": { "type": "string" },
         "issuedByName": { "type": "string" },
         "shift": { "type": "string", "enum": ["MORNING", "EVENING", "NIGHT", "GENERAL"] },
+        "notes": { "type": "string", "maxLength": 400 },
+        "editCount": { "type": "number" },
+        "lastEditedAt": { "type": "string" },
+        "lastEditedByUid": { "type": "string" },
+        "lastEditedByName": { "type": "string" },
+        "lastEditReason": { "type": "string", "maxLength": 400 },
         "restaurantId": { "type": "string" },
-        "createdAt": { "type": "string" }
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
       },
       "required": ["id", "departmentId", "itemId", "quantity", "staffUid", "restaurantId"]
     },
@@ -381,15 +388,60 @@
         "issuedByRole": { "type": "string", "enum": ["OWNER", "MANAGER", "STOREKEEPER", "DEPARTMENT_STAFF"] },
         "receivedByUid": { "type": "string" },
         "receivedByName": { "type": "string", "maxLength": 100 },
+        "notes": { "type": "string", "maxLength": 400 },
         "items": { "type": "array" },
         "totalItems": { "type": "number" },
         "totalValue": { "type": "number" },
         "managerSignature": { "type": "object" },
         "receiverSignature": { "type": "object" },
+        "originalSnapshot": { "type": "object" },
+        "editCount": { "type": "number" },
+        "lastEditedAt": { "type": "string" },
+        "lastEditedByUid": { "type": "string" },
+        "lastEditedByName": { "type": "string" },
+        "lastEditReason": { "type": "string", "maxLength": 400 },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
       "required": ["id", "issueNumber", "issueDate", "restaurantId", "departmentId", "shift", "issuedByUid", "receivedByName", "items", "totalItems", "totalValue", "managerSignature", "receiverSignature", "createdAt"]
+    },
+    "IssueCorrection": {
+      "title": "IssueCorrection",
+      "description": "Immutable audit record of every authorized Store to Kitchen Department Issued edit and its exact stock difference adjustments",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "restaurantId": { "type": "string" },
+        "issueSessionId": { "type": "string" },
+        "issueNumber": { "type": "string", "maxLength": 40 },
+        "isLegacyIssue": { "type": "boolean" },
+        "legacyIssueId": { "type": "string" },
+        "originalDepartmentId": { "type": "string" },
+        "originalDepartmentName": { "type": "string" },
+        "updatedDepartmentId": { "type": "string" },
+        "updatedDepartmentName": { "type": "string" },
+        "originalIssueDate": { "type": "string" },
+        "updatedIssueDate": { "type": "string" },
+        "originalNotes": { "type": "string", "maxLength": 400 },
+        "updatedNotes": { "type": "string", "maxLength": 400 },
+        "originalItems": { "type": "array" },
+        "updatedItems": { "type": "array" },
+        "originalTotalValue": { "type": "number" },
+        "updatedTotalValue": { "type": "number" },
+        "itemDeltas": { "type": "array" },
+        "stockAdjustments": { "type": "array" },
+        "stockAdjusted": { "type": "boolean" },
+        "stockTransactionIds": { "type": "array" },
+        "hadHistoricalOrSignedWarning": { "type": "boolean" },
+        "warningReasons": { "type": "array" },
+        "correctionReason": { "type": "string", "maxLength": 400 },
+        "editedByUid": { "type": "string" },
+        "editedByName": { "type": "string" },
+        "editedByRole": { "type": "string", "enum": ["OWNER", "MANAGER", "STOREKEEPER", "DEPARTMENT_STAFF"] },
+        "idempotencyKey": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "restaurantId", "issueSessionId", "issueNumber", "isLegacyIssue", "originalDepartmentId", "updatedDepartmentId", "originalIssueDate", "updatedIssueDate", "originalItems", "updatedItems", "itemDeltas", "stockAdjustments", "stockAdjusted", "correctionReason", "editedByUid", "editedByName", "editedByRole", "idempotencyKey", "createdAt"]
     },
     "IssueCounter": {
       "title": "IssueCounter",
@@ -882,6 +934,10 @@
     "/restaurants/{restaurantId}/issueSessions/{sessionId}": {
       "schema": "IssueSession",
       "description": "Separate multi-item Store to Kitchen issue sessions with unique Issue IDs and digital signatures"
+    },
+    "/restaurants/{restaurantId}/issueCorrections/{correctionId}": {
+      "schema": "IssueCorrection",
+      "description": "Immutable append-only audit trail of authorized Department Issued edits and stock difference adjustments"
     },
     "/restaurants/{restaurantId}/issueCounters/{counterId}": {
       "schema": "IssueCounter",

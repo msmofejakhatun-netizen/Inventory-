@@ -6,6 +6,7 @@ import {
   ClipboardList,
   Clock,
   Download,
+  Edit3,
   Eye,
   FileDown,
   History,
@@ -18,11 +19,19 @@ import {
 import { collection, limit, onSnapshot, orderBy, query } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
-import { Department, Issue, IssueSession, Item, RestaurantUser } from '../types';
+import {
+  Department,
+  Issue,
+  IssueCorrectionRecord,
+  IssueSession,
+  Item,
+  RestaurantUser,
+} from '../types';
 import {
   MultiItemIssueSessionResult,
   saveIssueSessionSignature,
 } from '../services/restaurantService';
+import { subscribeToIssueCorrections } from '../services/procurementService';
 import {
   IssueSessionDraft,
   clearIssueDraft,
@@ -36,7 +45,10 @@ import { downloadStoreToKitchenIssuePdf } from '../services/issuePdfService';
 import { Badge } from '../components/common/Badge';
 import { NewIssueSessionModal } from '../components/issues/NewIssueSessionModal';
 import { IssueSessionDetailModal } from '../components/issues/IssueSessionDetailModal';
+import { EditIssueSessionModal } from '../components/issues/EditIssueSessionModal';
+import { IssueEditHistoryModal } from '../components/issues/IssueEditHistoryModal';
 import { SignaturePadModal } from '../components/issues/SignaturePadModal';
+import { canUserEditDepartmentIssue } from '../utils/issueCorrection';
 import {
   IssueDateFilterPreset,
   canUserSignManagerSignature,
@@ -68,6 +80,7 @@ export const IssuesView: React.FC = () => {
 
   const [issueSessions, setIssueSessions] = useState<IssueSession[]>([]);
   const [legacyIssues, setLegacyIssues] = useState<Issue[]>([]);
+  const [issueCorrections, setIssueCorrections] = useState<IssueCorrectionRecord[]>([]);
   const [items, setItems] = useState<Item[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [staffMembers, setStaffMembers] = useState<RestaurantUser[]>([]);
@@ -76,6 +89,10 @@ export const IssuesView: React.FC = () => {
 
   // RBAC: Permission-driven access; DEPARTMENT_STAFF scoped to assigned department when set
   const canCreateIssueSession = hasPermission('issue_stock');
+  const canEditIssueRecords = canUserEditDepartmentIssue({
+    role: activeRole,
+    hasIssueStockPermission: canCreateIssueSession,
+  });
   const canSignReceiverPermission = hasPermission('sign_issue_receipt');
   const isDeptScoped = activeRole === 'DEPARTMENT_STAFF' && Boolean(activeDepartmentId);
 
@@ -102,6 +119,8 @@ export const IssuesView: React.FC = () => {
   const [confirmClearDraftBanner, setConfirmClearDraftBanner] = useState(false);
   const [clearingDraft, setClearingDraft] = useState(false);
   const [viewingSessionId, setViewingSessionId] = useState<string | null>(null);
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [historySessionId, setHistorySessionId] = useState<string | null>(null);
   const [signingTarget, setSigningTarget] = useState<{
     session: IssueSession;
     type: 'manager' | 'receiver';
@@ -119,6 +138,8 @@ export const IssuesView: React.FC = () => {
     setCustomStartDate(today);
     setCustomEndDate(today);
     setViewingSessionId(null);
+    setEditingSessionId(null);
+    setHistorySessionId(null);
     setSigningTarget(null);
     setFeedbackNotice(null);
     setSavedDraft(null);
@@ -222,12 +243,18 @@ export const IssuesView: React.FC = () => {
       (err) => console.error('Failed to load staff members:', err)
     );
 
+    const unsubCorrections = subscribeToIssueCorrections(
+      activeRestaurantId,
+      setIssueCorrections
+    );
+
     return () => {
       unsubSessions();
       unsubLegacyIssues();
       unsubItems();
       unsubDepts();
       unsubUsers();
+      unsubCorrections();
     };
   }, [activeRestaurantId]);
 
@@ -272,10 +299,31 @@ export const IssuesView: React.FC = () => {
     });
   }, [dateFilteredSessions, isDeptScoped, activeDepartmentId, filterDeptId, filterShift, searchQuery]);
 
-  // Live viewing session reference so signatures update immediately in the detail modal
+  // Map immutable correction records by issueSessionId for instant count badges & edit history modal
+  const correctionsBySessionId = useMemo(() => {
+    const map = new Map<string, IssueCorrectionRecord[]>();
+    for (const rec of issueCorrections) {
+      const key = rec.issueSessionId;
+      if (!key) continue;
+      const list = map.get(key);
+      if (list) list.push(rec);
+      else map.set(key, [rec]);
+    }
+    return map;
+  }, [issueCorrections]);
+
+  // Live session references so signatures & edits update immediately in modals
   const liveViewingSession = useMemo(
     () => (viewingSessionId ? allSessions.find((s) => s.id === viewingSessionId) || null : null),
     [viewingSessionId, allSessions]
+  );
+  const liveEditingSession = useMemo(
+    () => (editingSessionId ? allSessions.find((s) => s.id === editingSessionId) || null : null),
+    [editingSessionId, allSessions]
+  );
+  const liveHistorySession = useMemo(
+    () => (historySessionId ? allSessions.find((s) => s.id === historySessionId) || null : null),
+    [historySessionId, allSessions]
   );
 
   // Period summary totals (reflecting currently displayed date/department selection)
@@ -890,6 +938,11 @@ export const IssuesView: React.FC = () => {
                       canSignReceiverPermission &&
                       canUserSignReceiverSignature(session, user?.uid, activeRole);
                     const backdated = isIssueSessionBackdated(session, restaurantTimeZone);
+                    const sessionCorrections = correctionsBySessionId.get(session.id) || [];
+                    const editCount = Math.max(
+                      Number(session.editCount || 0),
+                      sessionCorrections.length
+                    );
                     const previewItems = (session.items || [])
                       .slice(0, 2)
                       .map((it) => `${it.itemName} (${formatQty(it.quantity)} ${it.unit})`)
@@ -906,9 +959,16 @@ export const IssuesView: React.FC = () => {
                           <span className="inline-block px-2 py-0.5 rounded-md bg-[#0D2149]/8 text-[#0D2149] font-mono font-extrabold text-xs">
                             #{session.issueNumber}
                           </span>
-                          {session.isLegacy && (
-                            <span className="block text-[10px] text-stone-400 mt-0.5">Legacy</span>
-                          )}
+                          <div className="flex items-center gap-1 mt-0.5">
+                            {session.isLegacy && (
+                              <span className="text-[10px] text-stone-400">Legacy</span>
+                            )}
+                            {editCount > 0 && (
+                              <span className="px-1.5 py-0.2 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[9px] font-bold">
+                                Edited ({editCount})
+                              </span>
+                            )}
+                          </div>
                         </td>
 
                         <td className="py-3.5 px-4 whitespace-nowrap">
@@ -1011,15 +1071,41 @@ export const IssuesView: React.FC = () => {
                         </td>
 
                         <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                          <button
-                            id={`view-issue-session-btn-${session.id}`}
-                            type="button"
-                            onClick={() => setViewingSessionId(session.id)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-stone-200 hover:border-[#0D2149] hover:bg-[#0D2149]/5 text-[#0D2149] text-[11px] font-bold transition-colors"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            <span>View Details</span>
-                          </button>
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {canEditIssueRecords && (
+                              <button
+                                id={`edit-issue-session-btn-${session.id}`}
+                                type="button"
+                                onClick={() => setEditingSessionId(session.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#FF5A1F]/40 bg-[#FF5A1F]/8 hover:bg-[#FF5A1F] text-[#0D2149] hover:text-white text-[11px] font-bold transition-colors"
+                                title="Edit issued quantity, item, department, or remarks"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                                <span>Edit</span>
+                              </button>
+                            )}
+                            {editCount > 0 && (
+                              <button
+                                id={`history-issue-session-btn-${session.id}`}
+                                type="button"
+                                onClick={() => setHistorySessionId(session.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-stone-200 hover:border-[#0D2149] text-stone-600 hover:text-[#0D2149] text-[11px] font-bold transition-colors"
+                                title="View Edit History"
+                              >
+                                <History className="w-3.5 h-3.5" />
+                                <span>{editCount}</span>
+                              </button>
+                            )}
+                            <button
+                              id={`view-issue-session-btn-${session.id}`}
+                              type="button"
+                              onClick={() => setViewingSessionId(session.id)}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-stone-200 hover:border-[#0D2149] hover:bg-[#0D2149]/5 text-[#0D2149] text-[11px] font-bold transition-colors"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>View</span>
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -1037,6 +1123,11 @@ export const IssuesView: React.FC = () => {
               const canSignMgr = canUserSignManagerSignature(session, user?.uid, activeRole);
               const canSignRcv = canUserSignReceiverSignature(session, user?.uid, activeRole);
               const backdated = isIssueSessionBackdated(session, restaurantTimeZone);
+              const sessionCorrections = correctionsBySessionId.get(session.id) || [];
+              const editCount = Math.max(
+                Number(session.editCount || 0),
+                sessionCorrections.length
+              );
 
               return (
                 <div
@@ -1062,6 +1153,11 @@ export const IssuesView: React.FC = () => {
                         {session.isLegacy && (
                           <span className="px-1.5 py-0.5 rounded bg-stone-200 text-stone-600 text-[10px] font-semibold">
                             Legacy
+                          </span>
+                        )}
+                        {editCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">
+                            Edited ({editCount})
                           </span>
                         )}
                       </div>
@@ -1170,6 +1266,26 @@ export const IssuesView: React.FC = () => {
                         <span>Sign Received</span>
                       </button>
                     )}
+                    {canEditIssueRecords && (
+                      <button
+                        type="button"
+                        onClick={() => setEditingSessionId(session.id)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#FF5A1F]/40 bg-[#FF5A1F]/10 text-[#0D2149] text-xs font-bold"
+                      >
+                        <Edit3 className="w-3.5 h-3.5 text-[#FF5A1F]" />
+                        <span>Edit</span>
+                      </button>
+                    )}
+                    {editCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setHistorySessionId(session.id)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-stone-200 text-stone-700 text-xs font-bold"
+                      >
+                        <History className="w-3.5 h-3.5" />
+                        <span>History ({editCount})</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setViewingSessionId(session.id)}
@@ -1212,9 +1328,56 @@ export const IssuesView: React.FC = () => {
         timezone={restaurantTimeZone}
         currentUserUid={user?.uid || null}
         currentUserRole={activeRole}
+        canEdit={canEditIssueRecords}
+        correctionCount={
+          liveViewingSession ? (correctionsBySessionId.get(liveViewingSession.id) || []).length : 0
+        }
         onClose={() => setViewingSessionId(null)}
         onRequestSign={(session, type) => setSigningTarget({ session, type })}
+        onRequestEdit={(session) => {
+          setViewingSessionId(null);
+          setEditingSessionId(session.id);
+        }}
+        onRequestHistory={(session) => {
+          setViewingSessionId(null);
+          setHistorySessionId(session.id);
+        }}
         onDownloadSinglePdf={handleDownloadSingleSessionPdf}
+      />
+
+      {/* Edit Issued Entry & Stock Adjustment Modal */}
+      <EditIssueSessionModal
+        session={liveEditingSession}
+        restaurantId={activeRestaurantId}
+        currencySymbol={currencySymbol}
+        timezone={restaurantTimeZone}
+        items={items}
+        departments={departments}
+        actorUid={user?.uid || ''}
+        actorName={userProfile?.name || user?.displayName || user?.email || 'Authorized User'}
+        actorRole={activeRole}
+        hasIssueStockPermission={canCreateIssueSession}
+        onClose={() => setEditingSessionId(null)}
+        onSaved={({ issueNumber, stockSummary, idempotentReplay }) => {
+          setEditingSessionId(null);
+          showNotice(
+            'success',
+            idempotentReplay
+              ? `Issue #${issueNumber} correction was already applied (duplicate stock adjustment prevented).`
+              : `Issue #${issueNumber} updated & audit logged. ${stockSummary}`
+          );
+        }}
+      />
+
+      {/* Immutable Issue Edit History Modal */}
+      <IssueEditHistoryModal
+        session={liveHistorySession}
+        corrections={
+          liveHistorySession ? correctionsBySessionId.get(liveHistorySession.id) || [] : []
+        }
+        currencySymbol={currencySymbol}
+        timezone={restaurantTimeZone}
+        onClose={() => setHistorySessionId(null)}
       />
 
       {/* Digital Signature Pad Modal (Manager OR Chef/Staff) */}

@@ -498,6 +498,13 @@ export function combineIssueSessionsWithLegacyRecords(
         totalValue: Number(iss.value) || 0,
         managerSignature: { status: 'PENDING' },
         receiverSignature: { status: 'PENDING' },
+        ...(iss.notes ? { notes: iss.notes } : {}),
+        ...(typeof iss.editCount === 'number' ? { editCount: iss.editCount } : {}),
+        ...(iss.lastEditedAt ? { lastEditedAt: iss.lastEditedAt } : {}),
+        ...(iss.lastEditedByUid ? { lastEditedByUid: iss.lastEditedByUid } : {}),
+        ...(iss.lastEditedByName ? { lastEditedByName: iss.lastEditedByName } : {}),
+        ...(iss.lastEditReason ? { lastEditReason: iss.lastEditReason } : {}),
+        ...(iss.updatedAt ? { updatedAt: iss.updatedAt } : {}),
         isLegacy: true,
         createdAt: iss.createdAt,
       };

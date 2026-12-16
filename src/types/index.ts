@@ -391,7 +391,8 @@ export type StockTransactionType =
   | 'EMERGENCY_ISSUE'
   | 'WASTAGE'
   | 'PHYSICAL_ADJUSTMENT'
-  | 'BILL_CORRECTION_ADJUSTMENT';
+  | 'BILL_CORRECTION_ADJUSTMENT'
+  | 'ISSUE_CORRECTION';
 
 export interface StockTransaction {
   id: string;
@@ -435,8 +436,15 @@ export interface Issue {
   issuedByUid: string;
   issuedByName: string;
   shift: 'MORNING' | 'EVENING' | 'NIGHT' | 'GENERAL';
+  notes?: string;
+  editCount?: number;
+  lastEditedAt?: string;
+  lastEditedByUid?: string;
+  lastEditedByName?: string;
+  lastEditReason?: string;
   restaurantId: string;
   createdAt: string; // Actual system entry creation timestamp (ISO)
+  updatedAt?: string;
 }
 
 export interface IssueSignature {
@@ -458,6 +466,16 @@ export interface IssueSessionItem {
   issueRecordId?: string;
 }
 
+export interface IssueSessionOriginalSnapshot {
+  issueDate: string;
+  departmentId: string;
+  departmentName: string;
+  notes?: string;
+  items: IssueSessionItem[];
+  totalValue: number;
+  capturedAt: string;
+}
+
 export interface IssueSession {
   id: string;
   issueNumber: string;
@@ -474,14 +492,85 @@ export interface IssueSession {
   issuedByRole?: UserRole;
   receivedByUid?: string | null;
   receivedByName: string;
+  notes?: string;
   items: IssueSessionItem[];
   totalItems: number;
   totalValue: number;
   managerSignature: IssueSignature;
   receiverSignature: IssueSignature;
+  originalSnapshot?: IssueSessionOriginalSnapshot;
+  editCount?: number;
+  lastEditedAt?: string;
+  lastEditedByUid?: string;
+  lastEditedByName?: string;
+  lastEditReason?: string;
   isLegacy?: boolean;
   createdAt: string; // Actual system entry creation timestamp (ISO)
   updatedAt?: string;
+}
+
+export interface IssueCorrectionStockAdjustment {
+  itemId: string;
+  itemName: string;
+  unit: string;
+  stockDelta: number; // positive = returned to store stock, negative = additional deduction from store stock
+  previousStock: number;
+  newStock: number;
+  rate: number;
+  value: number;
+  stockTransactionId?: string;
+}
+
+export interface IssueCorrectionItemDelta {
+  lineIndex: number;
+  originalItemId: string;
+  originalItemName: string;
+  originalUnit: string;
+  originalQuantity: number;
+  originalRate: number;
+  originalValue: number;
+  updatedItemId: string;
+  updatedItemName: string;
+  updatedUnit: string;
+  updatedQuantity: number;
+  updatedRate: number;
+  updatedValue: number;
+  itemChanged: boolean;
+  quantityDelta: number; // updatedQuantity - originalQuantity when same item
+  issueRecordId?: string;
+}
+
+export interface IssueCorrectionRecord {
+  id: string;
+  restaurantId: string;
+  issueSessionId: string;
+  issueNumber: string;
+  isLegacyIssue: boolean;
+  legacyIssueId?: string;
+  originalDepartmentId: string;
+  originalDepartmentName: string;
+  updatedDepartmentId: string;
+  updatedDepartmentName: string;
+  originalIssueDate: string;
+  updatedIssueDate: string;
+  originalNotes?: string;
+  updatedNotes?: string;
+  originalItems: IssueSessionItem[];
+  updatedItems: IssueSessionItem[];
+  originalTotalValue: number;
+  updatedTotalValue: number;
+  itemDeltas: IssueCorrectionItemDelta[];
+  stockAdjustments: IssueCorrectionStockAdjustment[];
+  stockAdjusted: boolean;
+  stockTransactionIds: string[];
+  hadHistoricalOrSignedWarning: boolean;
+  warningReasons: string[];
+  correctionReason: string;
+  editedByUid: string;
+  editedByName: string;
+  editedByRole: UserRole;
+  idempotencyKey: string;
+  createdAt: string;
 }
 
 export type EmergencyReason =

@@ -35,6 +35,12 @@ import {
   validateSelectedIssueDate,
 } from '../utils/issueManagement';
 import {
+  buildDeterministicIssueCorrectionId,
+  computeIssueEditPlan,
+  type IssueEditLineInput,
+  type IssueEditPlanResult,
+} from '../utils/issueCorrection';
+import {
   computePoVsInvoiceReconciliation,
   computePurchaseDocumentTotals,
   computePurchaseLineTaxDiscount,
@@ -1373,6 +1379,479 @@ export async function saveIssueSessionSignature(
       throw err;
     }
     handleFirestoreError(err, OperationType.WRITE, `restaurants/${restaurantId}/issueSessions/${sessionId}`);
+  }
+}
+
+export interface EditDepartmentIssueInput {
+  sessionId: string;
+  isLegacy?: boolean;
+  legacyIssueId?: string;
+  editedLines: IssueEditLineInput[];
+  updatedDepartmentId: string;
+  updatedDepartmentName: string;
+  updatedIssueDate: string;
+  updatedNotes?: string;
+  correctionReason: string;
+  timezone?: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+  hasIssueStockPermission: boolean;
+  confirmedAuthorizedReview?: boolean;
+  warningReasonsFromServer?: string[];
+  subsequentTxnsByItemId?: Map<string, { count: number; lastAt?: string }>;
+  idempotencyKey: string;
+}
+
+export interface EditDepartmentIssueResult {
+  idempotentReplay: boolean;
+  correction: import('../types').IssueCorrectionRecord;
+  plan?: IssueEditPlanResult;
+}
+
+/**
+ * Atomically edits an existing Department Issued record (both modern `issueSessions`
+ * and legacy `issues` records) inside a single Firestore transaction:
+ * - Deterministic idempotency guard (`issueCorrections/{correctionId}`) prevents duplicate stock adjustments
+ * - Adjusts live `items/{itemId}.currentStock` strictly by the difference (never touches WAC)
+ * - Strictly blocks negative stock
+ * - Preserves original issue history (`originalSnapshot` + immutable `issueCorrections` + `stockTransactions` + `auditLogs`)
+ */
+export async function editDepartmentIssueTransaction(
+  restaurantId: string,
+  input: EditDepartmentIssueInput
+): Promise<EditDepartmentIssueResult> {
+  if (!restaurantId) {
+    throw new Error('Restaurant ID is required.');
+  }
+  if (!input.sessionId) {
+    throw new Error('Issue session ID is required.');
+  }
+  if (!input.actorUid || !input.actorName?.trim()) {
+    throw new Error('Authenticated user identity is required to edit an issued record.');
+  }
+  if (!input.idempotencyKey || input.idempotencyKey.trim().length < 6) {
+    throw new Error('Valid idempotency key is required.');
+  }
+
+  class IssueEditValidationError extends Error {
+    constructor(message: string) {
+      super(message);
+      this.name = 'IssueEditValidationError';
+    }
+  }
+
+  const timezone = resolveSafeTimeZone(input.timezone);
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+  const todayDateKey = getLocalDateKey(nowDate, timezone);
+  const isLegacy = Boolean(input.isLegacy || input.sessionId.startsWith('legacy_'));
+  const resolvedLegacyId = isLegacy
+    ? input.legacyIssueId || input.sessionId.replace(/^legacy_/, '')
+    : undefined;
+
+  const correctionId = buildDeterministicIssueCorrectionId(
+    input.sessionId,
+    input.idempotencyKey.trim()
+  );
+  const correctionRef = getTenantDoc(restaurantId, 'issueCorrections', correctionId);
+  const deptRef = getTenantDoc(restaurantId, 'departments', input.updatedDepartmentId);
+
+  let savedCorrection: import('../types').IssueCorrectionRecord | null = null;
+  let wasReplay = false;
+  let computedPlan: IssueEditPlanResult | undefined;
+
+  try {
+    await runTransaction(db, async (transaction) => {
+      // =====================================================================
+      // PHASE 1: ALL READS FIRST (Firestore transaction requirement)
+      // =====================================================================
+      const existingCorrSnap = await transaction.get(correctionRef);
+      if (existingCorrSnap.exists()) {
+        savedCorrection = {
+          ...(existingCorrSnap.data() as import('../types').IssueCorrectionRecord),
+          id: existingCorrSnap.id,
+        };
+        wasReplay = true;
+        return;
+      }
+
+      const deptSnap = await transaction.get(deptRef);
+      if (!deptSnap.exists()) {
+        throw new IssueEditValidationError('Selected department was not found for this restaurant.');
+      }
+      const deptData = deptSnap.data() as Department;
+      if (deptData.restaurantId && deptData.restaurantId !== restaurantId) {
+        throw new IssueEditValidationError('Selected department does not belong to this restaurant.');
+      }
+      const authoritativeDeptName = (deptData.name || input.updatedDepartmentName || '').trim();
+
+      let liveSession: import('../types').IssueSession;
+      let sessionRef: ReturnType<typeof getTenantDoc> | null = null;
+      let legacyIssueRef: ReturnType<typeof getTenantDoc> | null = null;
+      let legacyIssueDoc: Issue | null = null;
+
+      if (isLegacy) {
+        if (!resolvedLegacyId) {
+          throw new IssueEditValidationError('Legacy issue document ID is missing.');
+        }
+        legacyIssueRef = getTenantDoc(restaurantId, 'issues', resolvedLegacyId);
+        const legSnap = await transaction.get(legacyIssueRef);
+        if (!legSnap.exists()) {
+          throw new IssueEditValidationError('Original issued record was not found.');
+        }
+        legacyIssueDoc = { ...(legSnap.data() as Issue), id: legSnap.id };
+        if (legacyIssueDoc.restaurantId !== restaurantId) {
+          throw new IssueEditValidationError('You do not have permission to edit another restaurant’s issue record.');
+        }
+        const resolvedDate =
+          legacyIssueDoc.issueDate && /^\d{4}-\d{2}-\d{2}$/.test(legacyIssueDoc.issueDate)
+            ? legacyIssueDoc.issueDate
+            : getLocalDateKey(legacyIssueDoc.createdAt, timezone);
+        liveSession = {
+          id: input.sessionId,
+          issueNumber:
+            legacyIssueDoc.issueNumber || `LEGACY-${legacyIssueDoc.id.slice(-5).toUpperCase()}`,
+          issueDate: resolvedDate,
+          issueTime: getLocalTimeString(legacyIssueDoc.createdAt, timezone),
+          timezone,
+          isBackdated: legacyIssueDoc.isBackdated,
+          restaurantId: legacyIssueDoc.restaurantId,
+          departmentId: legacyIssueDoc.departmentId,
+          departmentName: legacyIssueDoc.departmentName,
+          shift: legacyIssueDoc.shift || 'GENERAL',
+          issuedByUid: legacyIssueDoc.issuedByUid,
+          issuedByName: legacyIssueDoc.issuedByName,
+          receivedByUid: null,
+          receivedByName: legacyIssueDoc.staffName || 'Staff',
+          notes: legacyIssueDoc.notes || '',
+          items: [
+            {
+              itemId: legacyIssueDoc.itemId,
+              itemName: legacyIssueDoc.itemName,
+              quantity: Number(legacyIssueDoc.quantity) || 0,
+              unit: legacyIssueDoc.unit || 'Unit',
+              rate: Number(legacyIssueDoc.rate) || 0,
+              value: Number(legacyIssueDoc.value) || 0,
+              issueRecordId: legacyIssueDoc.id,
+            },
+          ],
+          totalItems: 1,
+          totalValue: Number(legacyIssueDoc.value) || 0,
+          managerSignature: { status: 'PENDING' },
+          receiverSignature: { status: 'PENDING' },
+          editCount: legacyIssueDoc.editCount || 0,
+          isLegacy: true,
+          createdAt: legacyIssueDoc.createdAt,
+        };
+      } else {
+        sessionRef = getTenantDoc(restaurantId, 'issueSessions', input.sessionId);
+        const sessSnap = await transaction.get(sessionRef);
+        if (!sessSnap.exists()) {
+          throw new IssueEditValidationError('Issue session not found.');
+        }
+        liveSession = {
+          ...(sessSnap.data() as import('../types').IssueSession),
+          id: sessSnap.id,
+        };
+        if (liveSession.restaurantId !== restaurantId) {
+          throw new IssueEditValidationError('You do not have permission to edit another restaurant’s issue record.');
+        }
+      }
+
+      // Collect every unique itemId touched by original lines or edited lines
+      const allItemIds = new Set<string>();
+      for (const item of liveSession.items || []) {
+        if (item.itemId) allItemIds.add(item.itemId);
+      }
+      for (const line of input.editedLines || []) {
+        if (line.itemId) allItemIds.add(line.itemId);
+      }
+
+      const itemsById = new Map<string, Item>();
+      const itemRefsById = new Map<string, ReturnType<typeof getTenantDoc>>();
+      for (const itemId of allItemIds) {
+        const ref = getTenantDoc(restaurantId, 'items', itemId);
+        itemRefsById.set(itemId, ref);
+        const snap = await transaction.get(ref);
+        if (snap.exists()) {
+          const itemData = { ...(snap.data() as Item), id: snap.id };
+          if (itemData.restaurantId === restaurantId) {
+            itemsById.set(itemId, itemData);
+          }
+        }
+      }
+
+      // Read linked item-level `issues` docs for modern sessions so we only update ones that exist
+      const linkedIssueSnaps = new Map<string, ReturnType<typeof getTenantDoc>>();
+      if (!isLegacy) {
+        for (const origItem of liveSession.items || []) {
+          if (origItem.issueRecordId) {
+            const ref = getTenantDoc(restaurantId, 'issues', origItem.issueRecordId);
+            const snap = await transaction.get(ref);
+            if (snap.exists()) {
+              linkedIssueSnaps.set(origItem.issueRecordId, ref);
+            }
+          }
+        }
+      }
+
+      // =====================================================================
+      // PHASE 2: STRICT IN-TRANSACTION COMPUTATION & VALIDATION
+      // =====================================================================
+      const plan = computeIssueEditPlan({
+        session: liveSession,
+        editedLines: input.editedLines,
+        updatedDepartmentId: input.updatedDepartmentId,
+        updatedDepartmentName: authoritativeDeptName,
+        updatedIssueDate: input.updatedIssueDate,
+        updatedNotes: input.updatedNotes,
+        correctionReason: input.correctionReason,
+        itemsById,
+        todayDateKey,
+        actorRole: input.actorRole,
+        hasIssueStockPermission: input.hasIssueStockPermission,
+        subsequentTxnsByItemId: input.subsequentTxnsByItemId,
+      });
+
+      if (!plan.valid) {
+        throw new IssueEditValidationError(plan.errors[0] || 'Issue edit validation failed.');
+      }
+
+      const combinedWarnings = Array.from(
+        new Set([...(input.warningReasonsFromServer || []), ...plan.warnings])
+      );
+      if (
+        (plan.requiresAuthorizedReview || combinedWarnings.length > 0) &&
+        !input.confirmedAuthorizedReview
+      ) {
+        throw new IssueEditValidationError(
+          'Explicit confirmation is required before saving this issue correction.'
+        );
+      }
+
+      computedPlan = plan;
+
+      // =====================================================================
+      // PHASE 3: ATOMIC WRITES (Stock, Ledger, Issues, Session, Correction, Audit)
+      // =====================================================================
+      const stockTransactionIds: string[] = [];
+      const finalizedStockAdjustments: import('../types').IssueCorrectionStockAdjustment[] = [];
+
+      for (let idx = 0; idx < plan.stockAdjustments.length; idx += 1) {
+        const adj = plan.stockAdjustments[idx];
+        const itemRef = itemRefsById.get(adj.itemId);
+        if (!itemRef) {
+          throw new IssueEditValidationError(`Inventory item reference missing for ${adj.itemName}.`);
+        }
+
+        // Update ONLY currentStock & updatedAt (never alters WAC or lastPurchaseRate)
+        transaction.update(itemRef, {
+          currentStock: adj.newStock,
+          updatedAt: nowIso,
+        });
+
+        // Deterministic stock transaction ID prevents duplicate ledger entries
+        const txnId = `stxn_${correctionId}_${idx}`.slice(0, 120);
+        const txnRef = getTenantDoc(restaurantId, 'stockTransactions', txnId);
+        const movementLabel =
+          adj.stockDelta > 0
+            ? `Returned +${adj.stockDelta} ${adj.unit} to store`
+            : `Deducted ${Math.abs(adj.stockDelta)} ${adj.unit} from store`;
+
+        const stockTxn: StockTransaction = {
+          id: txnId,
+          itemId: adj.itemId,
+          itemName: adj.itemName,
+          unit: adj.unit,
+          type: 'ISSUE_CORRECTION',
+          quantity: adj.stockDelta,
+          previousStock: adj.previousStock,
+          newStock: adj.newStock,
+          rate: adj.rate,
+          value: adj.value,
+          departmentId: plan.updatedDepartmentId,
+          departmentName: plan.updatedDepartmentName,
+          staffUid: liveSession.receivedByUid || input.actorUid,
+          staffName: liveSession.receivedByName,
+          actorUid: input.actorUid,
+          actorName: input.actorName.trim(),
+          reason: `Issue #${liveSession.issueNumber} correction (${movementLabel}): ${plan.correctionReason}`,
+          referenceId: correctionId,
+          restaurantId,
+          createdAt: nowIso,
+        };
+        transaction.set(txnRef, stockTxn);
+
+        stockTransactionIds.push(txnId);
+        finalizedStockAdjustments.push({
+          ...adj,
+          stockTransactionId: txnId,
+        });
+      }
+
+      const nextEditCount = Number(liveSession.editCount || 0) + 1;
+
+      if (isLegacy && legacyIssueRef) {
+        const updatedLine = plan.updatedItems[0];
+        transaction.update(legacyIssueRef, {
+          itemId: updatedLine.itemId,
+          itemName: updatedLine.itemName,
+          unit: updatedLine.unit,
+          quantity: updatedLine.quantity,
+          rate: updatedLine.rate,
+          value: updatedLine.value,
+          departmentId: plan.updatedDepartmentId,
+          departmentName: plan.updatedDepartmentName,
+          issueDate: plan.updatedIssueDate,
+          isBackdated: plan.updatedIsBackdated,
+          notes: plan.updatedNotes,
+          editCount: nextEditCount,
+          lastEditedAt: nowIso,
+          lastEditedByUid: input.actorUid,
+          lastEditedByName: input.actorName.trim(),
+          lastEditReason: plan.correctionReason,
+          updatedAt: nowIso,
+        });
+      } else if (sessionRef) {
+        // Update linked item-level `issues` docs so reports & analytics stay 100% consistent
+        for (const updatedLine of plan.updatedItems) {
+          if (updatedLine.issueRecordId && linkedIssueSnaps.has(updatedLine.issueRecordId)) {
+            const linkedRef = linkedIssueSnaps.get(updatedLine.issueRecordId)!;
+            transaction.update(linkedRef, {
+              itemId: updatedLine.itemId,
+              itemName: updatedLine.itemName,
+              unit: updatedLine.unit,
+              quantity: updatedLine.quantity,
+              rate: updatedLine.rate,
+              value: updatedLine.value,
+              departmentId: plan.updatedDepartmentId,
+              departmentName: plan.updatedDepartmentName,
+              issueDate: plan.updatedIssueDate,
+              isBackdated: plan.updatedIsBackdated,
+              notes: plan.updatedNotes,
+              editCount: nextEditCount,
+              lastEditedAt: nowIso,
+              lastEditedByUid: input.actorUid,
+              lastEditedByName: input.actorName.trim(),
+              lastEditReason: plan.correctionReason,
+              updatedAt: nowIso,
+            });
+          }
+        }
+
+        const sessionUpdatePayload: Record<string, unknown> = {
+          departmentId: plan.updatedDepartmentId,
+          departmentName: plan.updatedDepartmentName,
+          issueDate: plan.updatedIssueDate,
+          isBackdated: plan.updatedIsBackdated,
+          notes: plan.updatedNotes,
+          items: plan.updatedItems,
+          totalItems: plan.updatedItems.length,
+          totalValue: plan.updatedTotalValue,
+          editCount: nextEditCount,
+          lastEditedAt: nowIso,
+          lastEditedByUid: input.actorUid,
+          lastEditedByName: input.actorName.trim(),
+          lastEditReason: plan.correctionReason,
+          updatedAt: nowIso,
+        };
+
+        // Capture immutable original baseline on the very first edit
+        if (!liveSession.originalSnapshot) {
+          sessionUpdatePayload.originalSnapshot = {
+            issueDate: liveSession.issueDate,
+            departmentId: liveSession.departmentId,
+            departmentName: liveSession.departmentName,
+            notes: liveSession.notes || '',
+            items: liveSession.items,
+            totalValue: plan.originalTotalValue,
+            capturedAt: nowIso,
+          };
+        }
+
+        transaction.update(sessionRef, sessionUpdatePayload);
+      }
+
+      const correctionRecord: import('../types').IssueCorrectionRecord = {
+        id: correctionId,
+        restaurantId,
+        issueSessionId: liveSession.id,
+        issueNumber: liveSession.issueNumber,
+        isLegacyIssue: isLegacy,
+        ...(resolvedLegacyId ? { legacyIssueId: resolvedLegacyId } : {}),
+        originalDepartmentId: liveSession.departmentId,
+        originalDepartmentName: liveSession.departmentName,
+        updatedDepartmentId: plan.updatedDepartmentId,
+        updatedDepartmentName: plan.updatedDepartmentName,
+        originalIssueDate: liveSession.issueDate,
+        updatedIssueDate: plan.updatedIssueDate,
+        originalNotes: liveSession.notes || '',
+        updatedNotes: plan.updatedNotes,
+        originalItems: liveSession.items,
+        updatedItems: plan.updatedItems,
+        originalTotalValue: plan.originalTotalValue,
+        updatedTotalValue: plan.updatedTotalValue,
+        itemDeltas: plan.itemDeltas,
+        stockAdjustments: finalizedStockAdjustments,
+        stockAdjusted: finalizedStockAdjustments.length > 0,
+        stockTransactionIds,
+        hadHistoricalOrSignedWarning: combinedWarnings.length > 0,
+        warningReasons: combinedWarnings,
+        correctionReason: plan.correctionReason,
+        editedByUid: input.actorUid,
+        editedByName: input.actorName.trim(),
+        editedByRole: input.actorRole,
+        idempotencyKey: input.idempotencyKey.trim(),
+        createdAt: nowIso,
+      };
+      transaction.set(correctionRef, correctionRecord);
+      savedCorrection = correctionRecord;
+
+      const stockSummary =
+        finalizedStockAdjustments.length > 0
+          ? finalizedStockAdjustments
+              .map(
+                (a) =>
+                  `${a.itemName}: ${a.stockDelta > 0 ? '+' : ''}${a.stockDelta} ${a.unit} (${a.previousStock} -> ${a.newStock})`
+              )
+              .join('; ')
+          : 'No stock quantity change';
+
+      const auditRef = doc(getTenantCol(restaurantId, 'auditLogs'));
+      const audit: AuditLog = {
+        id: auditRef.id,
+        actorUid: input.actorUid,
+        actorName: input.actorName.trim(),
+        actorRole: input.actorRole,
+        action: 'DEPARTMENT_ISSUE_EDITED',
+        entity: 'IssueCorrection',
+        entityId: correctionId,
+        details: `Edited Issue #${liveSession.issueNumber} (${liveSession.departmentName} -> ${plan.updatedDepartmentName}, Date: ${liveSession.issueDate} -> ${plan.updatedIssueDate}). Stock adjustments: ${stockSummary}. Reason: ${plan.correctionReason}`,
+        restaurantId,
+        createdAt: nowIso,
+      };
+      transaction.set(auditRef, audit);
+    });
+
+    if (!savedCorrection) {
+      throw new Error('Failed to persist issue correction.');
+    }
+
+    return {
+      idempotentReplay: wasReplay,
+      correction: savedCorrection,
+      plan: computedPlan,
+    };
+  } catch (err) {
+    if (err instanceof IssueEditValidationError) {
+      throw err;
+    }
+    handleFirestoreError(
+      err,
+      OperationType.WRITE,
+      `restaurants/${restaurantId}/issueCorrections/${correctionId}`
+    );
   }
 }
 

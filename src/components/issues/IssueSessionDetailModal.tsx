@@ -2,7 +2,9 @@ import React from 'react';
 import {
   CheckCircle2,
   Clock,
+  Edit3,
   FileDown,
+  History,
   PenTool,
   ShieldAlert,
   UserCheck,
@@ -26,8 +28,12 @@ interface IssueSessionDetailModalProps {
   timezone?: string;
   currentUserUid: string | null;
   currentUserRole: UserRole | null;
+  canEdit?: boolean;
+  correctionCount?: number;
   onClose: () => void;
   onRequestSign: (session: IssueSession, type: 'manager' | 'receiver') => void;
+  onRequestEdit?: (session: IssueSession) => void;
+  onRequestHistory?: (session: IssueSession) => void;
   onDownloadSinglePdf: (session: IssueSession) => void;
 }
 
@@ -37,11 +43,17 @@ export const IssueSessionDetailModal: React.FC<IssueSessionDetailModalProps> = (
   timezone,
   currentUserUid,
   currentUserRole,
+  canEdit = false,
+  correctionCount = 0,
   onClose,
   onRequestSign,
+  onRequestEdit,
+  onRequestHistory,
   onDownloadSinglePdf,
 }) => {
   if (!session) return null;
+
+  const effectiveEditCount = Math.max(Number(session.editCount || 0), correctionCount);
 
   const canSignManager = canUserSignManagerSignature(session, currentUserUid, currentUserRole);
   const canSignReceiver = canUserSignReceiverSignature(session, currentUserUid, currentUserRole);
@@ -78,6 +90,11 @@ export const IssueSessionDetailModal: React.FC<IssueSessionDetailModalProps> = (
               {session.isLegacy && (
                 <span className="px-2 py-0.5 rounded bg-white/15 text-slate-200 text-[10px] font-semibold">
                   Legacy Record
+                </span>
+              )}
+              {effectiveEditCount > 0 && (
+                <span className="px-2 py-0.5 rounded bg-emerald-400/20 text-emerald-200 border border-emerald-400/40 text-[10px] font-bold">
+                  Edited ({effectiveEditCount})
                 </span>
               )}
             </div>
@@ -117,6 +134,24 @@ export const IssueSessionDetailModal: React.FC<IssueSessionDetailModalProps> = (
             </div>
           </div>
         </div>
+
+        {/* Remarks / Notes & Last Edit Summary */}
+        {(session.notes || session.lastEditReason) && (
+          <div className="rounded-xl border border-stone-200 bg-stone-50 px-3.5 py-2.5 space-y-1.5 text-[11px]">
+            {session.notes && (
+              <div>
+                <span className="font-bold text-stone-700">Remarks / Notes: </span>
+                <span className="text-stone-700">{session.notes}</span>
+              </div>
+            )}
+            {session.lastEditReason && (
+              <div className="text-amber-900">
+                <span className="font-bold">Last Edit ({session.lastEditedByName || 'Authorized User'}): </span>
+                <span>{session.lastEditReason}</span>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Itemized Table */}
         <div className="rounded-xl border border-stone-200 overflow-hidden">
@@ -323,15 +358,43 @@ export const IssueSessionDetailModal: React.FC<IssueSessionDetailModalProps> = (
 
         {/* Footer Actions */}
         <div className="pt-3 border-t border-stone-100 flex flex-wrap items-center justify-between gap-2">
-          <button
-            id="detail-download-session-pdf-btn"
-            type="button"
-            onClick={() => onDownloadSinglePdf(session)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[#0D2149]/25 text-[#0D2149] hover:bg-[#0D2149]/5 text-xs font-bold transition-colors"
-          >
-            <FileDown className="w-4 h-4 text-[#FF5A1F]" />
-            <span>Download Session PDF</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              id="detail-download-session-pdf-btn"
+              type="button"
+              onClick={() => onDownloadSinglePdf(session)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#0D2149]/25 text-[#0D2149] hover:bg-[#0D2149]/5 text-xs font-bold transition-colors"
+            >
+              <FileDown className="w-4 h-4 text-[#FF5A1F]" />
+              <span>Download Session PDF</span>
+            </button>
+
+            {canEdit && onRequestEdit && (
+              <button
+                id="detail-edit-issue-btn"
+                type="button"
+                onClick={() => onRequestEdit(session)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#FF5A1F]/40 bg-[#FF5A1F]/10 text-[#0D2149] hover:bg-[#FF5A1F] hover:text-white text-xs font-bold transition-colors"
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+                <span>Edit Issue</span>
+              </button>
+            )}
+
+            {onRequestHistory && (
+              <button
+                id="detail-issue-history-btn"
+                type="button"
+                onClick={() => onRequestHistory(session)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-stone-200 text-stone-700 hover:border-[#0D2149] hover:text-[#0D2149] text-xs font-bold transition-colors"
+              >
+                <History className="w-3.5 h-3.5" />
+                <span>
+                  Edit History{effectiveEditCount > 0 ? ` (${effectiveEditCount})` : ''}
+                </span>
+              </button>
+            )}
+          </div>
 
           <button
             type="button"
