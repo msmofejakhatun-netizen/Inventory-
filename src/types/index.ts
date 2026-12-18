@@ -234,6 +234,12 @@ export interface PurchaseItemRow {
   poGstAmount?: number;
   stockTreatment?: PurchaseStockTreatment;
   isCustomItem?: boolean;
+  addedDuringBillVerification?: boolean;
+  addedReason?: string;
+  addedByUid?: string;
+  addedByName?: string;
+  addedAt?: string;
+  createdInventoryMasterOnConfirm?: boolean;
   previousRate: number;
   priceHikeAbsolute: number;
   priceHikePercent: number;
@@ -246,6 +252,44 @@ export interface PurchaseItemRow {
 export type PurchasePaymentStatus = 'UNPAID' | 'PARTIALLY_PAID' | 'PAID' | 'unpaid' | 'partially_paid' | 'paid';
 
 export type PurchaseBillStatus = 'LOCKED' | 'PARTIALLY_RECEIVED' | 'OPEN';
+
+export type BillVerificationAuditAction =
+  | 'ITEM_ADDED'
+  | 'ITEM_REMOVED'
+  | 'ITEM_RESTORED'
+  | 'QTY_UPDATED';
+
+export interface BillVerificationAuditEntry {
+  id: string;
+  action: BillVerificationAuditAction;
+  itemId: string;
+  itemName: string;
+  unit: string;
+  originalQty: number;
+  updatedQty: number;
+  reason: string;
+  isPoItem: boolean;
+  isAddedItem?: boolean;
+  isCustomItem?: boolean;
+  createInventoryMaster?: boolean;
+  actorUid: string;
+  actorName: string;
+  timestamp: string;
+}
+
+export interface RemovedVerificationItemSnapshot {
+  itemId: string;
+  itemName: string;
+  unit: string;
+  orderedQty: number;
+  estimatedRate: number;
+  estimatedAmount: number;
+  removalReason: string;
+  removedByUid: string;
+  removedByName: string;
+  removedAt: string;
+  wasAddedDuringVerification?: boolean;
+}
 
 export interface Purchase {
   id: string;
@@ -281,6 +325,10 @@ export interface Purchase {
   stockPurchaseSubtotal?: number;
   nonStockPurchaseSubtotal?: number;
   customItemsCount?: number;
+  addedVerificationItemsCount?: number;
+  removedVerificationItemsCount?: number;
+  removedVerificationItems?: RemovedVerificationItemSnapshot[];
+  billVerificationAuditHistory?: BillVerificationAuditEntry[];
   isOverride: boolean;
   overrideReason?: string;
   itemsCount: number;
@@ -719,6 +767,7 @@ export interface PurchaseOrderItem {
   actualIgstAmount?: number;
   actualGstAmount?: number;
   actualHsnSac?: string;
+  actualFinalAmount?: number;
   previouslyReceivedQty?: number;
   itemStatus?: 'RECEIVED' | 'PARTIALLY_RECEIVED' | 'MISSING';
   isAddedAfterCreation?: boolean;
@@ -728,6 +777,45 @@ export interface PurchaseOrderItem {
   isCustomItem?: boolean;
   stockTreatment?: PurchaseStockTreatment;
   category?: string;
+  // Bill Verification Removal Metadata (original PO item & estimate remain untouched)
+  removedFromBillVerification?: boolean;
+  removalReason?: string;
+  removedAt?: string;
+  removedByUid?: string;
+  removedByName?: string;
+  removedOnPurchaseId?: string;
+  removedOnBillNumber?: string;
+}
+
+export interface PurchaseOrderExtraBilledItem {
+  itemId: string;
+  itemName: string;
+  unit: string;
+  quantity: number;
+  actualRate: number;
+  hsnSac?: string;
+  discountEnabled: boolean;
+  discountType: DiscountType;
+  discountValue: number;
+  discountAmount: number;
+  taxableAmount: number;
+  gstEnabled: boolean;
+  gstPercent: number;
+  cgstAmount: number;
+  sgstAmount: number;
+  igstAmount: number;
+  gstAmount: number;
+  finalAmount: number;
+  stockTreatment: PurchaseStockTreatment;
+  isCustomItem: boolean;
+  createdInventoryMasterOnConfirm?: boolean;
+  addedDuringBillVerification: true;
+  addedReason?: string;
+  addedByUid: string;
+  addedByName: string;
+  addedAt: string;
+  purchaseId: string;
+  billNumber: string;
 }
 
 export interface PurchaseOrderRevisionEntry {
@@ -769,6 +857,8 @@ export interface PurchaseOrderReceivingEntry {
   receivedByUid: string;
   receivedByName: string;
   itemsReceivedCount: number;
+  addedVerificationItemsCount?: number;
+  removedVerificationItemsCount?: number;
   receivedAmount: number;
   vendorInvoiceTotal: number;
   supplyType?: GstSupplyType;
@@ -795,6 +885,8 @@ export interface PurchaseOrder {
   vendorPhone?: string;
   status: PurchaseOrderStatus;
   items: PurchaseOrderItem[];
+  extraBilledItems?: PurchaseOrderExtraBilledItem[];
+  billVerificationAuditHistory?: BillVerificationAuditEntry[];
   itemCount?: number;
   totalEstimatedAmount?: number; // legacy support
   estimatedTotal: number;

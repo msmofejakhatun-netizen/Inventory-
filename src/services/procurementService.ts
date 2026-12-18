@@ -104,6 +104,11 @@ export interface ValidatePurchaseCalculationsRequest {
       itemName?: string;
     }
   >;
+  removedItems?: Array<{
+    itemId: string;
+    itemName: string;
+    removalReason: string;
+  }>;
 }
 
 export interface ValidatePurchaseCalculationsResponse {
@@ -137,6 +142,14 @@ export async function validatePurchaseCalculationsApi(
     }
   }
 
+  if (Array.isArray(payload.removedItems)) {
+    for (const rem of payload.removedItems) {
+      if (!String(rem?.removalReason || '').trim()) {
+        throw new Error(`${rem?.itemName || 'Removed item'}: Removal reason is required.`);
+      }
+    }
+  }
+
   try {
     const token = await getBearerToken();
     const res = await fetch('/api/procurement/validate-bill', {
@@ -160,6 +173,7 @@ export async function validatePurchaseCalculationsApi(
           gstPercent: Number(row.gstPercent) || 0,
           hsnSac: sanitizeHsnSac(row.hsnSac),
         })),
+        ...(Array.isArray(payload.removedItems) ? { removedItems: payload.removedItems } : {}),
       }),
     });
 

@@ -1042,9 +1042,17 @@ service cloud.firestore {
         allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
         allow create: if (
                         hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') ||
-                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward')
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po')
                       ) &&
                       hasActiveEntitlement(restaurantId) &&
+                      request.resource.data.get('restaurantId', restaurantId) == restaurantId &&
+                      request.resource.data.name is string &&
+                      request.resource.data.name.size() > 0 &&
+                      request.resource.data.name.size() <= 150 &&
+                      request.resource.data.unit is string &&
+                      request.resource.data.unit.size() > 0 &&
+                      request.resource.data.unit.size() <= 30 &&
                       (!('currentItemRate' in request.resource.data) ||
                        (request.resource.data.currentItemRate is number && request.resource.data.currentItemRate >= 0)) &&
                       (!('currentStock' in request.resource.data) ||
@@ -1371,7 +1379,9 @@ service cloud.firestore {
                         (
                           hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po') &&
                           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                            'status', 'items', 'purchaseId', 'invoiceId', 'billNumber',
+                            'status', 'items', 'extraBilledItems', 'billVerificationAuditHistory',
+                            'purchaseId', 'invoiceId', 'billNumber',
+                            'invoiceImageUrl', 'invoiceImagePath',
                             'receivedAt', 'receivedByUid', 'receivedByName',
                             'actualReceivedTotal', 'invoiceTotal', 'calculatedInvoiceTotal',
                             'totalDifference', 'lastReceiveSubmissionId', 'receivingHistory',

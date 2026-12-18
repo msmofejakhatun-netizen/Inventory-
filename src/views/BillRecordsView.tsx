@@ -18,6 +18,7 @@ import {
   ShieldAlert,
   History,
   CheckCircle2,
+  Trash2,
 } from 'lucide-react';
 import { collection, onSnapshot, orderBy, query } from 'firebase/firestore';
 import { db } from '../firebase/config';
@@ -1178,10 +1179,25 @@ export const BillRecordsView: React.FC = () => {
                             return (
                               <tr key={`${item.itemId || idx}-${idx}`} className="hover:bg-stone-50/60">
                                 <td className="py-2.5 px-3 font-medium text-stone-900">
-                                  <span>{item.itemName || 'Item'}</span>
-                                  {item.isCustomItem && (
-                                    <span className="ml-1.5 text-[10px] text-amber-700 font-semibold">
-                                      (Custom)
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span>{item.itemName || 'Item'}</span>
+                                    {item.addedDuringBillVerification && (
+                                      <span
+                                        title={item.addedReason || 'Added during supplier bill verification'}
+                                        className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-200"
+                                      >
+                                        Added During Bill Verification
+                                      </span>
+                                    )}
+                                    {item.isCustomItem && (
+                                      <span className="text-[10px] text-amber-700 font-semibold">
+                                        (Custom)
+                                      </span>
+                                    )}
+                                  </div>
+                                  {item.addedDuringBillVerification && item.addedReason && (
+                                    <span className="block text-[10px] text-indigo-700 mt-0.5">
+                                      {item.addedReason}
                                     </span>
                                   )}
                                 </td>
@@ -1360,6 +1376,102 @@ export const BillRecordsView: React.FC = () => {
                     )}
                   </div>
                 </div>
+
+                {/* Removed During Supplier Bill Verification Section */}
+                {Array.isArray(viewingBill.removedVerificationItems) &&
+                  viewingBill.removedVerificationItems.length > 0 && (
+                    <div className="border border-rose-200 rounded-xl overflow-hidden bg-rose-50/40">
+                      <div className="px-3.5 py-2.5 bg-rose-100/70 border-b border-rose-200 flex items-center justify-between text-[11px] font-bold text-rose-950">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Trash2 className="w-3.5 h-3.5 text-rose-700" />
+                          Removed from Bill Verification ({viewingBill.removedVerificationItems.length})
+                        </span>
+                        <span className="text-[10px] font-semibold text-rose-800">
+                          Original PO estimate preserved • Zero stock posted
+                        </span>
+                      </div>
+                      <div className="divide-y divide-rose-200/70">
+                        {viewingBill.removedVerificationItems.map((rem, rIdx) => (
+                          <div
+                            key={`${rem.itemId}_${rIdx}`}
+                            className="px-3.5 py-2.5 bg-white/85 flex flex-wrap items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="space-y-0.5">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-bold text-stone-800 line-through">
+                                  {rem.itemName}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200">
+                                  Removed from Bill Verification
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-stone-600 font-mono">
+                                PO Ordered: {rem.orderedQty} {rem.unit} · Billed: 0 {rem.unit}
+                                {rem.removalReason ? ` · Reason: ${rem.removalReason}` : ''}
+                              </p>
+                            </div>
+                            <span className="text-[10px] text-stone-500">
+                              By {rem.removedByName || 'Staff'} ·{' '}
+                              {formatDateTimeInTimeZone(rem.removedAt, timeZone)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                {/* Bill Verification Audit Trail */}
+                {Array.isArray(viewingBill.billVerificationAuditHistory) &&
+                  viewingBill.billVerificationAuditHistory.length > 0 && (
+                    <div className="border border-stone-200 rounded-xl overflow-hidden bg-stone-50/70">
+                      <div className="px-3.5 py-2 bg-stone-100 border-b border-stone-200 flex items-center justify-between text-[11px] font-bold text-stone-700">
+                        <span className="inline-flex items-center gap-1.5">
+                          <History className="w-3.5 h-3.5 text-stone-600" />
+                          Bill Verification Audit Trail ({viewingBill.billVerificationAuditHistory.length})
+                        </span>
+                        <span className="text-[10px] text-stone-500">Immutable Record</span>
+                      </div>
+                      <div className="divide-y divide-stone-200/70 max-h-48 overflow-y-auto text-[11px]">
+                        {viewingBill.billVerificationAuditHistory.map((entry) => (
+                          <div
+                            key={entry.id}
+                            className="px-3.5 py-2 bg-white flex flex-wrap items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <span
+                                className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold mr-1.5 ${
+                                  entry.action === 'ITEM_ADDED'
+                                    ? 'bg-indigo-100 text-indigo-800'
+                                    : entry.action === 'ITEM_REMOVED'
+                                    ? 'bg-rose-100 text-rose-800'
+                                    : entry.action === 'ITEM_RESTORED'
+                                    ? 'bg-teal-100 text-teal-800'
+                                    : 'bg-amber-100 text-amber-800'
+                                }`}
+                              >
+                                {entry.action.replace('_', ' ')}
+                              </span>
+                              <strong className="text-stone-900">{entry.itemName}</strong>
+                              <span className="text-stone-500 ml-1.5 font-mono">
+                                ({entry.originalQty} → {entry.updatedQty} {entry.unit})
+                              </span>
+                              {entry.reason && (
+                                <span className="text-stone-600 block mt-0.5">
+                                  Reason: {entry.reason}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-stone-500 text-right shrink-0">
+                              <span className="block font-semibold text-stone-700">
+                                {entry.actorName}
+                              </span>
+                              <span>{formatDateTimeInTimeZone(entry.timestamp, timeZone)}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                 {/* Full Correction History (Immutable Audit Records) */}
                 {hasCorrections && (

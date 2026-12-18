@@ -426,6 +426,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         poEstimatedTotal,
         vendorInvoiceTotal,
         items: rawItems,
+        removedItems: rawRemovedItems,
       } = req.body || {};
 
       if (!isValidTenantId(restaurantId)) {
@@ -482,6 +483,17 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         }
         return lineInput;
       });
+
+      if (Array.isArray(rawRemovedItems)) {
+        for (let rIdx = 0; rIdx < rawRemovedItems.length; rIdx += 1) {
+          const rem = rawRemovedItems[rIdx] || {};
+          const reason = String(rem.removalReason || '').trim();
+          const itemName = String(rem.itemName || `Removed Item #${rIdx + 1}`).trim();
+          if (!reason) {
+            validationErrors.push(`${itemName}: Removal reason is required when removing an item from verification.`);
+          }
+        }
+      }
 
       if (validationErrors.length > 0) {
         return res.status(400).json({

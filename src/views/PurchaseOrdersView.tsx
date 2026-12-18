@@ -25,6 +25,8 @@ import {
   Pencil,
   Lock,
   PackagePlus,
+  RotateCcw,
+  History,
 } from 'lucide-react';
 import {
   collection,
@@ -42,6 +44,8 @@ import {
   Item,
   PurchaseOrderItem,
   PurchaseOrderStatus,
+  BillVerificationAuditEntry,
+  RemovedVerificationItemSnapshot,
 } from '../types';
 import {
   createPurchaseOrder,
@@ -59,6 +63,8 @@ import {
   type CreatedPurchaseOrderSummary,
 } from '../components/purchaseOrders/SmartSupplierPoWorkspace';
 import { AddMorePoItemsModal } from '../components/purchaseOrders/AddMorePoItemsModal';
+import { ReceiveBillAddItemModal } from '../components/purchaseOrders/ReceiveBillAddItemModal';
+import { ReceiveBillRemoveConfirmModal } from '../components/purchaseOrders/ReceiveBillRemoveConfirmModal';
 import {
   buildUpdatedPoWhatsAppMessage,
   validatePurchaseCalculationsApi,
@@ -75,6 +81,11 @@ import {
   type GstSupplyType,
   type RoundOffMode,
 } from '../utils/purchaseTaxDiscount';
+import {
+  computeVerificationBreakdown,
+  createBillVerificationAuditEntry,
+  type VerificationLineRow,
+} from '../utils/billVerification';
 import {
   ItemTaxDiscountControls,
   PurchaseTotalsSummaryCard,
@@ -119,31 +130,6 @@ interface WhatsAppModalState {
   successMessage?: string;
 }
 
-interface ReceiveModalItemRow {
-  itemId: string;
-  itemName: string;
-  unit: string;
-  orderedQty: number;
-  previouslyReceivedQty: number;
-  newlyReceivedQty: number;
-  estimatedRate: number;
-  actualRate: number;
-  // Original PO estimate reference values (never overwritten)
-  poDiscountEnabled: boolean;
-  poDiscountType: DiscountType;
-  poDiscountValue: number;
-  poGstEnabled: boolean;
-  poGstPercent: number;
-  poHsnSac: string;
-  // Actual Supplier Invoice editable values
-  discountEnabled: boolean;
-  discountType: DiscountType;
-  discountValue: number;
-  gstEnabled: boolean;
-  gstPercent: number;
-  hsnSac: string;
-}
-
 interface ReceiveModalState {
   isOpen: boolean;
   po: PurchaseOrder | null;
@@ -155,7 +141,11 @@ interface ReceiveModalState {
   supplyType: GstSupplyType;
   roundOffMode: RoundOffMode;
   manualRoundOff: number;
-  items: ReceiveModalItemRow[];
+  items: VerificationLineRow[];
+  removedAddedItems: RemovedVerificationItemSnapshot[];
+  auditHistory: BillVerificationAuditEntry[];
+  isAddItemModalOpen: boolean;
+  removeConfirmRowKey: string | null;
   invoiceImageFile: File | null;
   invoiceImagePreview: string | null;
   isOverride: boolean;
@@ -269,6 +259,10 @@ export const PurchaseOrdersView: React.FC = () => {
     roundOffMode: 'AUTO',
     manualRoundOff: 0,
     items: [],
+    removedAddedItems: [],
+    auditHistory: [],
+    isAddItemModalOpen: false,
+    removeConfirmRowKey: null,
     invoiceImageFile: null,
     invoiceImagePreview: null,
     isOverride: false,
@@ -803,10 +797,13 @@ Please confirm receipt and delivery schedule.`;
     const poRoundOffMode: RoundOffMode = po.roundOffMode || 'AUTO';
     const poManualRoundOff = Number(po.roundOff || 0);
 
-    const modalItems: ReceiveModalItemRow[] = po.items.map((item) => {
+    const modalItems: VerificationLineRow[] = po.items.map((item, idx) => {
       const ordered = item.orderedQty || item.recommendedQuantity || 0;
       const prevRecv = item.previouslyReceivedQty || item.receivedQty || 0;
-      const remainingNeeded = isReadOnlyReceived
+      const wasRemovedInLockedPo = Boolean(isReadOnlyReceived && item.removedFromBillVerification);
+      const remainingNeeded = wasRemovedInLockedPo
+        ? 0
+        : isReadOnlyReceived
         ? Number(item.receivedQty || prevRecv || 0)
         : Math.max(0, ordered - prevRecv);
       const estRate = Number(item.estimatedRate || 0);
@@ -826,9 +823,7 @@ Please confirm receipt and delivery schedule.`;
         finalAmount: item.finalAmount ?? item.estimatedAmount,
       });
 
-      const actualRate = isReadOnlyReceived
-        ? Number(item.actualRate ?? estRate)
-        : Number(item.actualRate ?? estRate);
+      const actualRate = Number(item.actualRate ?? estRate);
 
       const actualDiscountEnabled = isReadOnlyReceived
         ? Boolean(item.actualDiscountEnabled ?? poResolved.discountEnabled)
@@ -850,9 +845,11 @@ Please confirm receipt and delivery schedule.`;
         : poResolved.hsnSac;
 
       return {
+        rowKey: `po_${item.itemId}_${idx}`,
         itemId: item.itemId,
         itemName: item.itemName,
         unit: item.unit,
+        category: item.category,
         orderedQty: ordered,
         previouslyReceivedQty: prevRecv,
         newlyReceivedQty: remainingNeeded,
@@ -870,26 +867,58 @@ Please confirm receipt and delivery schedule.`;
         gstEnabled: actualGstEnabled,
         gstPercent: actualGstPercent,
         hsnSac: actualHsnSac,
+        isCustomItem: Boolean(item.isCustomItem),
+        removedFromBillVerification: wasRemovedInLockedPo,
+        removalReason: wasRemovedInLockedPo ? item.removalReason : undefined,
+        removedByUid: wasRemovedInLockedPo ? item.removedByUid : undefined,
+        removedByName: wasRemovedInLockedPo ? item.removedByName : undefined,
+        removedAt: wasRemovedInLockedPo ? item.removedAt : undefined,
       };
     });
 
-    const initialLines = modalItems.map((it) =>
-      computePurchaseLineTaxDiscount({
-        quantity: it.newlyReceivedQty,
-        rate: it.actualRate,
-        supplyType: poSupplyType,
-        discountEnabled: it.discountEnabled,
-        discountType: it.discountType,
-        discountValue: it.discountValue,
-        gstEnabled: it.gstEnabled,
-        gstPercent: it.gstPercent,
-        hsnSac: it.hsnSac,
-      })
-    );
-    const initialTotals = computePurchaseDocumentTotals(initialLines, {
-      supplyType: poSupplyType,
+    // When inspecting a locked RECEIVED PO, also append extra items added during verification
+    if (isReadOnlyReceived && Array.isArray(po.extraBilledItems) && po.extraBilledItems.length > 0) {
+      po.extraBilledItems.forEach((ex, exIdx) => {
+        modalItems.push({
+          rowKey: `extra_${ex.itemId}_${exIdx}`,
+          itemId: ex.itemId,
+          itemName: ex.itemName,
+          unit: ex.unit,
+          orderedQty: 0,
+          previouslyReceivedQty: 0,
+          newlyReceivedQty: Number(ex.quantity || 0),
+          estimatedRate: 0,
+          actualRate: Number(ex.actualRate || 0),
+          poDiscountEnabled: false,
+          poDiscountType: 'PERCENT',
+          poDiscountValue: 0,
+          poGstEnabled: false,
+          poGstPercent: 0,
+          poHsnSac: '',
+          discountEnabled: Boolean(ex.discountEnabled),
+          discountType: ex.discountType === 'FIXED' ? 'FIXED' : 'PERCENT',
+          discountValue: Number(ex.discountValue || 0),
+          gstEnabled: Boolean(ex.gstEnabled),
+          gstPercent: Number(ex.gstPercent || 0),
+          hsnSac: String(ex.hsnSac || ''),
+          addedDuringBillVerification: true,
+          isCustomItem: Boolean(ex.isCustomItem),
+          createInventoryMaster: ex.stockTreatment === 'ADD_TO_INVENTORY',
+          addedReason: ex.addedReason,
+          addedByUid: ex.addedByUid,
+          addedByName: ex.addedByName,
+          addedAt: ex.addedAt,
+        });
+      });
+    }
+
+    const initialBreakdown = computeVerificationBreakdown(modalItems, {
+      actualSupplyType: poSupplyType,
       roundOffMode: poRoundOffMode,
       manualRoundOff: poManualRoundOff,
+      poSupplyType,
+      poRoundOffMode,
+      poManualRoundOff,
     });
 
     const todayLocal = getLocalDateKey(new Date(), activeRestaurant?.timezone);
@@ -903,14 +932,20 @@ Please confirm receipt and delivery schedule.`;
           ? getLocalDateKey(po.receivedAt, activeRestaurant?.timezone)
           : todayLocal,
       vendorInvoiceTotal: isReadOnlyReceived
-        ? Number(po.invoiceTotal ?? po.calculatedInvoiceTotal ?? initialTotals.finalTotal)
-        : initialTotals.finalTotal,
+        ? Number(po.invoiceTotal ?? po.calculatedInvoiceTotal ?? initialBreakdown.actualTotals.finalTotal)
+        : initialBreakdown.actualTotals.finalTotal,
       vendorTotalManuallyEdited: isReadOnlyReceived,
       pricingMode: 'USE_PO_VALUES',
       supplyType: poSupplyType,
       roundOffMode: poRoundOffMode,
       manualRoundOff: poManualRoundOff,
       items: modalItems,
+      removedAddedItems: [],
+      auditHistory: isReadOnlyReceived && Array.isArray(po.billVerificationAuditHistory)
+        ? po.billVerificationAuditHistory
+        : [],
+      isAddItemModalOpen: false,
+      removeConfirmRowKey: null,
       invoiceImageFile: null,
       invoiceImagePreview: isReadOnlyReceived && po.invoiceImageUrl ? po.invoiceImageUrl : null,
       isOverride: false,
@@ -923,45 +958,37 @@ Please confirm receipt and delivery schedule.`;
   };
 
   const recomputeReceiveFinalTotal = (
-    itemsList: ReceiveModalItemRow[],
+    itemsList: VerificationLineRow[],
     supplyType: GstSupplyType,
     roundOffMode: RoundOffMode,
     manualRoundOff: number
   ) => {
-    const lines = itemsList.map((it) =>
-      computePurchaseLineTaxDiscount({
-        quantity: it.newlyReceivedQty,
-        rate: it.actualRate,
-        supplyType,
-        discountEnabled: it.discountEnabled,
-        discountType: it.discountType,
-        discountValue: it.discountValue,
-        gstEnabled: it.gstEnabled,
-        gstPercent: it.gstPercent,
-        hsnSac: it.hsnSac,
-      })
-    );
-    return computePurchaseDocumentTotals(lines, {
-      supplyType,
+    return computeVerificationBreakdown(itemsList, {
+      actualSupplyType: supplyType,
       roundOffMode,
       manualRoundOff,
-    }).finalTotal;
+      poSupplyType: supplyType,
+    }).actualTotals.finalTotal;
   };
 
   const handleReceivePricingModeChange = (mode: ReceiveInvoicePricingMode) => {
     setReceiveModal((prev) => {
       const nextItems =
         mode === 'USE_PO_VALUES'
-          ? prev.items.map((row) => ({
-              ...row,
-              actualRate: row.estimatedRate,
-              discountEnabled: row.poDiscountEnabled,
-              discountType: row.poDiscountType,
-              discountValue: row.poDiscountValue,
-              gstEnabled: row.poGstEnabled,
-              gstPercent: row.poGstPercent,
-              hsnSac: row.poHsnSac,
-            }))
+          ? prev.items.map((row) =>
+              row.addedDuringBillVerification
+                ? row
+                : {
+                    ...row,
+                    actualRate: row.estimatedRate,
+                    discountEnabled: row.poDiscountEnabled,
+                    discountType: row.poDiscountType,
+                    discountValue: row.poDiscountValue,
+                    gstEnabled: row.poGstEnabled,
+                    gstPercent: row.poGstPercent,
+                    hsnSac: row.poHsnSac,
+                  }
+            )
           : prev.items;
 
       const nextSupplyType: GstSupplyType =
@@ -990,13 +1017,13 @@ Please confirm receipt and delivery schedule.`;
   };
 
   const updateReceiveItemField = (
-    idx: number,
+    rowKey: string,
     field: 'newlyReceivedQty' | 'actualRate',
     val: number
   ) => {
     setReceiveModal((prev) => {
-      const updated = prev.items.map((row, i) => {
-        if (i !== idx) return row;
+      const updated = prev.items.map((row) => {
+        if (row.rowKey !== rowKey) return row;
         if (field === 'newlyReceivedQty') {
           return { ...row, newlyReceivedQty: Math.max(0, Number(val) || 0) };
         }
@@ -1019,12 +1046,12 @@ Please confirm receipt and delivery schedule.`;
   };
 
   const updateReceiveItemTaxDiscount = (
-    idx: number,
+    rowKey: string,
     patch: Partial<ItemTaxDiscountControlValues>
   ) => {
     setReceiveModal((prev) => {
-      const updated = prev.items.map((row, i) =>
-        i === idx ? { ...row, ...patch } : row
+      const updated = prev.items.map((row) =>
+        row.rowKey === rowKey ? { ...row, ...patch } : row
       );
       const nextFinal = recomputeReceiveFinalTotal(
         updated,
@@ -1036,6 +1063,182 @@ Please confirm receipt and delivery schedule.`;
         ...prev,
         pricingMode: 'ACTUAL_SUPPLIER_INVOICE',
         items: updated,
+        vendorInvoiceTotal: prev.vendorTotalManuallyEdited ? prev.vendorInvoiceTotal : nextFinal,
+        validationError: null,
+      };
+    });
+  };
+
+  const handleAddVerificationItem = (newRow: VerificationLineRow) => {
+    const actorUid = user?.uid || 'system';
+    const actorName = userProfile?.name || user?.displayName || 'Authorized User';
+    setReceiveModal((prev) => {
+      const updatedItems = [...prev.items, newRow];
+      const nextFinal = recomputeReceiveFinalTotal(
+        updatedItems,
+        prev.supplyType,
+        prev.roundOffMode,
+        prev.manualRoundOff
+      );
+      const auditEntry = createBillVerificationAuditEntry({
+        action: 'ITEM_ADDED',
+        itemId: newRow.itemId,
+        itemName: newRow.itemName,
+        unit: newRow.unit,
+        originalQty: 0,
+        updatedQty: newRow.newlyReceivedQty,
+        reason: newRow.addedReason || 'Added during supplier bill verification',
+        isPoItem: false,
+        isAddedItem: true,
+        isCustomItem: Boolean(newRow.isCustomItem),
+        createInventoryMaster: Boolean(newRow.createInventoryMaster),
+        actorUid,
+        actorName,
+        timestamp: newRow.addedAt,
+      });
+      return {
+        ...prev,
+        pricingMode: 'ACTUAL_SUPPLIER_INVOICE',
+        items: updatedItems,
+        auditHistory: [...prev.auditHistory, auditEntry],
+        isAddItemModalOpen: false,
+        vendorInvoiceTotal: prev.vendorTotalManuallyEdited ? prev.vendorInvoiceTotal : nextFinal,
+        validationError: null,
+      };
+    });
+  };
+
+  const handleConfirmRemoveItem = (reason: string) => {
+    const actorUid = user?.uid || 'system';
+    const actorName = userProfile?.name || user?.displayName || 'Authorized User';
+    const now = new Date().toISOString();
+
+    setReceiveModal((prev) => {
+      const target = prev.items.find((r) => r.rowKey === prev.removeConfirmRowKey);
+      if (!target) {
+        return { ...prev, removeConfirmRowKey: null };
+      }
+
+      const auditEntry = createBillVerificationAuditEntry({
+        action: 'ITEM_REMOVED',
+        itemId: target.itemId,
+        itemName: target.itemName,
+        unit: target.unit,
+        originalQty: target.addedDuringBillVerification
+          ? target.newlyReceivedQty
+          : target.orderedQty,
+        updatedQty: 0,
+        reason,
+        isPoItem: !target.addedDuringBillVerification,
+        isAddedItem: Boolean(target.addedDuringBillVerification),
+        isCustomItem: Boolean(target.isCustomItem),
+        actorUid,
+        actorName,
+        timestamp: now,
+      });
+
+      const snapshot: RemovedVerificationItemSnapshot = {
+        itemId: target.itemId,
+        itemName: target.itemName,
+        unit: target.unit,
+        orderedQty: target.orderedQty,
+        estimatedRate: target.estimatedRate,
+        estimatedAmount: Number((target.orderedQty * target.estimatedRate).toFixed(2)),
+        removalReason: reason,
+        removedByUid: actorUid,
+        removedByName: actorName,
+        removedAt: now,
+        wasAddedDuringVerification: Boolean(target.addedDuringBillVerification),
+      };
+
+      const updatedItems = target.addedDuringBillVerification
+        ? prev.items.filter((r) => r.rowKey !== target.rowKey)
+        : prev.items.map((r) =>
+            r.rowKey === target.rowKey
+              ? {
+                  ...r,
+                  newlyReceivedQty: 0,
+                  removedFromBillVerification: true,
+                  removalReason: reason,
+                  removedByUid: actorUid,
+                  removedByName: actorName,
+                  removedAt: now,
+                }
+              : r
+          );
+
+      const updatedRemovedAdded = target.addedDuringBillVerification
+        ? [...prev.removedAddedItems, snapshot]
+        : prev.removedAddedItems;
+
+      const nextFinal = recomputeReceiveFinalTotal(
+        updatedItems,
+        prev.supplyType,
+        prev.roundOffMode,
+        prev.manualRoundOff
+      );
+
+      return {
+        ...prev,
+        items: updatedItems,
+        removedAddedItems: updatedRemovedAdded,
+        auditHistory: [...prev.auditHistory, auditEntry],
+        removeConfirmRowKey: null,
+        vendorInvoiceTotal: prev.vendorTotalManuallyEdited ? prev.vendorInvoiceTotal : nextFinal,
+        validationError: null,
+      };
+    });
+  };
+
+  const handleRestoreRemovedItem = (rowKey: string) => {
+    const actorUid = user?.uid || 'system';
+    const actorName = userProfile?.name || user?.displayName || 'Authorized User';
+    const now = new Date().toISOString();
+
+    setReceiveModal((prev) => {
+      const target = prev.items.find((r) => r.rowKey === rowKey);
+      if (!target) return prev;
+      const restoredQty = Math.max(0, target.orderedQty - target.previouslyReceivedQty);
+
+      const auditEntry = createBillVerificationAuditEntry({
+        action: 'ITEM_RESTORED',
+        itemId: target.itemId,
+        itemName: target.itemName,
+        unit: target.unit,
+        originalQty: 0,
+        updatedQty: restoredQty,
+        reason: 'Restored item back into supplier bill verification',
+        isPoItem: !target.addedDuringBillVerification,
+        actorUid,
+        actorName,
+        timestamp: now,
+      });
+
+      const updatedItems = prev.items.map((r) =>
+        r.rowKey === rowKey
+          ? {
+              ...r,
+              newlyReceivedQty: restoredQty,
+              removedFromBillVerification: false,
+              removalReason: undefined,
+              removedByUid: undefined,
+              removedByName: undefined,
+              removedAt: undefined,
+            }
+          : r
+      );
+
+      const nextFinal = recomputeReceiveFinalTotal(
+        updatedItems,
+        prev.supplyType,
+        prev.roundOffMode,
+        prev.manualRoundOff
+      );
+
+      return {
+        ...prev,
+        items: updatedItems,
+        auditHistory: [...prev.auditHistory, auditEntry],
         vendorInvoiceTotal: prev.vendorTotalManuallyEdited ? prev.vendorInvoiceTotal : nextFinal,
         validationError: null,
       };
@@ -1069,46 +1272,20 @@ Please confirm receipt and delivery schedule.`;
     }
   };
 
-  // Unified GST & Discount Calculations inside Receive Modal
-  const receiveActualComputedLines = receiveModal.items.map((it) =>
-    computePurchaseLineTaxDiscount({
-      quantity: it.newlyReceivedQty,
-      rate: it.actualRate,
-      supplyType: receiveModal.supplyType,
-      discountEnabled: it.discountEnabled,
-      discountType: it.discountType,
-      discountValue: it.discountValue,
-      gstEnabled: it.gstEnabled,
-      gstPercent: it.gstPercent,
-      hsnSac: it.hsnSac,
-    })
-  );
-
-  const receiveActualTotals = computePurchaseDocumentTotals(receiveActualComputedLines, {
-    supplyType: receiveModal.supplyType,
+  // Unified Verification Calculations inside Receive Modal (excludes removed items from live totals)
+  const poOriginalSupplyType: GstSupplyType =
+    receiveModal.po?.supplyType === 'INTER_STATE' ? 'INTER_STATE' : 'INTRA_STATE';
+  const receiveVerificationBreakdown = computeVerificationBreakdown(receiveModal.items, {
+    actualSupplyType: receiveModal.supplyType,
     roundOffMode: receiveModal.roundOffMode,
     manualRoundOff: receiveModal.manualRoundOff,
+    poSupplyType: poOriginalSupplyType,
+    poRoundOffMode: receiveModal.po?.roundOffMode || 'AUTO',
+    poManualRoundOff: Number(receiveModal.po?.roundOff || 0),
   });
 
-  const receivePoEstimatedLines = receiveModal.items.map((it) =>
-    computePurchaseLineTaxDiscount({
-      quantity: it.orderedQty,
-      rate: it.estimatedRate,
-      supplyType: receiveModal.po?.supplyType === 'INTER_STATE' ? 'INTER_STATE' : 'INTRA_STATE',
-      discountEnabled: it.poDiscountEnabled,
-      discountType: it.poDiscountType,
-      discountValue: it.poDiscountValue,
-      gstEnabled: it.poGstEnabled,
-      gstPercent: it.poGstPercent,
-      hsnSac: it.poHsnSac,
-    })
-  );
-
-  const receivePoEstimatedTotals = computePurchaseDocumentTotals(receivePoEstimatedLines, {
-    supplyType: receiveModal.po?.supplyType === 'INTER_STATE' ? 'INTER_STATE' : 'INTRA_STATE',
-    roundOffMode: receiveModal.po?.roundOffMode || 'AUTO',
-    manualRoundOff: Number(receiveModal.po?.roundOff || 0),
-  });
+  const receiveActualTotals = receiveVerificationBreakdown.actualTotals;
+  const receivePoEstimatedTotals = receiveVerificationBreakdown.poEstimatedTotals;
 
   const receivePoEstimateTotalValue =
     receiveModal.po?.estimatedTotal ??
@@ -1128,8 +1305,8 @@ Please confirm receipt and delivery schedule.`;
   const hasInvoiceTotalMismatch = invoiceDifference > 0.05;
   const hasPoVsActualDifference = Math.abs(receiveReconciliation.poVsActualDifference) > 0.01;
 
-  // Price hike check (using effective unit rate / actual rate vs PO estimated rate)
-  const priceHikedItems = receiveModal.items.filter((it) => {
+  // Price hike check (for active non-removed items with PO estimated rate)
+  const priceHikedItems = receiveVerificationBreakdown.activeItems.filter((it) => {
     if (it.estimatedRate <= 0 || it.newlyReceivedQty <= 0) return false;
     const pct = ((it.actualRate - it.estimatedRate) / it.estimatedRate) * 100;
     return pct >= priceHikeThreshold;
@@ -1164,9 +1341,13 @@ Please confirm receipt and delivery schedule.`;
       return;
     }
 
-    const itemsReceiving = receiveModal.items.filter((it) => it.newlyReceivedQty > 0);
+    const itemsReceiving = receiveVerificationBreakdown.activeItems.filter(
+      (it) => it.newlyReceivedQty > 0
+    );
     if (itemsReceiving.length === 0) {
-      setErr('Please specify a received quantity greater than 0 for at least one item.');
+      setErr(
+        'Please specify a received quantity greater than 0 for at least one non-removed item, or add the delivered invoice item.'
+      );
       return;
     }
 
@@ -1197,7 +1378,64 @@ Please confirm receipt and delivery schedule.`;
       receiveSubmitLockRef.current = true;
       setReceiveModal((prev) => ({ ...prev, isSubmitting: true, validationError: null }));
 
-      // Backend authoritative validation of GST, Discount, HSN/SAC, and totals
+      const actorUid = user?.uid || 'system';
+      const actorName = userProfile?.name || user?.displayName || 'Authorized User';
+      const nowIso = new Date().toISOString();
+
+      // Build complete removed items snapshot (removed PO items + any added-then-removed items)
+      const removedSnapshots: RemovedVerificationItemSnapshot[] = [
+        ...receiveVerificationBreakdown.removedItems.map((rem) => {
+          const poLineCalc = receiveVerificationBreakdown.poEstimatedLineByRowKey[rem.rowKey];
+          return {
+            itemId: rem.itemId,
+            itemName: rem.itemName,
+            unit: rem.unit,
+            orderedQty: rem.orderedQty,
+            estimatedRate: rem.estimatedRate,
+            estimatedAmount: poLineCalc?.finalAmount ?? Number((rem.orderedQty * rem.estimatedRate).toFixed(2)),
+            removalReason: rem.removalReason || 'Removed from supplier bill verification',
+            removedByUid: rem.removedByUid || actorUid,
+            removedByName: rem.removedByName || actorName,
+            removedAt: rem.removedAt || nowIso,
+            wasAddedDuringVerification: Boolean(rem.addedDuringBillVerification),
+          };
+        }),
+        ...receiveModal.removedAddedItems,
+      ];
+
+      // Capture final quantity updates in bill verification audit history
+      const qtyUpdateAuditEntries: BillVerificationAuditEntry[] = [];
+      receiveVerificationBreakdown.activeItems.forEach((it) => {
+        if (it.addedDuringBillVerification) return;
+        const expectedRemaining = Math.max(0, Number((it.orderedQty - it.previouslyReceivedQty).toFixed(2)));
+        if (Math.abs(it.newlyReceivedQty - expectedRemaining) > 0.001) {
+          qtyUpdateAuditEntries.push(
+            createBillVerificationAuditEntry({
+              action: 'QTY_UPDATED',
+              itemId: it.itemId,
+              itemName: it.itemName,
+              unit: it.unit,
+              originalQty: expectedRemaining,
+              updatedQty: it.newlyReceivedQty,
+              reason:
+                it.newlyReceivedQty === 0
+                  ? 'Delivered quantity set to 0 during bill verification'
+                  : 'Adjusted delivered quantity during bill verification',
+              isPoItem: true,
+              actorUid,
+              actorName,
+              timestamp: nowIso,
+            })
+          );
+        }
+      });
+
+      const finalAuditHistory: BillVerificationAuditEntry[] = [
+        ...receiveModal.auditHistory,
+        ...qtyUpdateAuditEntries,
+      ];
+
+      // Backend authoritative validation of GST, Discount, HSN/SAC, removed items, and totals
       await validatePurchaseCalculationsApi({
         restaurantId: activeRestaurantId,
         supplyType: receiveModal.supplyType,
@@ -1217,6 +1455,7 @@ Please confirm receipt and delivery schedule.`;
           gstPercent: it.gstPercent,
           hsnSac: it.hsnSac,
         })),
+        removedItems: removedSnapshots,
       });
 
       // Upload invoice image if provided
@@ -1234,25 +1473,29 @@ Please confirm receipt and delivery schedule.`;
       }
 
       // Format payload for atomic receive transaction
-      const lineItems: ReceiveOrderLineItem[] = receiveModal.items.map((it, idx) => {
-        const totalAfter = it.previouslyReceivedQty + it.newlyReceivedQty;
+      const lineItems: ReceiveOrderLineItem[] = receiveModal.items.map((it) => {
+        const isRemoved = Boolean(it.removedFromBillVerification);
+        const totalAfter = isRemoved
+          ? it.previouslyReceivedQty
+          : it.previouslyReceivedQty + it.newlyReceivedQty;
         const itemStatus: 'RECEIVED' | 'PARTIALLY_RECEIVED' | 'MISSING' =
           totalAfter >= it.orderedQty
             ? 'RECEIVED'
             : totalAfter > 0
             ? 'PARTIALLY_RECEIVED'
             : 'MISSING';
-        const poLineComputed = receivePoEstimatedLines[idx];
+        const poLineComputed = receiveVerificationBreakdown.poEstimatedLineByRowKey[it.rowKey];
 
         return {
           itemId: it.itemId,
           itemName: it.itemName,
           unit: it.unit,
+          category: it.category,
           orderedQty: it.orderedQty,
-          newlyReceivedQty: it.newlyReceivedQty,
+          newlyReceivedQty: isRemoved ? 0 : it.newlyReceivedQty,
           actualRate: it.actualRate,
           estimatedRate: it.estimatedRate,
-          estimatedAmount: poLineComputed.finalAmount,
+          estimatedAmount: poLineComputed?.finalAmount || 0,
           itemStatus,
           discountEnabled: it.discountEnabled,
           discountType: it.discountType,
@@ -1260,6 +1503,18 @@ Please confirm receipt and delivery schedule.`;
           gstEnabled: it.gstEnabled,
           gstPercent: it.gstPercent,
           hsnSac: it.hsnSac,
+          addedDuringBillVerification: Boolean(it.addedDuringBillVerification),
+          isCustomItem: Boolean(it.isCustomItem),
+          createInventoryMaster: Boolean(it.createInventoryMaster),
+          addedReason: it.addedReason,
+          addedByUid: it.addedByUid,
+          addedByName: it.addedByName,
+          addedAt: it.addedAt,
+          removedFromBillVerification: isRemoved,
+          removalReason: it.removalReason,
+          removedByUid: it.removedByUid,
+          removedByName: it.removedByName,
+          removedAt: it.removedAt,
         };
       });
 
@@ -1277,15 +1532,17 @@ Please confirm receipt and delivery schedule.`;
         overrideReason:
           receiveModal.overrideReason ||
           (hasPriceHike
-            ? `Price hike confirmed by ${userProfile?.name || 'Manager'}`
+            ? `Price hike confirmed by ${actorName}`
             : hasInvoiceTotalMismatch
             ? `Difference of ${currencySymbol}${invoiceDifference.toFixed(2)} verified on bill`
             : 'Normal inward receipt'),
         invoiceImageUrl,
         invoiceImagePath,
         items: lineItems,
-        recordedByUid: user?.uid || 'system',
-        recordedByName: userProfile?.name || 'Authorized User',
+        removedItems: removedSnapshots,
+        billVerificationAuditHistory: finalAuditHistory,
+        recordedByUid: actorUid,
+        recordedByName: actorName,
         priceHikeThresholdPercent: priceHikeThreshold,
         receiveSubmissionId: receiveSubmissionIdRef.current || undefined,
       });
@@ -1774,7 +2031,20 @@ Please confirm receipt and delivery schedule.`;
                                     Custom
                                   </span>
                                 )}
+                                {item.removedFromBillVerification && (
+                                  <span
+                                    title={item.removalReason || 'Removed during supplier bill verification'}
+                                    className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200"
+                                  >
+                                    Removed from Bill Verification
+                                  </span>
+                                )}
                               </div>
+                              {item.removedFromBillVerification && item.removalReason && (
+                                <p className="text-[10px] text-rose-700 mt-0.5">
+                                  Reason: {item.removalReason}
+                                </p>
+                              )}
                             </td>
                             <td className="py-2 px-2 text-right font-bold text-stone-900">
                               {ordered} {item.unit}
@@ -1807,6 +2077,39 @@ Please confirm receipt and delivery schedule.`;
                     </tbody>
                   </table>
                 </div>
+
+                {/* Extra Items Added During Supplier Bill Verification */}
+                {Array.isArray(po.extraBilledItems) && po.extraBilledItems.length > 0 && (
+                  <div className="p-2.5 rounded-xl bg-indigo-50/70 border border-indigo-200/80 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-bold text-indigo-950">
+                      <span className="inline-flex items-center gap-1.5">
+                        <PackagePlus className="w-3.5 h-3.5 text-indigo-700" />
+                        Added During Bill Verification ({po.extraBilledItems.length})
+                      </span>
+                      <span className="text-[10px] font-semibold text-indigo-700">
+                        Billed on Supplier Invoice (Not in original PO)
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {po.extraBilledItems.map((ex, idx) => (
+                        <div
+                          key={`${ex.itemId}_${idx}`}
+                          className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-indigo-100 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-bold text-stone-900">{ex.itemName}</span>
+                            <span className="text-stone-500 ml-1.5 font-mono">
+                              {ex.quantity} {ex.unit} @ {currencySymbol}{Number(ex.actualRate || 0).toFixed(2)}
+                            </span>
+                          </div>
+                          <span className="font-bold text-indigo-900 font-mono shrink-0">
+                            {currencySymbol}{Number(ex.finalAmount || 0).toFixed(2)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Protected Confirmed Receiving History (for partial & full deliveries) */}
                 {Array.isArray(po.receivingHistory) && po.receivingHistory.length > 0 && (
@@ -2539,158 +2842,332 @@ Please confirm receipt and delivery schedule.`;
 
               {/* Items Inward Verification List with Per-Item Actual GST & Discount */}
               <div className="border border-stone-200 rounded-xl overflow-hidden">
-                <div className="p-2.5 bg-stone-50 border-b border-stone-200 flex flex-wrap justify-between items-center gap-2 text-xs">
-                  <span className="font-bold text-stone-800 uppercase tracking-wider">
-                    Delivered Items — PO Estimate vs Actual Supplier Invoice
-                  </span>
-                  <span className="text-stone-500 text-[11px]">
-                    {isReadOnlyReceived
-                      ? 'Recorded quantities, rates, discounts & GST'
-                      : isUsingPoValues
-                      ? 'Using PO values (switch to Option B or edit any item to override)'
-                      : 'Editing actual supplier invoice values'}
-                  </span>
+                <div className="p-2.5 sm:px-3.5 bg-stone-50 border-b border-stone-200 flex flex-wrap justify-between items-center gap-2 text-xs">
+                  <div>
+                    <span className="font-bold text-stone-800 uppercase tracking-wider block">
+                      Delivered Items — PO Estimate vs Actual Supplier Invoice
+                    </span>
+                    <span className="text-stone-500 text-[11px]">
+                      {isReadOnlyReceived
+                        ? 'Recorded quantities, rates, discounts & GST'
+                        : isUsingPoValues
+                        ? 'Using PO values — add missing bill items or remove undelivered items if needed'
+                        : 'Editing actual supplier invoice values'}
+                    </span>
+                  </div>
+
+                  {!isReadOnlyReceived && canReceivePo && (
+                    <button
+                      id="btn-receive-add-item"
+                      type="button"
+                      onClick={() =>
+                        setReceiveModal((prev) => ({
+                          ...prev,
+                          isAddItemModalOpen: true,
+                          validationError: null,
+                        }))
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs transition-colors shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Item
+                    </button>
+                  )}
                 </div>
 
                 <div className="divide-y divide-stone-200 max-h-[380px] overflow-y-auto">
-                  {receiveModal.items.map((it, idx) => {
-                    const missing = isReadOnlyReceived
-                      ? Math.max(0, it.orderedQty - it.newlyReceivedQty)
-                      : Math.max(
-                          0,
-                          it.orderedQty - (it.previouslyReceivedQty + it.newlyReceivedQty)
-                        );
-                    const actualComputed = receiveActualComputedLines[idx];
-                    const poComputed = receivePoEstimatedLines[idx];
-                    const priceDiff = it.actualRate - it.estimatedRate;
-                    const priceDiffPct =
-                      it.estimatedRate > 0 ? (priceDiff / it.estimatedRate) * 100 : 0;
-                    const isHiked = priceDiffPct >= priceHikeThreshold;
-                    const lineDiff = Number(
-                      (actualComputed.finalAmount - poComputed.finalAmount).toFixed(2)
-                    );
+                  {receiveVerificationBreakdown.activeItems.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-stone-500 space-y-2">
+                      <p className="font-semibold text-stone-700">
+                        All items have been removed from this bill verification.
+                      </p>
+                      <p className="text-[11px]">
+                        Restore a removed PO item below or click &quot;+ Add Item&quot; to add an item from the supplier invoice.
+                      </p>
+                    </div>
+                  ) : (
+                    receiveVerificationBreakdown.activeItems.map((it) => {
+                      const isAdded = Boolean(it.addedDuringBillVerification);
+                      const missing = isAdded
+                        ? 0
+                        : isReadOnlyReceived
+                        ? Math.max(0, it.orderedQty - it.newlyReceivedQty)
+                        : Math.max(
+                            0,
+                            it.orderedQty - (it.previouslyReceivedQty + it.newlyReceivedQty)
+                          );
+                      const actualComputed = receiveVerificationBreakdown.actualLineByRowKey[it.rowKey];
+                      const poComputed = receiveVerificationBreakdown.poEstimatedLineByRowKey[it.rowKey];
+                      const priceDiff = !isAdded ? it.actualRate - it.estimatedRate : 0;
+                      const priceDiffPct =
+                        !isAdded && it.estimatedRate > 0 ? (priceDiff / it.estimatedRate) * 100 : 0;
+                      const isHiked = !isAdded && priceDiffPct >= priceHikeThreshold;
+                      const lineDiff = !isAdded
+                        ? Number((actualComputed.finalAmount - poComputed.finalAmount).toFixed(2))
+                        : 0;
 
-                    return (
-                      <div key={it.itemId} className="p-3 space-y-2.5 bg-white">
-                        <div className="grid grid-cols-12 gap-2 items-center text-xs">
-                          <div className="col-span-12 sm:col-span-4">
-                            <p className="font-bold text-stone-900">{it.itemName}</p>
-                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-stone-500 mt-0.5 font-mono">
-                              <span>
-                                PO: {it.orderedQty} {it.unit} @ {currencySymbol}{it.estimatedRate.toFixed(2)}
-                              </span>
-                              {poComputed.gstEnabled && poComputed.gstPercent > 0 && (
-                                <span className="text-teal-700">({poComputed.gstPercent}% GST)</span>
-                              )}
-                              {!isReadOnlyReceived && it.previouslyReceivedQty > 0 && (
-                                <span className="text-stone-400">
-                                  · Prev: {it.previouslyReceivedQty}
+                      return (
+                        <div
+                          key={it.rowKey}
+                          className={`p-3 space-y-2.5 ${
+                            isAdded ? 'bg-indigo-50/35' : 'bg-white'
+                          }`}
+                        >
+                          <div className="grid grid-cols-12 gap-2 items-center text-xs">
+                            <div className="col-span-12 sm:col-span-4">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <p className="font-bold text-stone-900">{it.itemName}</p>
+                                {isAdded && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-200">
+                                    Added During Bill Verification
+                                  </span>
+                                )}
+                                {it.isCustomItem && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+                                    {it.createInventoryMaster
+                                      ? 'Custom • Inventory Master'
+                                      : 'Custom • Bill Only'}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 text-[11px] text-stone-500 mt-0.5 font-mono">
+                                {isAdded ? (
+                                  <span className="font-sans text-indigo-700 font-medium">
+                                    {it.addedReason || 'Not on original PO — billed on invoice'}
+                                  </span>
+                                ) : (
+                                  <>
+                                    <span>
+                                      PO: {it.orderedQty} {it.unit} @ {currencySymbol}
+                                      {it.estimatedRate.toFixed(2)}
+                                    </span>
+                                    {poComputed.gstEnabled && poComputed.gstPercent > 0 && (
+                                      <span className="text-teal-700">
+                                        ({poComputed.gstPercent}% GST)
+                                      </span>
+                                    )}
+                                    {!isReadOnlyReceived && it.previouslyReceivedQty > 0 && (
+                                      <span className="text-stone-400">
+                                        · Prev: {it.previouslyReceivedQty}
+                                      </span>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="col-span-4 sm:col-span-2">
+                              <label className="block text-[10px] font-bold uppercase text-teal-800 mb-0.5">
+                                Recv Qty ({it.unit})
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                step="any"
+                                disabled={isReadOnlyReceived}
+                                value={it.newlyReceivedQty}
+                                onChange={(e) =>
+                                  updateReceiveItemField(
+                                    it.rowKey,
+                                    'newlyReceivedQty',
+                                    Number(e.target.value)
+                                  )
+                                }
+                                className="w-full px-2 py-1 text-xs border border-stone-300 rounded text-right font-mono font-bold text-teal-800 focus:outline-none focus:border-teal-500 disabled:bg-stone-100"
+                              />
+                              {missing > 0 && (
+                                <span className="block text-[10px] text-amber-700 font-semibold text-right mt-0.5">
+                                  Pending: {missing}
                                 </span>
                               )}
                             </div>
-                          </div>
 
-                          <div className="col-span-4 sm:col-span-2">
-                            <label className="block text-[10px] font-bold uppercase text-teal-800 mb-0.5">
-                              Recv Qty ({it.unit})
-                            </label>
-                            <input
-                              type="number"
-                              min={0}
-                              step="any"
-                              disabled={isReadOnlyReceived}
-                              value={it.newlyReceivedQty}
-                              onChange={(e) =>
-                                updateReceiveItemField(
-                                  idx,
-                                  'newlyReceivedQty',
-                                  Number(e.target.value)
-                                )
-                              }
-                              className="w-full px-2 py-1 text-xs border border-stone-300 rounded text-right font-mono font-bold text-teal-800 focus:outline-none focus:border-teal-500 disabled:bg-stone-100"
-                            />
-                            {missing > 0 && (
-                              <span className="block text-[10px] text-amber-700 font-semibold text-right mt-0.5">
-                                Pending: {missing}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="col-span-4 sm:col-span-3">
-                            <label className="block text-[10px] font-bold uppercase text-stone-600 mb-0.5">
-                              Actual Rate ({currencySymbol})
-                            </label>
-                            <input
-                              type="number"
-                              min={0}
-                              step="any"
-                              disabled={isReadOnlyReceived}
-                              value={it.actualRate}
-                              onChange={(e) =>
-                                updateReceiveItemField(idx, 'actualRate', Number(e.target.value))
-                              }
-                              className={`w-full px-2 py-1 text-xs border rounded text-right font-mono font-bold focus:outline-none disabled:bg-stone-100 ${
-                                isHiked
-                                  ? 'border-amber-400 bg-amber-50 text-amber-900'
-                                  : 'border-stone-300 text-stone-900 focus:border-teal-500'
-                              }`}
-                            />
-                            {priceDiff !== 0 && (
-                              <span
-                                className={`block text-[10px] font-mono text-right mt-0.5 ${
-                                  priceDiff > 0 ? 'text-rose-600' : 'text-emerald-600'
+                            <div className="col-span-4 sm:col-span-3">
+                              <label className="block text-[10px] font-bold uppercase text-stone-600 mb-0.5">
+                                Actual Rate ({currencySymbol})
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                step="any"
+                                disabled={isReadOnlyReceived}
+                                value={it.actualRate}
+                                onChange={(e) =>
+                                  updateReceiveItemField(
+                                    it.rowKey,
+                                    'actualRate',
+                                    Number(e.target.value)
+                                  )
+                                }
+                                className={`w-full px-2 py-1 text-xs border rounded text-right font-mono font-bold focus:outline-none disabled:bg-stone-100 ${
+                                  isHiked
+                                    ? 'border-amber-400 bg-amber-50 text-amber-900'
+                                    : 'border-stone-300 text-stone-900 focus:border-teal-500'
                                 }`}
-                              >
-                                {priceDiff > 0 ? '+' : ''}
-                                {currencySymbol}
-                                {priceDiff.toFixed(2)} ({priceDiffPct.toFixed(1)}%)
+                              />
+                              {priceDiff !== 0 && (
+                                <span
+                                  className={`block text-[10px] font-mono text-right mt-0.5 ${
+                                    priceDiff > 0 ? 'text-rose-600' : 'text-emerald-600'
+                                  }`}
+                                >
+                                  {priceDiff > 0 ? '+' : ''}
+                                  {currencySymbol}
+                                  {priceDiff.toFixed(2)} ({priceDiffPct.toFixed(1)}%)
+                                </span>
+                              )}
+                            </div>
+
+                            <div
+                              className={`${
+                                !isReadOnlyReceived && canReceivePo
+                                  ? 'col-span-3 sm:col-span-2'
+                                  : 'col-span-4 sm:col-span-3'
+                              } text-right font-mono`}
+                            >
+                              <span className="block text-[10px] font-bold uppercase text-stone-500">
+                                Actual Final
                               </span>
+                              <span className="text-sm font-bold text-stone-900">
+                                {currencySymbol}
+                                {actualComputed.finalAmount.toFixed(2)}
+                              </span>
+                              {Math.abs(lineDiff) > 0.01 && (
+                                <span
+                                  className={`block text-[10px] ${
+                                    lineDiff > 0 ? 'text-rose-600' : 'text-emerald-600'
+                                  }`}
+                                >
+                                  vs PO: {lineDiff > 0 ? '+' : ''}
+                                  {currencySymbol}
+                                  {lineDiff.toFixed(2)}
+                                </span>
+                              )}
+                            </div>
+
+                            {!isReadOnlyReceived && canReceivePo && (
+                              <div className="col-span-1 text-right">
+                                <button
+                                  id={`btn-receive-remove-item-${it.rowKey}`}
+                                  type="button"
+                                  onClick={() =>
+                                    setReceiveModal((prev) => ({
+                                      ...prev,
+                                      removeConfirmRowKey: it.rowKey,
+                                      validationError: null,
+                                    }))
+                                  }
+                                  title="Remove item from supplier bill verification"
+                                  aria-label={`Remove ${it.itemName} from bill verification`}
+                                  className="p-1.5 rounded-lg text-stone-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
                             )}
                           </div>
 
-                          <div className="col-span-4 sm:col-span-3 text-right font-mono">
-                            <span className="block text-[10px] font-bold uppercase text-stone-500">
-                              Actual Final
-                            </span>
-                            <span className="text-sm font-bold text-stone-900">
-                              {currencySymbol}
-                              {actualComputed.finalAmount.toFixed(2)}
-                            </span>
-                            {Math.abs(lineDiff) > 0.01 && (
-                              <span
-                                className={`block text-[10px] ${
-                                  lineDiff > 0 ? 'text-rose-600' : 'text-emerald-600'
-                                }`}
-                              >
-                                vs PO: {lineDiff > 0 ? '+' : ''}
-                                {currencySymbol}
-                                {lineDiff.toFixed(2)}
-                              </span>
-                            )}
-                          </div>
+                          <ItemTaxDiscountControls
+                            idPrefix={`receive-item-${it.rowKey}`}
+                            currencySymbol={currencySymbol}
+                            supplyType={receiveModal.supplyType}
+                            disabled={isReadOnlyReceived}
+                            values={{
+                              discountEnabled: it.discountEnabled,
+                              discountType: it.discountType,
+                              discountValue: it.discountValue,
+                              gstEnabled: it.gstEnabled,
+                              gstPercent: it.gstPercent,
+                              hsnSac: it.hsnSac,
+                            }}
+                            computed={actualComputed}
+                            onChange={(patch) => updateReceiveItemTaxDiscount(it.rowKey, patch)}
+                          />
                         </div>
-
-                        <ItemTaxDiscountControls
-                          idPrefix={`receive-item-${it.itemId}`}
-                          currencySymbol={currencySymbol}
-                          supplyType={receiveModal.supplyType}
-                          disabled={isReadOnlyReceived}
-                          values={{
-                            discountEnabled: it.discountEnabled,
-                            discountType: it.discountType,
-                            discountValue: it.discountValue,
-                            gstEnabled: it.gstEnabled,
-                            gstPercent: it.gstPercent,
-                            hsnSac: it.hsnSac,
-                          }}
-                          computed={actualComputed}
-                          onChange={(patch) => updateReceiveItemTaxDiscount(idx, patch)}
-                        />
-                      </div>
-                    );
-                  })}
+                      );
+                    })
+                  )}
                 </div>
               </div>
+
+              {/* Removed from Bill Verification Section (PO items excluded from this supplier bill) */}
+              {(receiveVerificationBreakdown.removedItems.length > 0 ||
+                receiveModal.removedAddedItems.length > 0) && (
+                <div
+                  id="receive-removed-items-section"
+                  className="border border-rose-200 rounded-xl overflow-hidden bg-rose-50/40"
+                >
+                  <div className="px-3.5 py-2 bg-rose-100/70 border-b border-rose-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-rose-950 flex items-center gap-1.5">
+                      <Trash2 className="w-3.5 h-3.5 text-rose-700" />
+                      Removed from Bill Verification (
+                      {receiveVerificationBreakdown.removedItems.length +
+                        receiveModal.removedAddedItems.length}
+                      )
+                    </span>
+                    <span className="text-[11px] text-rose-800">
+                      Original PO estimate preserved • Received qty = 0 • No stock added
+                    </span>
+                  </div>
+
+                  <div className="divide-y divide-rose-200/70">
+                    {receiveVerificationBreakdown.removedItems.map((rem) => (
+                      <div
+                        key={`rem_${rem.rowKey}`}
+                        className="px-3.5 py-2.5 bg-white/80 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-stone-800 line-through">
+                              {rem.itemName}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200">
+                              Removed from Bill Verification
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-stone-600 font-mono">
+                            PO Ordered: {rem.orderedQty} {rem.unit} · Billed: 0 {rem.unit}
+                            {rem.removalReason ? ` · Reason: ${rem.removalReason}` : ''}
+                          </p>
+                        </div>
+
+                        {!isReadOnlyReceived && canReceivePo && (
+                          <button
+                            id={`btn-receive-restore-item-${rem.rowKey}`}
+                            type="button"
+                            onClick={() => handleRestoreRemovedItem(rem.rowKey)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-white border border-stone-300 text-stone-700 hover:bg-stone-100 transition-colors shrink-0"
+                          >
+                            <RotateCcw className="w-3 h-3 text-teal-600" />
+                            Restore Item
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    {receiveModal.removedAddedItems.map((remAdded, rIdx) => (
+                      <div
+                        key={`rem_added_${remAdded.itemId}_${rIdx}`}
+                        className="px-3.5 py-2.5 bg-white/80 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-stone-800 line-through">
+                              {remAdded.itemName}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-stone-200 text-stone-700">
+                              Removed Verification Addition
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-stone-600 font-mono">
+                            Billed: 0 {remAdded.unit}
+                            {remAdded.removalReason ? ` · Reason: ${remAdded.removalReason}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* BILL RECEIVED FINAL SUMMARY & PO VS ACTUAL RECONCILIATION */}
               <PurchaseTotalsSummaryCard
@@ -2739,6 +3216,16 @@ Please confirm receipt and delivery schedule.`;
                   })
                 }
                 extraTopRows={[
+                  ...(receiveVerificationBreakdown.addedActiveCount > 0 ||
+                  receiveVerificationBreakdown.removedPoCount > 0
+                    ? [
+                        {
+                          label: 'Bill Verification Changes',
+                          value: `${receiveVerificationBreakdown.addedActiveCount} Added · ${receiveVerificationBreakdown.removedPoCount} Removed`,
+                          tone: 'amber' as const,
+                        },
+                      ]
+                    : []),
                   {
                     label: 'PO Estimated Total',
                     value: `${currencySymbol}${receiveReconciliation.poEstimatedTotal.toLocaleString(
@@ -2760,6 +3247,58 @@ Please confirm receipt and delivery schedule.`;
                   },
                 ]}
               />
+
+              {/* Bill Verification Audit History */}
+              {receiveModal.auditHistory.length > 0 && (
+                <div className="border border-stone-200 rounded-xl overflow-hidden bg-stone-50/70">
+                  <div className="px-3.5 py-2 bg-stone-100 border-b border-stone-200 flex items-center justify-between text-[11px] font-bold text-stone-700">
+                    <span className="inline-flex items-center gap-1.5">
+                      <History className="w-3.5 h-3.5 text-stone-600" />
+                      Bill Verification Audit Trail ({receiveModal.auditHistory.length})
+                    </span>
+                    <span className="text-[10px] text-stone-500">Logged on confirmation</span>
+                  </div>
+                  <div className="divide-y divide-stone-200/70 max-h-36 overflow-y-auto text-[11px]">
+                    {receiveModal.auditHistory.map((entry) => (
+                      <div
+                        key={entry.id}
+                        className="px-3.5 py-2 bg-white flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span
+                            className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold mr-1.5 ${
+                              entry.action === 'ITEM_ADDED'
+                                ? 'bg-indigo-100 text-indigo-800'
+                                : entry.action === 'ITEM_REMOVED'
+                                ? 'bg-rose-100 text-rose-800'
+                                : entry.action === 'ITEM_RESTORED'
+                                ? 'bg-teal-100 text-teal-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {entry.action.replace('_', ' ')}
+                          </span>
+                          <strong className="text-stone-900">{entry.itemName}</strong>
+                          <span className="text-stone-500 ml-1.5 font-mono">
+                            ({entry.originalQty} → {entry.updatedQty} {entry.unit})
+                          </span>
+                          {entry.reason && (
+                            <span className="text-stone-600 block mt-0.5">
+                              Reason: {entry.reason}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-stone-500 text-right shrink-0">
+                          <span className="block font-semibold text-stone-700">
+                            {entry.actorName}
+                          </span>
+                          <span>{new Date(entry.timestamp).toLocaleString('en-IN')}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Explicit Confirmation Gate when PO vs Actual differs */}
               {!isReadOnlyReceived && hasPoVsActualDifference && (
@@ -2864,6 +3403,50 @@ Please confirm receipt and delivery schedule.`;
                 )}
               </div>
             </form>
+
+            {/* Stacked Add Item Modal inside Bill Verification */}
+            <ReceiveBillAddItemModal
+              isOpen={receiveModal.isAddItemModalOpen}
+              items={items}
+              vendors={vendors}
+              poVendorId={receiveModal.po?.vendorId}
+              poVendorName={receiveModal.po?.vendorName}
+              supplyType={receiveModal.supplyType}
+              currencySymbol={currencySymbol}
+              existingActiveItemIds={
+                new Set(receiveVerificationBreakdown.activeItems.map((i) => i.itemId))
+              }
+              removedPoItemIds={
+                new Set(receiveVerificationBreakdown.removedItems.map((i) => i.itemId))
+              }
+              actorUid={user?.uid || 'system'}
+              actorName={userProfile?.name || user?.displayName || 'Authorized User'}
+              onClose={() =>
+                setReceiveModal((prev) => ({ ...prev, isAddItemModalOpen: false }))
+              }
+              onAddItem={handleAddVerificationItem}
+            />
+
+            {/* Stacked Delete/Remove Confirmation Modal inside Bill Verification */}
+            {(() => {
+              const targetRemove = receiveModal.items.find(
+                (r) => r.rowKey === receiveModal.removeConfirmRowKey
+              );
+              return (
+                <ReceiveBillRemoveConfirmModal
+                  isOpen={Boolean(targetRemove)}
+                  itemName={targetRemove?.itemName || ''}
+                  unit={targetRemove?.unit || 'Unit'}
+                  orderedQty={targetRemove?.orderedQty || 0}
+                  newlyReceivedQty={targetRemove?.newlyReceivedQty || 0}
+                  isAddedDuringVerification={Boolean(targetRemove?.addedDuringBillVerification)}
+                  onClose={() =>
+                    setReceiveModal((prev) => ({ ...prev, removeConfirmRowKey: null }))
+                  }
+                  onConfirm={handleConfirmRemoveItem}
+                />
+              );
+            })()}
           </Modal>
         );
       })()}
