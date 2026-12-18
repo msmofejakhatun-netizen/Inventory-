@@ -1043,7 +1043,8 @@ service cloud.firestore {
         allow create: if (
                         hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') ||
                         hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
-                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po')
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po') ||
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_barcodes')
                       ) &&
                       hasActiveEntitlement(restaurantId) &&
                       request.resource.data.get('restaurantId', restaurantId) == restaurantId &&
@@ -1056,7 +1057,13 @@ service cloud.firestore {
                       (!('currentItemRate' in request.resource.data) ||
                        (request.resource.data.currentItemRate is number && request.resource.data.currentItemRate >= 0)) &&
                       (!('currentStock' in request.resource.data) ||
-                       (request.resource.data.currentStock is number && request.resource.data.currentStock >= 0));
+                       (request.resource.data.currentStock is number && request.resource.data.currentStock >= 0)) &&
+                      (!('packageConversionFactor' in request.resource.data) ||
+                       (request.resource.data.packageConversionFactor is number && request.resource.data.packageConversionFactor > 0)) &&
+                      (!('barcode' in request.resource.data) ||
+                       (request.resource.data.barcode is string && request.resource.data.barcode.size() <= 500)) &&
+                      (!('barcodeFormat' in request.resource.data) ||
+                       request.resource.data.barcodeFormat in ['EAN13', 'EAN8', 'UPCA', 'CODE128', 'QR']);
         allow update: if hasActiveEntitlement(restaurantId) && (
           !('currentItemRate' in request.resource.data) ||
           (request.resource.data.currentItemRate is number && request.resource.data.currentItemRate >= 0)
@@ -1064,7 +1071,31 @@ service cloud.firestore {
           !('currentStock' in request.resource.data) ||
           (request.resource.data.currentStock is number && request.resource.data.currentStock >= 0)
         ) && (
+          !('packageConversionFactor' in request.resource.data) ||
+          (request.resource.data.packageConversionFactor is number && request.resource.data.packageConversionFactor > 0)
+        ) && (
           hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') ||
+          (
+            (
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_barcodes') ||
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward')
+            ) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'barcode', 'barcodeFormat', 'internalItemCode', 'packageUnitLabel',
+              'packageConversionFactor', 'secondaryBarcodes',
+              'barcodeAssignedAt', 'barcodeAssignedByUid', 'barcodeAssignedByName', 'updatedAt'
+            ]) &&
+            (
+              !request.resource.data.diff(resource.data).affectedKeys().hasAny(['barcode']) ||
+              !('barcode' in resource.data) ||
+              resource.data.barcode == '' ||
+              resource.data.barcode == null
+            ) &&
+            (!('barcode' in request.resource.data) ||
+             (request.resource.data.barcode is string && request.resource.data.barcode.size() <= 500)) &&
+            (!('barcodeFormat' in request.resource.data) ||
+             request.resource.data.barcodeFormat in ['EAN13', 'EAN8', 'UPCA', 'CODE128', 'QR'])
+          ) ||
           (
             (
               hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
@@ -1095,6 +1126,72 @@ service cloud.firestore {
         allow delete: if (hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') &&
                          hasActiveEntitlement(restaurantId)) ||
                          (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
+      }
+
+      // Unique Barcode Registry (enforces 1:1 barcode-to-item mapping within each restaurant)
+      match /barcodes/{barcodeKey} {
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create: if isValidId(barcodeKey) &&
+                      hasActiveEntitlement(restaurantId) &&
+                      (
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') ||
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_barcodes') ||
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward')
+                      ) &&
+                      request.resource.data.key == barcodeKey &&
+                      request.resource.data.restaurantId == restaurantId &&
+                      request.resource.data.assignedByUid == request.auth.uid &&
+                      request.resource.data.barcode is string &&
+                      request.resource.data.barcode.size() >= 1 &&
+                      request.resource.data.barcode.size() <= 500 &&
+                      request.resource.data.format in ['EAN13', 'EAN8', 'UPCA', 'CODE128', 'QR'] &&
+                      isValidId(request.resource.data.itemId) &&
+                      request.resource.data.itemName is string &&
+                      request.resource.data.itemName.size() >= 1 &&
+                      request.resource.data.itemName.size() <= 150;
+        allow update: if isValidId(barcodeKey) &&
+                      hasActiveEntitlement(restaurantId) &&
+                      (hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') || isRestaurantManager(restaurantId)) &&
+                      request.resource.data.key == barcodeKey &&
+                      request.resource.data.restaurantId == restaurantId &&
+                      request.resource.data.assignedByUid == request.auth.uid &&
+                      request.resource.data.barcode is string &&
+                      request.resource.data.barcode.size() >= 1 &&
+                      request.resource.data.barcode.size() <= 500 &&
+                      request.resource.data.format in ['EAN13', 'EAN8', 'UPCA', 'CODE128', 'QR'] &&
+                      isValidId(request.resource.data.itemId);
+        allow delete: if (isValidId(barcodeKey) &&
+                         hasActiveEntitlement(restaurantId) &&
+                         (hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') || isRestaurantManager(restaurantId))) ||
+                         (isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId));
+      }
+
+      // Immutable Barcode & QR Scan History Ledger
+      match /scanHistory/{scanId} {
+        allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
+        allow create: if isValidId(scanId) &&
+                      hasActiveEntitlement(restaurantId) &&
+                      (
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') ||
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_barcodes') ||
+                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory')
+                      ) &&
+                      request.resource.data.id == scanId &&
+                      request.resource.data.restaurantId == restaurantId &&
+                      request.resource.data.scannedByUid == request.auth.uid &&
+                      request.resource.data.barcode is string &&
+                      request.resource.data.barcode.size() >= 1 &&
+                      request.resource.data.barcode.size() <= 500 &&
+                      request.resource.data.barcodeFormat in ['EAN13', 'EAN8', 'UPCA', 'CODE128', 'QR'] &&
+                      request.resource.data.scannedQuantity is number &&
+                      request.resource.data.scannedQuantity > 0 &&
+                      request.resource.data.convertedStockQuantity is number &&
+                      request.resource.data.convertedStockQuantity >= 0 &&
+                      request.resource.data.transactionType in ['STOCK_IN', 'DEPT_ISSUE', 'BARCODE_ASSIGNED', 'BARCODE_UPDATED'] &&
+                      request.resource.data.transactionStatus in ['SUCCESS', 'FAILED', 'CANCELLED'];
+        allow update: if false;
+        allow delete: if isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId);
       }
 
       // Vendors Master

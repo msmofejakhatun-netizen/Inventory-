@@ -131,5 +131,16 @@
     overflow-wrap: anywhere !important;
     padding: 4px 5px !important;
   }
+
+  body.stoqo-printing-labels > *:not(#stoqo-barcode-print-sheet) {
+    display: none !important;
+  }
+
+  body.stoqo-printing-labels #stoqo-barcode-print-sheet {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    background: #ffffff !important;
+  }
 }
 

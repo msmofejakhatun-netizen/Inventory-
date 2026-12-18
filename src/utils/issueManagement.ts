@@ -1,4 +1,4 @@
-import { Issue, IssueSession, Item, UserRole } from '../types';
+import { BarcodeFormat, Issue, IssueSession, Item, UserRole } from '../types';
 import { getAuthoritativeAverageRate } from '../services/calculations';
 
 export type IssueDateFilterPreset = 'TODAY' | 'YESTERDAY' | 'LAST_7_DAYS' | 'CUSTOM';
@@ -11,6 +11,11 @@ export interface DraftIssueCartItem {
   availableStock: number;
   rate: number;
   value: number;
+  scannedBarcode?: string;
+  barcodeFormat?: BarcodeFormat;
+  scannedCount?: number;
+  packageUnitLabel?: string;
+  conversionFactor?: number;
 }
 
 export interface IssueDateRange {
@@ -65,6 +70,102 @@ export function roundQty(val: number): number {
 export function formatQty(val: number): string {
   const rounded = roundQty(val);
   return Number.isInteger(rounded) ? String(rounded) : String(rounded);
+}
+
+const DISCRETE_COUNT_UNITS = new Set([
+  'pc', 'pcs', 'piece', 'pieces', 'no', 'nos', 'unit', 'units', 'ea', 'each',
+  'egg', 'eggs', 'btl', 'bottle', 'bottles', 'can', 'cans', 'tin', 'tins',
+  'box', 'boxes', 'carton', 'cartons', 'ctn', 'pkt', 'packet', 'packets',
+  'pack', 'packs', 'bag', 'bags', 'tray', 'trays', 'dozen', 'dz', 'bun', 'buns',
+  'roll', 'rolls', 'jar', 'jars', 'sachet', 'sachets', 'pouch', 'pouches',
+]);
+
+/**
+ * Returns true when a unit supports decimal quantities (e.g. KG, g, Litre, ml)
+ * or when a conversion factor itself is fractional.
+ * Discrete count units (pcs, bottles, cartons, etc.) return false so mobile opens `numeric` keypad.
+ */
+export function unitSupportsDecimals(unit?: string | null, conversionFactor?: number): boolean {
+  if (
+    typeof conversionFactor === 'number' &&
+    Number.isFinite(conversionFactor) &&
+    conversionFactor > 0 &&
+    !Number.isInteger(conversionFactor)
+  ) {
+    return true;
+  }
+  const normalized = String(unit || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z]/g, '');
+  if (!normalized) return true;
+  return !DISCRETE_COUNT_UNITS.has(normalized);
+}
+
+export interface IssueLineConversionMeta {
+  packageUnitLabel: string;
+  conversionFactor: number;
+  baseUnit: string;
+  hasCustomConversion: boolean;
+  /** True when 1 package !== 1 base unit (e.g. 1 box = 12 pcs or 1 pkt = 2 KG). */
+  hasMultiplier: boolean;
+  /** True when package label differs from base unit (e.g. packet vs KG, bottle vs Litre). */
+  hasPackageAlias: boolean;
+}
+
+export function getIssueLineConversionMeta(
+  line: Pick<DraftIssueCartItem, 'unit' | 'packageUnitLabel' | 'conversionFactor'>
+): IssueLineConversionMeta {
+  const baseUnit = (line.unit || 'Unit').trim();
+  const rawConv = Number(line.conversionFactor);
+  const conversionFactor = Number.isFinite(rawConv) && rawConv > 0 ? Number(rawConv.toFixed(4)) : 1;
+  const packageUnitLabel = (line.packageUnitLabel || '').trim() || baseUnit;
+  const hasMultiplier = Math.abs(conversionFactor - 1) > 0.0001;
+  const hasPackageAlias = packageUnitLabel.toLowerCase() !== baseUnit.toLowerCase();
+  return {
+    packageUnitLabel,
+    conversionFactor,
+    baseUnit,
+    hasCustomConversion: hasMultiplier || hasPackageAlias,
+    hasMultiplier,
+    hasPackageAlias,
+  };
+}
+
+/**
+ * Given a package quantity edit (e.g. 2 packets where 1 packet = 1 KG or 1 box = 12 pcs),
+ * returns both rounded package quantity and converted base stock quantity.
+ */
+export function resolvePackageQtyToStock(
+  packageQty: number,
+  conversionFactor: number = 1
+): { packageQty: number; stockQty: number } {
+  const safeFactor =
+    Number.isFinite(conversionFactor) && conversionFactor > 0 ? conversionFactor : 1;
+  const safePack = Number.isFinite(packageQty) && packageQty >= 0 ? roundQty(packageQty) : 0;
+  const stockQty = roundQty(safePack * safeFactor);
+  return { packageQty: safePack, stockQty };
+}
+
+/**
+ * Returns numeric keyboard attributes (`inputMode`, `min`, `step`) suited for mobile devices.
+ */
+export function getQuantityInputAttributes(
+  unit?: string | null,
+  conversionFactor?: number
+): {
+  inputMode: 'decimal' | 'numeric';
+  min: number;
+  step: string;
+  allowsDecimals: boolean;
+} {
+  const allowsDecimals = unitSupportsDecimals(unit, conversionFactor);
+  return {
+    inputMode: allowsDecimals ? 'decimal' : 'numeric',
+    min: allowsDecimals ? 0.01 : 1,
+    step: allowsDecimals ? 'any' : '1',
+    allowsDecimals,
+  };
 }
 
 export function getEffectiveItemWacRate(
@@ -369,13 +470,29 @@ export function searchInventoryItemsForIssue(items: Item[], rawQuery: string): I
   }
 
   const matched = query
-    ? activeUnique.filter((item) => (item.name || '').toLowerCase().includes(query))
+    ? activeUnique.filter(
+        (item) =>
+          (item.name || '').toLowerCase().includes(query) ||
+          (item.barcode || '').toLowerCase().includes(query) ||
+          (item.internalItemCode || '').toLowerCase().includes(query)
+      )
     : activeUnique;
 
   return matched.sort((a, b) => {
     const nameA = (a.name || '').toLowerCase();
     const nameB = (b.name || '').toLowerCase();
     if (query) {
+      const aExactCode =
+        (a.barcode || '').toLowerCase() === query ||
+        (a.internalItemCode || '').toLowerCase() === query
+          ? 0
+          : 1;
+      const bExactCode =
+        (b.barcode || '').toLowerCase() === query ||
+        (b.internalItemCode || '').toLowerCase() === query
+          ? 0
+          : 1;
+      if (aExactCode !== bExactCode) return aExactCode - bExactCode;
       const aStarts = nameA.startsWith(query) ? 0 : 1;
       const bStarts = nameB.startsWith(query) ? 0 : 1;
       if (aStarts !== bStarts) return aStarts - bStarts;
@@ -415,7 +532,17 @@ export function validateIssueLineQuantity(
 /**
  * Builds a single DraftIssueCartItem from an Inventory Item and quantity using existing WAC logic.
  */
-export function buildDraftIssueCartItem(item: Item, quantity: number): DraftIssueCartItem {
+export function buildDraftIssueCartItem(
+  item: Item,
+  quantity: number,
+  scanMeta?: {
+    scannedBarcode?: string;
+    barcodeFormat?: BarcodeFormat;
+    scannedCount?: number;
+    packageUnitLabel?: string;
+    conversionFactor?: number;
+  }
+): DraftIssueCartItem {
   const qty = roundQty(quantity);
   const rate = getEffectiveItemWacRate(item);
   const value = Number((qty * rate).toFixed(2));
@@ -427,11 +554,20 @@ export function buildDraftIssueCartItem(item: Item, quantity: number): DraftIssu
     availableStock: roundQty(item.currentStock || 0),
     rate,
     value,
+    ...(scanMeta?.scannedBarcode ? { scannedBarcode: scanMeta.scannedBarcode } : {}),
+    ...(scanMeta?.barcodeFormat ? { barcodeFormat: scanMeta.barcodeFormat } : {}),
+    ...(typeof scanMeta?.scannedCount === 'number' && scanMeta.scannedCount > 0
+      ? { scannedCount: roundQty(scanMeta.scannedCount) }
+      : {}),
+    ...(scanMeta?.packageUnitLabel ? { packageUnitLabel: scanMeta.packageUnitLabel } : {}),
+    ...(typeof scanMeta?.conversionFactor === 'number' && scanMeta.conversionFactor > 0
+      ? { conversionFactor: Number(scanMeta.conversionFactor.toFixed(4)) }
+      : {}),
   };
 }
 
 /**
- * Computes combined totals for a list of draft session lines.
+ * Computes combined totals for a list of draft session lines (item count, total quantity sum, and total value).
  */
 export function computeDraftSessionTotals(lines: DraftIssueCartItem[]): {
   totalItems: number;

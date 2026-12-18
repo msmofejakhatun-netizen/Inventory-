@@ -16,6 +16,11 @@ import {
   Loader2,
   SlidersHorizontal,
   History,
+  ScanBarcode,
+  QrCode,
+  Printer,
+  Sparkles,
+  Camera,
 } from 'lucide-react';
 import {
   collection,
@@ -30,7 +35,7 @@ import {
 } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
-import { Item, Department, Vendor, Issue, StockCount } from '../types';
+import { Item, Department, Vendor, Issue, StockCount, BarcodeFormat } from '../types';
 import {
   calculateItemInventoryValuation,
   calculateValuationRevaluationPreview,
@@ -53,6 +58,7 @@ import {
   bulkDeleteInventoryItemsSafely,
   BulkItemDeleteResult,
   executeItemMasterRateUpdateTransaction,
+  createBarcodeInventoryItemTransaction,
 } from '../services/restaurantService';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
@@ -70,6 +76,35 @@ import {
   isSupportedUnit,
   normalizeImportedUnit,
 } from '../utils/units';
+import {
+  ALL_BARCODE_FORMATS,
+  BARCODE_FORMAT_LABELS,
+  BARCODE_PACKAGE_UNIT_PRESETS,
+  collectExistingBarcodes,
+  detectBarcodeFormat,
+  findBarcodeConflictItem,
+  findItemByScannedBarcode,
+  formatPackConversionSummary,
+  generateInternalItemCode,
+  generateStoqoQrPayload,
+  generateUniqueStoqoCode128,
+  generateUniqueStoqoEan13,
+  normalizeBarcodeValue,
+  validateBarcodeByFormat,
+} from '../utils/barcodeUtils';
+import { canRegisterItemBarcode } from '../utils/rbac';
+import { primeCameraStreamFromUserGesture } from '../utils/cameraScannerUtils';
+import { unlockScannerAudio } from '../utils/scannerSound';
+import {
+  MobileBarcodeScannerModal,
+  ScannedBarcodeEvent,
+  ScannerFeedbackBanner,
+} from '../components/barcode/MobileBarcodeScannerModal';
+import { ManageBarcodeModal } from '../components/barcode/ManageBarcodeModal';
+import { BarcodeLabelPrintModal } from '../components/barcode/BarcodeLabelPrintModal';
+import { RegisterBarcodeItemModal } from '../components/barcode/RegisterBarcodeItemModal';
+import { ScanHistoryModal } from '../components/barcode/ScanHistoryModal';
+import { BarcodeSvgPreview } from '../components/barcode/BarcodeSvgPreview';
 
 interface DeleteFeedbackNotice {
   variant: 'success' | 'warning' | 'error';
@@ -88,6 +123,7 @@ export const StockView: React.FC = () => {
     userProfile,
     activeRole,
     activeDepartmentId,
+    activePermissions,
     hasPermission,
   } = useAuth();
 
@@ -101,6 +137,7 @@ export const StockView: React.FC = () => {
   const canManageInventory = hasPermission('manage_inventory');
   const canAdjustStock = hasPermission('adjust_stock');
   const canAddItems = canManageInventory || (activeRole === 'STOREKEEPER' && canAdjustStock);
+  const canManageBarcodes = canRegisterItemBarcode(activeRole, activePermissions);
   const canViewVendors = hasPermission('view_vendors') || canManageInventory || canAddItems;
   const canViewIssuesForAvg = hasPermission('view_issues') || hasPermission('issue_stock') || canManageInventory;
   const isDeptScoped = activeRole === 'DEPARTMENT_STAFF' && Boolean(activeDepartmentId);
@@ -164,6 +201,26 @@ export const StockView: React.FC = () => {
   const [csvText, setCsvText] = useState('');
   const [importStatus, setImportStatus] = useState<string | null>(null);
 
+  // Barcode & QR Scanner / Manager / Label Print / Scan History State
+  const [isStockScannerOpen, setIsStockScannerOpen] = useState(false);
+  const [stockScannerFeedback, setStockScannerFeedback] = useState<ScannerFeedbackBanner | null>(null);
+  const [managingBarcodeItemId, setManagingBarcodeItemId] = useState<string | null>(null);
+  const [isLabelPrintModalOpen, setIsLabelPrintModalOpen] = useState(false);
+  const [labelPrintInitialIds, setLabelPrintInitialIds] = useState<string[] | undefined>(undefined);
+  const [isScanHistoryOpen, setIsScanHistoryOpen] = useState(false);
+  const [registerUnknownState, setRegisterUnknownState] = useState<{
+    isOpen: boolean;
+    code: string;
+    format: BarcodeFormat;
+  } | null>(null);
+
+  // Optional Barcode fields inside Add New Item modal
+  const [newItemBarcode, setNewItemBarcode] = useState('');
+  const [newItemBarcodeFormat, setNewItemBarcodeFormat] = useState<BarcodeFormat>('EAN13');
+  const [newItemPackUnit, setNewItemPackUnit] = useState('packet');
+  const [newItemPackConvStr, setNewItemPackConvStr] = useState('1');
+  const [isAddFormScannerOpen, setIsAddFormScannerOpen] = useState(false);
+
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
   const getEffectiveCurrentRate = (item: Item): number => getEffectiveCurrentItemRate(item);
@@ -185,6 +242,13 @@ export const StockView: React.FC = () => {
     setSaveSuccessNotice(null);
     setAdjustingStockItemId(null);
     setAdjustmentHistorySearch('');
+    setIsStockScannerOpen(false);
+    setStockScannerFeedback(null);
+    setManagingBarcodeItemId(null);
+    setIsLabelPrintModalOpen(false);
+    setIsScanHistoryOpen(false);
+    setRegisterUnknownState(null);
+    setIsAddFormScannerOpen(false);
   }, [activeRestaurantId, isDeptScoped, activeDepartmentId]);
 
   useEffect(() => {
@@ -460,7 +524,9 @@ export const StockView: React.FC = () => {
       const matchSearch =
         !queryLower ||
         (item.name || '').toLowerCase().includes(queryLower) ||
-        (item.category || '').toLowerCase().includes(queryLower);
+        (item.category || '').toLowerCase().includes(queryLower) ||
+        (item.barcode || '').toLowerCase().includes(queryLower) ||
+        (item.internalItemCode || '').toLowerCase().includes(queryLower);
       const matchDept =
         effectiveDeptFilter === 'ALL' ||
         item.departmentId === effectiveDeptFilter ||
@@ -599,6 +665,10 @@ export const StockView: React.FC = () => {
     setOpeningStock(0);
     setOpeningRate(0);
     setTaxPercent(5);
+    setNewItemBarcode('');
+    setNewItemBarcodeFormat('EAN13');
+    setNewItemPackUnit('packet');
+    setNewItemPackConvStr('1');
     setIsItemModalOpen(true);
   };
 
@@ -706,6 +776,69 @@ export const StockView: React.FC = () => {
     }
     const roundedOpeningRate = Number(parsedOpeningRate.toFixed(2));
     const roundedOpeningStock = Number(parsedOpeningStock.toFixed(2));
+
+    const cleanBarcode = normalizeBarcodeValue(newItemBarcode);
+    if (cleanBarcode) {
+      if (!canManageBarcodes) {
+        setItemFormError('Permission denied: You are not allowed to register item barcodes.');
+        return;
+      }
+      const bValidation = validateBarcodeByFormat(cleanBarcode, newItemBarcodeFormat);
+      if (!bValidation.valid) {
+        setItemFormError(bValidation.error || 'Invalid barcode value.');
+        return;
+      }
+      const conflict = findBarcodeConflictItem(items, cleanBarcode);
+      if (conflict) {
+        setItemFormError(
+          `Duplicate Barcode: "${cleanBarcode}" is already assigned to "${conflict.name}".`
+        );
+        return;
+      }
+      const convFactor = Number(newItemPackConvStr);
+      if (!Number.isFinite(convFactor) || convFactor <= 0) {
+        setItemFormError('Package conversion value must be greater than 0.');
+        return;
+      }
+
+      setIsSavingItem(true);
+      try {
+        const cleanConv = Number(convFactor.toFixed(4));
+        const res = await createBarcodeInventoryItemTransaction(activeRestaurantId, {
+          name: name.trim(),
+          category,
+          unit,
+          departmentId: departmentId || '',
+          departmentName: deptObj?.name || '',
+          primaryVendorId: primaryVendorId || '',
+          primaryVendorName: vendorObj?.name || '',
+          barcode: cleanBarcode,
+          barcodeFormat: newItemBarcodeFormat,
+          packageUnitLabel: newItemPackUnit.trim() || unit,
+          packageConversionFactor: cleanConv,
+          scannedOpeningPacks:
+            roundedOpeningStock > 0
+              ? Number((roundedOpeningStock / cleanConv).toFixed(6))
+              : 0,
+          unitRate: roundedOpeningRate,
+          minimumStock: Number(minimumStock),
+          maximumStock: Number(maximumStock),
+          actorUid: user?.uid || 'system',
+          actorName: userProfile?.name || user?.displayName || 'Authorized User',
+          actorRole: activeRole || undefined,
+          actorPermissions: activePermissions,
+        });
+        setSaveSuccessNotice(
+          `Created item "${res.item.name}" with ${res.item.barcodeFormat} barcode "${res.item.barcode}".`
+        );
+        setIsItemModalOpen(false);
+      } catch (err: any) {
+        setItemFormError(err?.message || 'Unable to create barcoded item. Please try again.');
+      } finally {
+        setIsSavingItem(false);
+      }
+      return;
+    }
 
     setIsSavingItem(true);
     try {
@@ -1027,6 +1160,48 @@ export const StockView: React.FC = () => {
   };
 
   const openMenuItem = openMenu ? filteredItems.find((i) => i.id === openMenu.itemId) || null : null;
+  const liveManagingBarcodeItem = useMemo(
+    () => (managingBarcodeItemId ? items.find((i) => i.id === managingBarcodeItemId) || null : null),
+    [managingBarcodeItemId, items]
+  );
+
+  const handleOpenPrintLabels = (targetIds?: string[]) => {
+    setLabelPrintInitialIds(
+      targetIds && targetIds.length > 0
+        ? targetIds
+        : selectedItemsList.length > 0
+        ? selectedItemsList.map((i) => i.id)
+        : undefined
+    );
+    setIsLabelPrintModalOpen(true);
+  };
+
+  const handleStockScanDetected = (event: ScannedBarcodeEvent) => {
+    const lookup = findItemByScannedBarcode(items, event.code);
+    const matched = lookup?.item ?? null;
+    if (matched) {
+      setStockScannerFeedback({
+        status: 'SUCCESS',
+        title: `Matched: ${matched.name}`,
+        detail: `Stock: ${formatStockQuantity(getAuthoritativeAvailableStock(matched))} ${matched.unit}`,
+      });
+      setIsStockScannerOpen(false);
+      setViewingItemId(matched.id);
+      setSaveSuccessNotice(
+        `Scanned "${event.code}" → ${matched.name} (Available: ${formatStockQuantity(
+          getAuthoritativeAvailableStock(matched)
+        )} ${matched.unit})`
+      );
+    } else {
+      setStockScannerFeedback({
+        status: 'UNKNOWN',
+        title: 'Unknown Barcode / QR Code',
+        detail: `No inventory item matched "${event.code}". Register this barcode as a new item or link it to an existing item.`,
+        unknownCode: event.code,
+        unknownFormat: event.format,
+      });
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -1050,6 +1225,35 @@ export const StockView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            id="stock-scan-barcode-btn"
+            type="button"
+            onClick={() => {
+              unlockScannerAudio();
+              primeCameraStreamFromUserGesture(true);
+              setStockScannerFeedback(null);
+              setIsStockScannerOpen(true);
+            }}
+            className="flex items-center gap-1.5 px-3 py-2 bg-[#0D2149] hover:bg-[#16346e] text-white rounded-lg text-xs font-bold shadow-2xs transition-colors"
+          >
+            <ScanBarcode className="w-4 h-4 text-[#FF5A1F]" /> Scan Barcode
+          </button>
+          <button
+            id="stock-print-labels-btn"
+            type="button"
+            onClick={() => handleOpenPrintLabels()}
+            className="flex items-center gap-1.5 px-3 py-2 border border-stone-200 hover:bg-stone-50 text-stone-700 rounded-lg text-xs font-semibold"
+          >
+            <Printer className="w-3.5 h-3.5 text-stone-600" /> Print Labels
+          </button>
+          <button
+            id="stock-scan-history-btn"
+            type="button"
+            onClick={() => setIsScanHistoryOpen(true)}
+            className="flex items-center gap-1.5 px-3 py-2 border border-stone-200 hover:bg-stone-50 text-stone-700 rounded-lg text-xs font-semibold"
+          >
+            <History className="w-3.5 h-3.5 text-stone-600" /> Scan History
+          </button>
           {canAddItems && (
             <>
               <button
@@ -1166,7 +1370,7 @@ export const StockView: React.FC = () => {
           <input
             id="stock-search-input"
             type="text"
-            placeholder="Search items by name or category..."
+            placeholder="Search items by name, category, barcode, or item code..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="w-full pl-9 pr-3 py-1.5 text-xs border border-stone-200 rounded-lg focus:outline-none focus:border-amber-500"
@@ -1331,6 +1535,22 @@ export const StockView: React.FC = () => {
                             </span>
                           )}
                         </div>
+                        {item.barcode && (
+                          <div className="mt-1 flex items-center gap-1.5 text-[10px] font-mono text-stone-500 font-normal">
+                            {item.barcodeFormat === 'QR' ? (
+                              <QrCode className="w-3 h-3 text-emerald-600 shrink-0" />
+                            ) : (
+                              <ScanBarcode className="w-3 h-3 text-indigo-600 shrink-0" />
+                            )}
+                            <span className="truncate max-w-[150px]">{item.barcode}</span>
+                            {Number(item.packageConversionFactor || 1) > 1 && (
+                              <span className="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 font-sans font-semibold">
+                                1 {item.packageUnitLabel || 'pack'} = {item.packageConversionFactor}{' '}
+                                {item.unit}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4">
                         <span className="px-2 py-0.5 rounded bg-stone-100 text-stone-700 text-[10px] font-medium">
@@ -1501,6 +1721,12 @@ export const StockView: React.FC = () => {
                         <span className="text-[11px] text-stone-500">
                           {item.departmentName || 'General Store'}
                         </span>
+                        {item.barcode && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-mono text-[10px]">
+                            <ScanBarcode className="w-2.5 h-2.5" />
+                            {item.barcode}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1805,6 +2031,37 @@ export const StockView: React.FC = () => {
             </button>
           )}
 
+          {canManageBarcodes && openMenuItem.status !== 'inactive' && (
+            <button
+              id={`action-manage-barcode-${openMenuItem.id}`}
+              type="button"
+              onClick={() => {
+                setManagingBarcodeItemId(openMenuItem.id);
+                setOpenMenu(null);
+              }}
+              className="w-full text-left px-3 py-2 text-indigo-900 hover:bg-indigo-50/70 flex items-center gap-2 font-semibold"
+            >
+              <ScanBarcode className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Manage Barcode / QR</span>
+            </button>
+          )}
+
+          {openMenuItem.status !== 'inactive' && (
+            <button
+              id={`action-print-label-${openMenuItem.id}`}
+              type="button"
+              onClick={() => {
+                const targetId = openMenuItem.id;
+                setOpenMenu(null);
+                handleOpenPrintLabels([targetId]);
+              }}
+              className="w-full text-left px-3 py-2 text-stone-700 hover:bg-stone-50 flex items-center gap-2 font-medium"
+            >
+              <Printer className="w-3.5 h-3.5 text-stone-500" />
+              <span>Print Label</span>
+            </button>
+          )}
+
           {canManageInventory && (
             <>
               <button
@@ -1935,6 +2192,79 @@ export const StockView: React.FC = () => {
                     {liveViewingItem.minimumStock} / {liveViewingItem.maximumStock} {liveViewingItem.unit} • {liveViewingItem.targetStockDays}d
                   </p>
                 </div>
+              </div>
+
+              {/* Barcode / QR Code Details Card */}
+              <div className="p-3.5 rounded-xl bg-white border border-stone-200 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-stone-500 block">
+                      Barcode / QR &amp; Packaging Details
+                    </span>
+                    <p className="text-xs font-semibold text-stone-800 mt-0.5">
+                      {liveViewingItem.barcode
+                        ? `${BARCODE_FORMAT_LABELS[liveViewingItem.barcodeFormat || 'CODE128']} • ${
+                            liveViewingItem.internalItemCode || 'Assigned'
+                          }`
+                        : 'No barcode or QR code assigned yet'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {canManageBarcodes && liveViewingItem.status !== 'inactive' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const id = liveViewingItem.id;
+                          setViewingItemId(null);
+                          setManagingBarcodeItemId(id);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 font-bold text-[11px]"
+                      >
+                        <ScanBarcode className="w-3.5 h-3.5" />
+                        <span>{liveViewingItem.barcode ? 'Manage Barcode' : 'Assign Barcode'}</span>
+                      </button>
+                    )}
+                    {liveViewingItem.status !== 'inactive' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const id = liveViewingItem.id;
+                          setViewingItemId(null);
+                          handleOpenPrintLabels([id]);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-stone-100 hover:bg-stone-200 text-stone-700 font-bold text-[11px]"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        <span>Label</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {liveViewingItem.barcode && (
+                  <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 border-t border-stone-100">
+                    <div className="bg-stone-50 border border-stone-200 rounded-lg p-2">
+                      <BarcodeSvgPreview
+                        value={liveViewingItem.barcode}
+                        format={liveViewingItem.barcodeFormat || detectBarcodeFormat(liveViewingItem.barcode)}
+                        height={44}
+                        qrSize={64}
+                      />
+                    </div>
+                    <div className="text-right space-y-1">
+                      <div className="font-mono text-xs font-bold text-stone-900">
+                        {liveViewingItem.barcode}
+                      </div>
+                      <div className="text-[11px] font-semibold text-indigo-700">
+                        {formatPackConversionSummary({
+                          packageUnitLabel: liveViewingItem.packageUnitLabel || liveViewingItem.unit,
+                          conversionFactor: liveViewingItem.packageConversionFactor || 1,
+                          baseUnit: liveViewingItem.unit,
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-wrap justify-end gap-2">
@@ -2349,34 +2679,155 @@ export const StockView: React.FC = () => {
           </div>
 
           {!editingItem && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-3 bg-stone-50 rounded-lg border border-stone-200">
-              <div>
-                <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
-                  Opening Stock Quantity ({unit})
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={openingStock}
-                  onChange={(e) => setOpeningStock(Number(e.target.value))}
-                  className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg bg-white"
-                />
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-3 bg-stone-50 rounded-lg border border-stone-200">
+                <div>
+                  <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
+                    Opening Stock Quantity ({unit})
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={openingStock}
+                    onChange={(e) => setOpeningStock(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
+                    Opening Rate ({currencySymbol} / {unit})
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={openingRate}
+                    onChange={(e) => setOpeningRate(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg bg-white"
+                  />
+                </div>
               </div>
-              <div>
-                <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">
-                  Opening Rate ({currencySymbol} / {unit})
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={openingRate}
-                  onChange={(e) => setOpeningRate(Number(e.target.value))}
-                  className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg bg-white"
-                />
-              </div>
-            </div>
+
+              {canManageBarcodes && (
+                <div className="p-3.5 rounded-xl bg-indigo-50/60 border border-indigo-200 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-indigo-950 uppercase tracking-wider flex items-center gap-1.5">
+                      <ScanBarcode className="w-4 h-4 text-[#FF5A1F]" />
+                      Barcode / QR Code &amp; Packaging (Optional)
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setIsAddFormScannerOpen(true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0D2149] text-white text-[11px] font-bold"
+                      >
+                        <Camera className="w-3 h-3 text-[#FF5A1F]" /> Scan
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewItemBarcodeFormat('EAN13');
+                          setNewItemBarcode(
+                            generateUniqueStoqoEan13(
+                              activeRestaurantId || '',
+                              collectExistingBarcodes(items)
+                            )
+                          );
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white border border-indigo-200 text-indigo-800 text-[11px] font-bold"
+                      >
+                        <Sparkles className="w-3 h-3 text-[#FF5A1F]" /> Auto EAN-13
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewItemBarcodeFormat('CODE128');
+                          setNewItemBarcode(
+                            generateUniqueStoqoCode128(collectExistingBarcodes(items))
+                          );
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white border border-indigo-200 text-indigo-800 text-[11px] font-bold"
+                      >
+                        Auto Code 128
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const code = generateInternalItemCode(name || 'ITEM');
+                          setNewItemBarcodeFormat('QR');
+                          setNewItemBarcode(
+                            generateStoqoQrPayload({ itemId: code, internalItemCode: code })
+                          );
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white border border-indigo-200 text-emerald-700 text-[11px] font-bold"
+                      >
+                        <QrCode className="w-3 h-3" /> QR
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-bold text-indigo-900 mb-1">
+                        Barcode / QR Value
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Leave blank or scan/enter barcode..."
+                        value={newItemBarcode}
+                        onChange={(e) => setNewItemBarcode(e.target.value)}
+                        className="w-full px-3 py-1.5 text-xs font-mono border border-indigo-200 rounded-lg bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-indigo-900 mb-1">
+                        Format
+                      </label>
+                      <select
+                        value={newItemBarcodeFormat}
+                        onChange={(e) => setNewItemBarcodeFormat(e.target.value as BarcodeFormat)}
+                        className="w-full px-2.5 py-1.5 text-xs font-semibold border border-indigo-200 rounded-lg bg-white"
+                      >
+                        {ALL_BARCODE_FORMATS.map((f) => (
+                          <option key={f} value={f}>
+                            {BARCODE_FORMAT_LABELS[f]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-indigo-900 mb-1">
+                        1 {newItemPackUnit || 'pack'} = ? {unit}
+                      </label>
+                      <div className="flex gap-1">
+                        <input
+                          type="text"
+                          list="stock-add-pack-presets"
+                          value={newItemPackUnit}
+                          onChange={(e) => setNewItemPackUnit(e.target.value)}
+                          className="w-1/2 px-2 py-1.5 text-xs border border-indigo-200 rounded-lg bg-white"
+                          placeholder="packet"
+                        />
+                        <input
+                          type="number"
+                          min="0.001"
+                          step="any"
+                          value={newItemPackConvStr}
+                          onChange={(e) => setNewItemPackConvStr(e.target.value)}
+                          className="w-1/2 px-2 py-1.5 text-xs font-bold border border-indigo-200 rounded-lg bg-white"
+                        />
+                      </div>
+                      <datalist id="stock-add-pack-presets">
+                        {BARCODE_PACKAGE_UNIT_PRESETS.map((p) => (
+                          <option key={p.value} value={p.value} />
+                        ))}
+                      </datalist>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
           )}
 
           <div className="pt-4 flex justify-end gap-2 border-t border-stone-100">
@@ -2459,6 +2910,108 @@ export const StockView: React.FC = () => {
         actorRole={activeRole}
         onClose={() => setAdjustingStockItemId(null)}
         onSuccess={handleStockAdjustmentSuccess}
+      />
+
+      {/* Mobile Camera Barcode Scanner (Current Stock lookup / unknown registration) */}
+      <MobileBarcodeScannerModal
+        isOpen={isStockScannerOpen}
+        title="Scan Item Barcode / QR"
+        subtitle="Scan any manufacturer barcode or STOQO label to view stock, edit barcode, or register unknown items"
+        feedback={stockScannerFeedback}
+        onClearFeedback={() => setStockScannerFeedback(null)}
+        onRegisterUnknownCode={
+          canManageBarcodes
+            ? (code, fmt) => {
+                setIsStockScannerOpen(false);
+                setRegisterUnknownState({ isOpen: true, code, format: fmt });
+              }
+            : undefined
+        }
+        onClose={() => setIsStockScannerOpen(false)}
+        onDetected={handleStockScanDetected}
+      />
+
+      {/* Scanner for Add New Item Modal */}
+      <MobileBarcodeScannerModal
+        isOpen={isAddFormScannerOpen}
+        title="Scan Manufacturer Package Barcode"
+        subtitle="Point rear camera at the package barcode to populate the New Item form"
+        onClose={() => setIsAddFormScannerOpen(false)}
+        onDetected={(ev) => {
+          setNewItemBarcode(ev.code);
+          setNewItemBarcodeFormat(ev.format);
+          setIsAddFormScannerOpen(false);
+        }}
+      />
+
+      {/* Manage Barcode / QR Code Modal */}
+      <ManageBarcodeModal
+        isOpen={Boolean(liveManagingBarcodeItem)}
+        item={liveManagingBarcodeItem}
+        allItems={items}
+        restaurantId={activeRestaurantId || ''}
+        actorUid={user?.uid || ''}
+        actorName={userProfile?.name || user?.displayName || 'Authorized User'}
+        actorRole={activeRole}
+        actorPermissions={activePermissions}
+        onClose={() => setManagingBarcodeItemId(null)}
+        onSaved={(updated) => {
+          void refreshAuthoritativeItem(updated.id);
+          setSaveSuccessNotice(
+            `Saved barcode "${updated.barcode}" (${updated.barcodeFormat}) for "${updated.name}".`
+          );
+        }}
+        onOpenPrintLabel={(targetItem) => {
+          setManagingBarcodeItemId(null);
+          handleOpenPrintLabels([targetItem.id]);
+        }}
+      />
+
+      {/* Register Unknown Barcode Modal */}
+      <RegisterBarcodeItemModal
+        isOpen={Boolean(registerUnknownState?.isOpen)}
+        initialBarcode={registerUnknownState?.code || ''}
+        initialFormat={registerUnknownState?.format}
+        items={items}
+        departments={departments}
+        vendors={vendors}
+        restaurantId={activeRestaurantId || ''}
+        currencySymbol={currencySymbol}
+        actorUid={user?.uid || ''}
+        actorName={userProfile?.name || user?.displayName || 'Authorized User'}
+        actorRole={activeRole}
+        actorPermissions={activePermissions}
+        mode="CREATE_DIRECT"
+        onClose={() => setRegisterUnknownState(null)}
+        onItemCreated={(created, openingAdded) => {
+          void refreshAuthoritativeItem(created.id);
+          setSaveSuccessNotice(
+            `Registered new item "${created.name}" (${created.barcode}) with ${openingAdded} ${created.unit} opening stock.`
+          );
+        }}
+        onLinkedExistingItem={(linked) => {
+          void refreshAuthoritativeItem(linked.id);
+          setSaveSuccessNotice(
+            `Linked barcode "${linked.barcode}" to existing item "${linked.name}".`
+          );
+        }}
+      />
+
+      {/* Barcode Label Printing Studio Modal */}
+      <BarcodeLabelPrintModal
+        isOpen={isLabelPrintModalOpen}
+        items={items}
+        initialSelectedIds={labelPrintInitialIds}
+        restaurantName={activeRestaurant?.name || 'STOQO Store'}
+        currencySymbol={currencySymbol}
+        onClose={() => setIsLabelPrintModalOpen(false)}
+      />
+
+      {/* Scan History Audit Trail Modal */}
+      <ScanHistoryModal
+        isOpen={isScanHistoryOpen}
+        restaurantId={activeRestaurantId || ''}
+        onClose={() => setIsScanHistoryOpen(false)}
       />
     </div>
   );

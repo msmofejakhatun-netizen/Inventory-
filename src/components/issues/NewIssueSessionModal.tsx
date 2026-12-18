@@ -10,20 +10,38 @@ import {
   FilePlus2,
   History,
   Loader2,
+  Minus,
   PenTool,
+  Play,
   Plus,
   RotateCcw,
+  ScanBarcode,
   ShoppingBasket,
   Trash2,
   X,
 } from 'lucide-react';
-import { Department, Issue, Item, RestaurantUser, UserRole } from '../../types';
+import { BarcodeFormat, Department, Issue, Item, RestaurantUser, UserRole } from '../../types';
 import { SearchableItemSelector } from './SearchableItemSelector';
 import { SignatureCanvas } from './SignaturePadModal';
 import {
+  MobileBarcodeScannerModal,
+  ScannedBarcodeEvent,
+  ScannerFeedbackBanner,
+} from '../barcode/MobileBarcodeScannerModal';
+import {
   executeMultiItemIssueSessionTransaction,
   MultiItemIssueSessionResult,
+  recordScanHistoryEvent,
 } from '../../services/restaurantService';
+import {
+  computeConvertedStockQuantity,
+  findItemByScannedBarcode,
+} from '../../utils/barcodeUtils';
+import {
+  disposePrimedCameraStream,
+  primeCameraStreamFromUserGesture,
+} from '../../utils/cameraScannerUtils';
+import { ScannerSoundOutcome, unlockScannerAudio } from '../../utils/scannerSound';
 import {
   DraftSaveStatus,
   IssueSessionDraft,
@@ -45,7 +63,10 @@ import {
   formatDateKeyReadable,
   formatQty,
   getEffectiveItemWacRate,
+  getIssueLineConversionMeta,
   getLocalDateKey,
+  getQuantityInputAttributes,
+  resolvePackageQtyToStock,
   roundQty,
   validateIssueLineQuantity,
   validateSelectedIssueDate,
@@ -64,6 +85,7 @@ interface NewIssueSessionModalProps {
   actorName: string;
   actorRole: UserRole | null;
   initialDraft?: IssueSessionDraft | null;
+  startInScannerMode?: boolean;
   onDraftUpdated?: (draft: IssueSessionDraft | null) => void;
   onClose: () => void;
   onSuccess: (result: MultiItemIssueSessionResult) => void;
@@ -102,6 +124,7 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
   actorName,
   actorRole,
   initialDraft,
+  startInScannerMode = false,
   onDraftUpdated,
   onClose,
   onSuccess,
@@ -145,6 +168,15 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  // Barcode scanner workflow state (One-Time Scan MUST be default on every new session)
+  const [isIssueScannerOpen, setIsIssueScannerOpen] = useState(false);
+  const [issueScannerFeedback, setIssueScannerFeedback] = useState<ScannerFeedbackBanner | null>(null);
+  const [issueScanMode, setIssueScanMode] = useState<'ONE_TIME' | 'MULTI'>('ONE_TIME');
+  const [lastScannedItemId, setLastScannedItemId] = useState<string | null>(null);
+  const [usedBarcodeScanner, setUsedBarcodeScanner] = useState(false);
+  // Decimal-safe raw string draft map keyed by itemId so mobile users can type "1.", "0.5", or clear "1" -> "2"
+  const [qtyDrafts, setQtyDrafts] = useState<Record<string, string>>({});
+
   // Refs to prevent race conditions, destructive resets, or post-confirm re-saves
   const submitLockRef = useRef(false);
   const hydratedKeyRef = useRef<string | null>(null);
@@ -154,6 +186,7 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
   const confirmedSessionIdRef = useRef<string | null>(null);
   const latestDraftPayloadRef = useRef<IssueSessionDraft | null>(null);
   const hasUserInteractedRef = useRef(false);
+  const autoOpenedScannerCycleRef = useRef(false);
   const initialDraftRef = useRef(initialDraft);
   initialDraftRef.current = initialDraft;
   const departmentsRef = useRef(departments);
@@ -198,6 +231,7 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
       setSelectedItemId('');
       setQuantityInput('1');
       setCartItems([]);
+      setQtyDrafts({});
       setDuplicateItemNotice(null);
       setIncludeManagerSignature(false);
       setManagerSignatureDataUrl(null);
@@ -206,6 +240,10 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
       setConfirmResetMode(null);
       setSaveStatus('idle');
       setLastSavedAt(null);
+      setUsedBarcodeScanner(false);
+      setIssueScanMode('ONE_TIME');
+      setLastScannedItemId(null);
+      setIssueScannerFeedback(null);
       if (!preserveBanner) setRestoredBannerVisible(false);
       hasUserInteractedRef.current = false;
       latestDraftPayloadRef.current = null;
@@ -234,6 +272,9 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
     setSelectedItemId(draft.selectedItemId || '');
     setQuantityInput(draft.quantityInput || '1');
     setCartItems(Array.isArray(draft.cartItems) ? draft.cartItems : []);
+    setQtyDrafts({});
+    setLastScannedItemId(null);
+    setIssueScanMode('ONE_TIME');
     setDuplicateItemNotice(null);
     setIncludeManagerSignature(Boolean(draft.includeManagerSignature));
     setManagerSignatureDataUrl(draft.managerSignatureDataUrl || null);
@@ -348,6 +389,29 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
       setSelectedDeptId(departments[0].id);
     }
   }, [isOpen, departments, selectedDeptId]);
+
+  // One-shot trigger to open camera scanner immediately when launched via "SCAN ITEM TO ISSUE"
+  // Always resets to One-Time Scan (default) when starting a fresh open cycle.
+  useEffect(() => {
+    if (!isOpen) {
+      autoOpenedScannerCycleRef.current = false;
+      setIsIssueScannerOpen(false);
+      setIssueScanMode('ONE_TIME');
+      setLastScannedItemId(null);
+      disposePrimedCameraStream();
+      return;
+    }
+    if (!startInScannerMode) {
+      autoOpenedScannerCycleRef.current = false;
+      return;
+    }
+    if (autoOpenedScannerCycleRef.current) return;
+    autoOpenedScannerCycleRef.current = true;
+    setIssueScanMode('ONE_TIME');
+    setLastScannedItemId(null);
+    setIssueScannerFeedback(null);
+    setIsIssueScannerOpen(true);
+  }, [isOpen, startInScannerMode]);
 
   // Live Issue Date validation against restaurant local timezone (blocks future dates, detects backdated entries)
   const issueDateValidation = useMemo(
@@ -661,7 +725,14 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
       setFormError(check.error);
       return;
     }
-    const updatedLine = buildDraftIssueCartItem(item, targetQty);
+    const existingLine = cartItems.find((line) => line.itemId === item.id);
+    const updatedLine = buildDraftIssueCartItem(item, targetQty, existingLine?.scannedBarcode ? {
+      scannedBarcode: existingLine.scannedBarcode,
+      barcodeFormat: existingLine.barcodeFormat,
+      scannedCount: existingLine.scannedCount,
+      packageUnitLabel: existingLine.packageUnitLabel,
+      conversionFactor: existingLine.conversionFactor,
+    } : undefined);
     setCartItems((prev) => prev.map((line) => (line.itemId === item.id ? updatedLine : line)));
     setDuplicateItemNotice(null);
     setSearchQuery('');
@@ -670,30 +741,301 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
     setFormError(null);
   };
 
+  const handleIssueScanDetected = useCallback(
+    (event: ScannedBarcodeEvent): ScannerSoundOutcome => {
+      const deptName = departments.find((d) => d.id === selectedDeptId)?.name || 'Kitchen';
+      const lookup = findItemByScannedBarcode(items, event.code, { includeInactive: true });
+      const matched = lookup?.item ?? null;
+
+      if (!matched || matched.status === 'inactive') {
+        const reason = !matched
+          ? 'No inventory item matches this barcode'
+          : 'Matched inventory item is inactive';
+        setIssueScannerFeedback({
+          status: 'UNKNOWN',
+          title: !matched ? `Unknown barcode: ${event.code}` : `Inactive item: ${matched.name}`,
+          detail: !matched
+            ? 'Assign this barcode to an inventory item in Current Stock before issuing.'
+            : 'Inactive items cannot be issued to a kitchen department.',
+          unknownCode: event.code,
+          unknownFormat: event.format,
+        });
+        if (restaurantId && actorUid) {
+          void recordScanHistoryEvent(restaurantId, {
+            itemId: matched?.id || 'unknown',
+            itemName: matched?.name || 'Unrecognized Barcode',
+            barcode: event.code,
+            barcodeFormat: event.format,
+            scannedQuantity: 1,
+            packageUnitLabel: matched?.unit || 'Unit',
+            conversionFactor: 1,
+            convertedStockQuantity: 0,
+            stockUnit: matched?.unit || 'Unit',
+            transactionType: 'DEPT_ISSUE',
+            transactionStatus: 'FAILED',
+            departmentId: selectedDeptId || undefined,
+            departmentName: deptName,
+            scannedByUid: actorUid,
+            scannedByName: actorName,
+            scannedByRole: actorRole || undefined,
+            notes: reason,
+          });
+        }
+        return 'ERROR';
+      }
+
+      const conv = Math.max(0.001, Number(lookup?.conversionFactor ?? matched.packageConversionFactor) || 1);
+      const packUnit = lookup?.packageUnitLabel || matched.packageUnitLabel || matched.unit;
+      const resolvedFormat = lookup?.matchedFormat || matched.barcodeFormat || event.format;
+      const unitQtyPerScan = computeConvertedStockQuantity(1, conv);
+      const existingLine = cartItems.find((line) => line.itemId === matched.id);
+      const isMultiMode = issueScanMode === 'MULTI';
+
+      // In One-Time Scan mode: if item is already queued, do NOT silently double or add a duplicate row;
+      // focus its Scanned Item Details Card so the user edits the exact quantity cleanly.
+      if (!isMultiMode && existingLine) {
+        hasUserInteractedRef.current = true;
+        setUsedBarcodeScanner(true);
+        setLastScannedItemId(matched.id);
+        setIssueScannerFeedback({
+          status: 'INFO',
+          title: `${matched.name} is already in pending list`,
+          detail: `Current quantity: ${formatQty(existingLine.quantity)} ${matched.unit}. Edit quantity below or tap Scan Next Item.`,
+        });
+        return 'WARNING';
+      }
+
+      const proposedQty = existingLine
+        ? roundQty(existingLine.quantity + unitQtyPerScan)
+        : unitQtyPerScan;
+      const proposedPackCount = existingLine
+        ? roundQty((existingLine.scannedCount || existingLine.quantity / conv) + 1)
+        : 1;
+
+      const stockCheck = validateIssueLineQuantity(matched, proposedQty);
+      if (!stockCheck.valid) {
+        setIssueScannerFeedback({
+          status: 'ERROR',
+          title: `${matched.name} — Insufficient Stock`,
+          detail: stockCheck.error || `Available: ${formatQty(matched.currentStock || 0)} ${matched.unit}.`,
+        });
+        if (restaurantId && actorUid) {
+          void recordScanHistoryEvent(restaurantId, {
+            itemId: matched.id,
+            itemName: matched.name,
+            barcode: event.code,
+            barcodeFormat: resolvedFormat,
+            scannedQuantity: 1,
+            packageUnitLabel: packUnit,
+            conversionFactor: conv,
+            convertedStockQuantity: proposedQty,
+            stockUnit: matched.unit,
+            transactionType: 'DEPT_ISSUE',
+            transactionStatus: 'FAILED',
+            departmentId: selectedDeptId || undefined,
+            departmentName: deptName,
+            scannedByUid: actorUid,
+            scannedByName: actorName,
+            scannedByRole: actorRole || undefined,
+            notes: stockCheck.error || 'Insufficient stock',
+          });
+        }
+        return 'WARNING';
+      }
+
+      if (!existingLine && cartItems.length >= MAX_ITEMS_PER_ISSUE_SESSION) {
+        setIssueScannerFeedback({
+          status: 'ERROR',
+          title: 'Session Item Limit Reached',
+          detail: `An issue session supports up to ${MAX_ITEMS_PER_ISSUE_SESSION} items.`,
+        });
+        return 'WARNING';
+      }
+
+      hasUserInteractedRef.current = true;
+      setUsedBarcodeScanner(true);
+      setFormError(null);
+      setDuplicateItemNotice(null);
+
+      const updatedLine = buildDraftIssueCartItem(matched, proposedQty, {
+        scannedBarcode: event.code,
+        barcodeFormat: resolvedFormat as BarcodeFormat,
+        scannedCount: proposedPackCount,
+        packageUnitLabel: packUnit,
+        conversionFactor: conv,
+      });
+
+      setCartItems((prev) =>
+        existingLine
+          ? prev.map((line) => (line.itemId === matched.id ? updatedLine : line))
+          : [...prev, updatedLine]
+      );
+      setLastScannedItemId(matched.id);
+      setQtyDrafts((prev) => {
+        const next = { ...prev };
+        delete next[matched.id];
+        return next;
+      });
+
+      const remainingAfter = Math.max(0, roundQty((matched.currentStock || 0) - proposedQty));
+      const hasMultiplier = Math.abs(conv - 1) > 0.0001;
+      setIssueScannerFeedback({
+        status: 'SUCCESS',
+        title: isMultiMode
+          ? `Added: ${matched.name} (${formatQty(proposedQty)} ${matched.unit})`
+          : `Scanned: ${matched.name}`,
+        detail: `${
+          hasMultiplier
+            ? `${formatQty(proposedPackCount)} ${packUnit} = ${formatQty(proposedQty)} ${matched.unit} • `
+            : `Default: ${formatQty(proposedQty)} ${matched.unit} • `
+        }Available left: ${formatQty(remainingAfter)} ${matched.unit}`,
+      });
+      return 'SUCCESS';
+    },
+    [
+      actorName,
+      actorRole,
+      actorUid,
+      cartItems,
+      departments,
+      issueScanMode,
+      items,
+      restaurantId,
+      selectedDeptId,
+    ]
+  );
+
+  // Computes the editable numeric string shown in any quantity input for a cart line
+  const getEditableQtyDraft = useCallback(
+    (line: DraftIssueCartItem): string => {
+      if (Object.prototype.hasOwnProperty.call(qtyDrafts, line.itemId)) {
+        return qtyDrafts[line.itemId];
+      }
+      const meta = getIssueLineConversionMeta(line);
+      if (meta.hasMultiplier) {
+        const packCount =
+          typeof line.scannedCount === 'number' && line.scannedCount > 0
+            ? roundQty(line.scannedCount)
+            : roundQty(line.quantity / meta.conversionFactor);
+        return packCount === 0 ? '' : formatQty(packCount);
+      }
+      return line.quantity === 0 ? '' : formatQty(line.quantity);
+    },
+    [qtyDrafts]
+  );
+
+  // Decimal-safe quantity editor — treats input as package count when conversion multiplier != 1,
+  // or directly as base stock unit (which equals 1 package) when conversionFactor === 1.
   const handleEditCartItemQuantity = (itemId: string, rawVal: string) => {
     hasUserInteractedRef.current = true;
-    const parsed = Number(rawVal);
-    if (rawVal === '') {
+    const trimmed = rawVal.trim();
+
+    // Prevent negative input values
+    if (trimmed.startsWith('-')) return;
+
+    const targetLine = liveCartItems.find((l) => l.itemId === itemId);
+    if (!targetLine) return;
+
+    const meta = getIssueLineConversionMeta(targetLine);
+    const inputMeta = getQuantityInputAttributes(
+      meta.hasMultiplier ? meta.packageUnitLabel : meta.baseUnit,
+      meta.conversionFactor
+    );
+
+    // Allow empty string or intermediate decimal like "1." or "0." smoothly
+    setQtyDrafts((prev) => ({ ...prev, [itemId]: rawVal }));
+
+    if (trimmed === '' || trimmed === '.') {
       setCartItems((prev) =>
-        prev.map((line) => (line.itemId === itemId ? { ...line, quantity: 0, value: 0 } : line))
+        prev.map((line) =>
+          line.itemId === itemId
+            ? { ...line, quantity: 0, scannedCount: 0, value: 0 }
+            : line
+        )
       );
       return;
     }
+
+    const parsed = Number(trimmed);
     if (!Number.isFinite(parsed) || parsed < 0) return;
-    const rounded = roundQty(parsed);
+
+    // Enforce whole numbers for discrete count units when no decimal conversion factor applies
+    const safeEntered = inputMeta.allowsDecimals ? parsed : Math.floor(parsed);
+    const { packageQty, stockQty } = meta.hasMultiplier
+      ? resolvePackageQtyToStock(safeEntered, meta.conversionFactor)
+      : { packageQty: roundQty(safeEntered), stockQty: roundQty(safeEntered) };
+
     setCartItems((prev) =>
       prev.map((line) =>
         line.itemId === itemId
-          ? { ...line, quantity: rounded, value: Number((rounded * line.rate).toFixed(2)) }
+          ? {
+              ...line,
+              quantity: stockQty,
+              ...(line.scannedBarcode || meta.hasCustomConversion ? { scannedCount: packageQty } : {}),
+              value: Number((stockQty * line.rate).toFixed(2)),
+            }
           : line
       )
     );
     if (formError) setFormError(null);
   };
 
+  const handleStepCartItemQuantity = (itemId: string, direction: -1 | 1) => {
+    const targetLine = liveCartItems.find((l) => l.itemId === itemId);
+    if (!targetLine) return;
+    const meta = getIssueLineConversionMeta(targetLine);
+    const inputMeta = getQuantityInputAttributes(
+      meta.hasMultiplier ? meta.packageUnitLabel : meta.baseUnit,
+      meta.conversionFactor
+    );
+    const currentDisplay = meta.hasMultiplier
+      ? typeof targetLine.scannedCount === 'number' && targetLine.scannedCount > 0
+        ? targetLine.scannedCount
+        : roundQty(targetLine.quantity / meta.conversionFactor)
+      : targetLine.quantity;
+
+    let nextDisplay: number;
+    if (direction === 1) {
+      nextDisplay = roundQty((Number.isFinite(currentDisplay) ? currentDisplay : 0) + 1);
+      // Cap '+' gently only if we already exceed stock? Actually allow user to see insufficient stock warning cleanly
+    } else {
+      if (currentDisplay > 1) {
+        nextDisplay = roundQty(currentDisplay - 1);
+      } else if (inputMeta.allowsDecimals && currentDisplay > 0.5) {
+        nextDisplay = 0.5;
+      } else {
+        nextDisplay = inputMeta.min;
+      }
+    }
+
+    setQtyDrafts((prev) => {
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+    handleEditCartItemQuantity(itemId, formatQty(nextDisplay));
+  };
+
+  const handleBlurCartItemQuantity = (itemId: string) => {
+    setQtyDrafts((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, itemId)) return prev;
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+  };
+
   const handleRemoveCartItem = (itemId: string) => {
     hasUserInteractedRef.current = true;
     setCartItems((prev) => prev.filter((line) => line.itemId !== itemId));
+    setQtyDrafts((prev) => {
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+    if (lastScannedItemId === itemId) {
+      setLastScannedItemId(null);
+    }
     if (duplicateItemNotice?.item.id === itemId) {
       setDuplicateItemNotice(null);
     }
@@ -799,6 +1141,8 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
     setSubmitting(true);
 
     try {
+      const hasScannedLines =
+        usedBarcodeScanner || liveCartItems.some((line) => Boolean(line.scannedBarcode));
       const result = await executeMultiItemIssueSessionTransaction(restaurantId, {
         draftSessionId,
         departmentId: selectedDeptId,
@@ -811,11 +1155,17 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
         receivedByUid: effectiveReceiverUid,
         receivedByName: receivedByName.trim(),
         timezone,
+        issueSource: hasScannedLines ? 'BARCODE_SCANNER' : 'MANUAL',
         items: liveCartItems.map((line) => ({
           itemId: line.itemId,
           itemName: line.itemName,
           unit: line.unit,
           quantity: line.quantity,
+          ...(line.scannedBarcode ? { scannedBarcode: line.scannedBarcode } : {}),
+          ...(line.barcodeFormat ? { barcodeFormat: line.barcodeFormat } : {}),
+          ...(line.scannedCount ? { scannedCount: line.scannedCount } : {}),
+          ...(line.packageUnitLabel ? { packageUnitLabel: line.packageUnitLabel } : {}),
+          ...(line.conversionFactor ? { conversionFactor: line.conversionFactor } : {}),
         })),
         managerSignatureDataUrl:
           canPreSignAsManager && includeManagerSignature ? managerSignatureDataUrl : null,
@@ -1247,9 +1597,25 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
 
               {/* 2. Searchable Item Selector + Quantity + Add to Pending List */}
               <section className="p-4 sm:p-5 rounded-2xl bg-white border border-stone-200 shadow-2xs space-y-3.5">
-                <h3 className="text-xs font-extrabold text-[#0D2149] uppercase tracking-wider">
-                  2. Search &amp; Add Inventory Items
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-extrabold text-[#0D2149] uppercase tracking-wider">
+                    2. Search &amp; Add Inventory Items
+                  </h3>
+                  <button
+                    id="open-issue-barcode-scanner-btn"
+                    type="button"
+                    onClick={() => {
+                      unlockScannerAudio();
+                      primeCameraStreamFromUserGesture(true);
+                      setIssueScannerFeedback(null);
+                      setIsIssueScannerOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0D2149] hover:bg-[#153168] text-white text-[11px] font-bold shadow-2xs transition-colors"
+                  >
+                    <ScanBarcode className="w-3.5 h-3.5 text-[#FF5A1F]" />
+                    <span>Scan Item Barcode</span>
+                  </button>
+                </div>
 
                 <SearchableItemSelector
                   items={items}
@@ -1279,29 +1645,39 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
                       Issue Quantity {selectedItem ? `(${selectedItem.unit})` : ''} *
                     </label>
                     <div className="relative">
-                      <input
-                        id="issue-item-qty-input"
-                        type="number"
-                        inputMode="decimal"
-                        min={0.01}
-                        max={selectedItem ? selectedItem.currentStock : undefined}
-                        step="any"
-                        value={quantityInput}
-                        onChange={(e) => {
-                          hasUserInteractedRef.current = true;
-                          setQuantityInput(e.target.value);
-                          if (formError) setFormError(null);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            handleAddItemToSession();
-                          }
-                        }}
-                        placeholder="Enter qty"
-                        className="w-full min-h-[44px] sm:min-h-[40px] pl-3 pr-14 py-2 text-base sm:text-xs font-mono font-bold text-stone-900 border border-stone-300 rounded-xl focus:outline-none focus:border-[#FF5A1F]"
-                      />
+                      {(() => {
+                        const addInputMeta = getQuantityInputAttributes(
+                          selectedItem?.unit,
+                          selectedItem?.packageConversionFactor
+                        );
+                        return (
+                          <input
+                            id="issue-item-qty-input"
+                            type="number"
+                            inputMode={addInputMeta.inputMode}
+                            min={addInputMeta.min}
+                            max={selectedItem ? selectedItem.currentStock : undefined}
+                            step={addInputMeta.step}
+                            value={quantityInput}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              if (raw.trim().startsWith('-')) return;
+                              hasUserInteractedRef.current = true;
+                              setQuantityInput(raw);
+                              if (formError) setFormError(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                handleAddItemToSession();
+                              }
+                            }}
+                            placeholder="Enter qty"
+                            className="w-full min-h-[44px] sm:min-h-[40px] pl-3 pr-14 py-2 text-base sm:text-xs font-mono font-bold text-stone-900 border border-stone-300 rounded-xl focus:outline-none focus:border-[#FF5A1F]"
+                          />
+                        );
+                      })()}
                       {selectedItem && (
                         <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-bold text-stone-400">
                           {selectedItem.unit}
@@ -1433,6 +1809,14 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
                   <div className="divide-y divide-stone-100 lg:max-h-[calc(100dvh-280px)] lg:overflow-y-auto">
                     {liveCartItems.map((line, index) => {
                       const isInvalidQty = line.quantity <= 0 || line.quantity > line.availableStock;
+                      const meta = getIssueLineConversionMeta(line);
+                      const editUnitLabel = meta.hasMultiplier ? meta.packageUnitLabel : meta.baseUnit;
+                      const inputMeta = getQuantityInputAttributes(editUnitLabel, meta.conversionFactor);
+                      const packQty = meta.hasMultiplier
+                        ? typeof line.scannedCount === 'number' && line.scannedCount > 0
+                          ? roundQty(line.scannedCount)
+                          : roundQty(line.quantity / meta.conversionFactor)
+                        : line.quantity;
                       return (
                         <div
                           key={line.itemId}
@@ -1442,13 +1826,19 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
                           }`}
                         >
                           <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
                               <span className="w-6 h-6 rounded-lg bg-[#0D2149]/10 text-[#0D2149] font-mono font-bold text-[11px] inline-flex items-center justify-center shrink-0">
                                 {index + 1}
                               </span>
                               <span className="font-bold text-sm sm:text-xs text-stone-900 truncate">
                                 {line.itemName}
                               </span>
+                              {line.scannedBarcode && (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-mono font-semibold">
+                                  <ScanBarcode className="w-3 h-3" />
+                                  {line.scannedBarcode}
+                                </span>
+                              )}
                             </div>
                             <p className="text-[11px] text-stone-500 mt-1 pl-8">
                               Available:{' '}
@@ -1457,40 +1847,72 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
                               </span>{' '}
                               • WAC: {currencySymbol}
                               {line.rate.toFixed(2)}/{line.unit}
+                              {meta.hasCustomConversion && (
+                                <span className="ml-1.5 text-[#0D2149] font-semibold">
+                                  • 1 {meta.packageUnitLabel} = {formatQty(meta.conversionFactor)} {meta.baseUnit}
+                                </span>
+                              )}
                             </p>
+                            {meta.hasCustomConversion && line.quantity > 0 && (
+                              <p className="text-[11px] font-semibold text-[#0D2149] pl-8 mt-0.5">
+                                Final Issue: {formatQty(packQty)} {meta.packageUnitLabel} ={' '}
+                                <span className="font-mono font-bold">
+                                  {formatQty(line.quantity)} {line.unit}
+                                </span>
+                              </p>
+                            )}
                             {isInvalidQty && (
-                              <p className="text-[11px] font-semibold text-rose-600 pl-8 mt-1">
+                              <p className="text-[11px] font-semibold text-rose-600 pl-8 mt-1 flex items-center gap-1">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
                                 {line.quantity <= 0
                                   ? 'Enter a quantity greater than 0.'
-                                  : `Exceeds available stock (${formatQty(line.availableStock)} ${line.unit}).`}
+                                  : `Insufficient stock! Available: ${formatQty(line.availableStock)} ${line.unit}, requested: ${formatQty(line.quantity)} ${line.unit}.`}
                               </p>
                             )}
                           </div>
 
-                          <div className="flex items-center justify-between sm:justify-end gap-3 pl-8 sm:pl-0">
-                            <div className="flex items-center gap-1.5">
+                          <div className="flex items-center justify-between sm:justify-end gap-2.5 pl-8 sm:pl-0">
+                            <div className="flex items-center gap-1">
+                              <button
+                                id={`issue-cart-dec-${line.itemId}`}
+                                type="button"
+                                aria-label={`Decrease quantity for ${line.itemName}`}
+                                onClick={() => handleStepCartItemQuantity(line.itemId, -1)}
+                                className="w-9 h-9 sm:w-8 sm:h-8 rounded-lg border border-stone-300 bg-white hover:bg-stone-100 text-[#0D2149] flex items-center justify-center shrink-0 active:scale-95"
+                              >
+                                <Minus className="w-3.5 h-3.5" />
+                              </button>
                               <input
                                 id={`issue-cart-qty-${line.itemId}`}
                                 type="number"
-                                inputMode="decimal"
-                                min={0.01}
-                                max={line.availableStock}
-                                step="any"
+                                inputMode={inputMeta.inputMode}
+                                min={inputMeta.min}
+                                step={inputMeta.step}
                                 aria-label={`Quantity for ${line.itemName}`}
-                                value={line.quantity === 0 ? '' : line.quantity}
+                                value={getEditableQtyDraft(line)}
                                 onChange={(e) => handleEditCartItemQuantity(line.itemId, e.target.value)}
-                                className={`w-24 sm:w-20 min-h-[38px] sm:min-h-[34px] px-2.5 py-1 text-right font-mono font-bold rounded-lg border text-sm sm:text-xs ${
+                                onBlur={() => handleBlurCartItemQuantity(line.itemId)}
+                                className={`w-20 sm:w-16 min-h-[36px] sm:min-h-[32px] px-2 py-1 text-center font-mono font-bold rounded-lg border text-sm sm:text-xs ${
                                   isInvalidQty
                                     ? 'border-rose-400 bg-white text-rose-700'
                                     : 'border-stone-300 bg-white text-stone-900'
                                 }`}
                               />
-                              <span className="text-[11px] font-bold text-stone-500 w-10">
-                                {line.unit}
+                              <button
+                                id={`issue-cart-inc-${line.itemId}`}
+                                type="button"
+                                aria-label={`Increase quantity for ${line.itemName}`}
+                                onClick={() => handleStepCartItemQuantity(line.itemId, 1)}
+                                className="w-9 h-9 sm:w-8 sm:h-8 rounded-lg border border-stone-300 bg-white hover:bg-stone-100 text-[#0D2149] flex items-center justify-center shrink-0 active:scale-95"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                              </button>
+                              <span className="text-[11px] font-bold text-stone-500 min-w-[34px] pl-0.5">
+                                {editUnitLabel}
                               </span>
                             </div>
 
-                            <div className="text-right min-w-[82px] font-mono font-bold text-sm sm:text-xs text-stone-900">
+                            <div className="text-right min-w-[76px] font-mono font-bold text-sm sm:text-xs text-stone-900">
                               {currencySymbol}
                               {line.value.toFixed(2)}
                             </div>
@@ -1597,6 +2019,300 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
           </div>
         </div>
       </footer>
+
+      {/* Mobile Camera & Handheld Barcode Scanner for Department Issue */}
+      <MobileBarcodeScannerModal
+        isOpen={isIssueScannerOpen}
+        title="Scan Item to Issue"
+        subtitle={`Target Kitchen Department: ${
+          departments.find((d) => d.id === selectedDeptId)?.name || 'Select Department'
+        }`}
+        allowContinuousMode
+        defaultContinuousMode={false}
+        continuousMode={issueScanMode === 'MULTI'}
+        onContinuousModeChange={(next) => {
+          setIssueScanMode(next ? 'MULTI' : 'ONE_TIME');
+          setIssueScannerFeedback(null);
+        }}
+        onScanNextItem={() => {
+          setIssueScannerFeedback(null);
+        }}
+        feedback={issueScannerFeedback}
+        onClearFeedback={() => setIssueScannerFeedback(null)}
+        pendingCountLabel={
+          totalItems > 0
+            ? `${totalItems} ${totalItems === 1 ? 'item' : 'items'} • ${currencySymbol}${totalValue.toFixed(2)}`
+            : 'No items scanned yet'
+        }
+        onDoneReview={() => setIsIssueScannerOpen(false)}
+        onClose={() => setIsIssueScannerOpen(false)}
+        onDetected={handleIssueScanDetected}
+        detailsSlot={({ resumeCamera, isCameraPaused, isContinuousMode }) => {
+          const activeScannedLine = lastScannedItemId
+            ? liveCartItems.find((l) => l.itemId === lastScannedItemId) || null
+            : null;
+          const otherQueuedLines = activeScannedLine
+            ? liveCartItems.filter((l) => l.itemId !== activeScannedLine.itemId)
+            : liveCartItems;
+
+          return (
+            <div className="space-y-3">
+              {/* Scanned Item Details Card with manual numeric quantity & +/- controls */}
+              {activeScannedLine && (() => {
+                const meta = getIssueLineConversionMeta(activeScannedLine);
+                const editUnitLabel = meta.hasMultiplier ? meta.packageUnitLabel : meta.baseUnit;
+                const inputMeta = getQuantityInputAttributes(editUnitLabel, meta.conversionFactor);
+                const packQty = meta.hasMultiplier
+                  ? typeof activeScannedLine.scannedCount === 'number' &&
+                    activeScannedLine.scannedCount > 0
+                    ? roundQty(activeScannedLine.scannedCount)
+                    : roundQty(activeScannedLine.quantity / meta.conversionFactor)
+                  : activeScannedLine.quantity;
+                const isOverStock = activeScannedLine.quantity > activeScannedLine.availableStock;
+                const isZeroOrEmpty = activeScannedLine.quantity <= 0;
+                const hasError = isOverStock || isZeroOrEmpty;
+
+                return (
+                  <div
+                    id="scanner-active-item-card"
+                    className={`rounded-xl border p-3.5 space-y-3 ${
+                      hasError
+                        ? 'bg-rose-50/70 border-rose-300'
+                        : 'bg-[#0D2149]/[0.03] border-[#0D2149]/20'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-[#FF5A1F]">
+                          <ScanBarcode className="w-3 h-3" />
+                          <span>Scanned Item Details</span>
+                        </span>
+                        <h4 className="text-sm font-extrabold text-[#0D2149] truncate mt-0.5">
+                          {activeScannedLine.itemName}
+                        </h4>
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-stone-600 mt-0.5">
+                          {activeScannedLine.scannedBarcode && (
+                            <span className="font-mono font-semibold text-stone-700">
+                              Barcode: {activeScannedLine.scannedBarcode}
+                            </span>
+                          )}
+                          <span>
+                            Package / Unit:{' '}
+                            <strong className="text-stone-800">
+                              {meta.hasCustomConversion
+                                ? `1 ${meta.packageUnitLabel} = ${formatQty(meta.conversionFactor)} ${meta.baseUnit}`
+                                : activeScannedLine.unit}
+                            </strong>
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        id="scanner-active-item-remove-btn"
+                        type="button"
+                        aria-label={`Remove ${activeScannedLine.itemName}`}
+                        onClick={() => handleRemoveCartItem(activeScannedLine.itemId)}
+                        className="p-2 rounded-lg text-stone-400 hover:text-rose-600 hover:bg-rose-100/70 transition-colors shrink-0"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    {/* Editable Quantity Row */}
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center bg-white rounded-xl border border-stone-200 p-2.5">
+                      <div className="sm:col-span-7">
+                        <label
+                          htmlFor={`scanner-qty-input-${activeScannedLine.itemId}`}
+                          className="block text-[10px] font-bold uppercase tracking-wider text-stone-500 mb-1"
+                        >
+                          Quantity ({editUnitLabel})
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            id="scanner-active-qty-dec-btn"
+                            type="button"
+                            aria-label={`Decrease quantity for ${activeScannedLine.itemName}`}
+                            onClick={() => handleStepCartItemQuantity(activeScannedLine.itemId, -1)}
+                            className="w-11 h-11 rounded-xl border border-stone-300 bg-stone-50 hover:bg-stone-100 text-[#0D2149] flex items-center justify-center shrink-0 active:scale-95"
+                          >
+                            <Minus className="w-4 h-4" />
+                          </button>
+                          <input
+                            id={`scanner-qty-input-${activeScannedLine.itemId}`}
+                            type="number"
+                            inputMode={inputMeta.inputMode}
+                            min={inputMeta.min}
+                            step={inputMeta.step}
+                            value={getEditableQtyDraft(activeScannedLine)}
+                            onChange={(e) =>
+                              handleEditCartItemQuantity(activeScannedLine.itemId, e.target.value)
+                            }
+                            onBlur={() => handleBlurCartItemQuantity(activeScannedLine.itemId)}
+                            placeholder="0"
+                            className={`flex-1 min-w-0 h-11 px-3 text-center text-base font-mono font-extrabold rounded-xl border focus:outline-none focus:ring-2 ${
+                              hasError
+                                ? 'border-rose-400 text-rose-700 focus:ring-rose-200'
+                                : 'border-[#0D2149]/30 text-[#0D2149] focus:ring-[#FF5A1F]/25 focus:border-[#FF5A1F]'
+                            }`}
+                          />
+                          <button
+                            id="scanner-active-qty-inc-btn"
+                            type="button"
+                            aria-label={`Increase quantity for ${activeScannedLine.itemName}`}
+                            onClick={() => handleStepCartItemQuantity(activeScannedLine.itemId, 1)}
+                            className="w-11 h-11 rounded-xl border border-stone-300 bg-stone-50 hover:bg-stone-100 text-[#0D2149] flex items-center justify-center shrink-0 active:scale-95"
+                          >
+                            <Plus className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="sm:col-span-5 flex sm:flex-col justify-between gap-1 text-xs sm:text-right border-t sm:border-t-0 sm:border-l border-stone-100 pt-2 sm:pt-0 sm:pl-3">
+                        <div>
+                          <span className="block text-[10px] font-bold uppercase tracking-wider text-stone-400">
+                            Available Stock
+                          </span>
+                          <span className="font-mono font-bold text-stone-800">
+                            {formatQty(activeScannedLine.availableStock)} {activeScannedLine.unit}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] font-bold uppercase tracking-wider text-stone-400">
+                            Final Issue Qty
+                          </span>
+                          <span
+                            id="scanner-active-final-qty"
+                            className={`font-mono font-extrabold text-sm ${
+                              hasError ? 'text-rose-600' : 'text-emerald-700'
+                            }`}
+                          >
+                            {formatQty(activeScannedLine.quantity)} {activeScannedLine.unit}
+                          </span>
+                          {meta.hasCustomConversion && activeScannedLine.quantity > 0 && (
+                            <span className="block text-[10px] font-semibold text-stone-500">
+                              ({formatQty(packQty)} {meta.packageUnitLabel})
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {hasError && (
+                      <div
+                        id="scanner-insufficient-stock-warning"
+                        className="flex items-start gap-2 px-3 py-2 rounded-lg bg-rose-100 border border-rose-200 text-rose-800 text-[11px] font-semibold"
+                      >
+                        <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <span>
+                          {isZeroOrEmpty
+                            ? 'Enter a valid quantity greater than 0.'
+                            : `Insufficient stock! Available: ${formatQty(activeScannedLine.availableStock)} ${activeScannedLine.unit}, Final Issue: ${formatQty(activeScannedLine.quantity)} ${activeScannedLine.unit}.`}
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Action Row: Scan Next Item button */}
+                    {isCameraPaused && (
+                      <button
+                        id="scanner-card-scan-next-btn"
+                        type="button"
+                        onClick={resumeCamera}
+                        className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#0D2149] hover:bg-[#153168] text-white text-xs font-bold shadow-xs transition-colors"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current text-[#FF5A1F]" />
+                        <span>{isContinuousMode ? 'Resume Continuous Scan' : 'Scan Next Item'}</span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Compact Pending Issue List inside scanner so user can edit or remove any item without rescanning */}
+              {otherQueuedLines.length > 0 && (
+                <div
+                  id="scanner-pending-list"
+                  className="rounded-xl border border-stone-200 bg-white overflow-hidden"
+                >
+                  <div className="px-3 py-2 bg-stone-50 border-b border-stone-200 flex items-center justify-between text-[11px]">
+                    <span className="font-bold text-[#0D2149] uppercase tracking-wider">
+                      Pending Issue List ({totalItems})
+                    </span>
+                    <span className="font-mono font-bold text-stone-600">
+                      Total: {currencySymbol}
+                      {totalValue.toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="divide-y divide-stone-100 max-h-48 overflow-y-auto">
+                    {otherQueuedLines.map((line) => {
+                      const meta = getIssueLineConversionMeta(line);
+                      const editUnitLabel = meta.hasMultiplier ? meta.packageUnitLabel : meta.baseUnit;
+                      const inputMeta = getQuantityInputAttributes(editUnitLabel, meta.conversionFactor);
+                      const isInvalid = line.quantity <= 0 || line.quantity > line.availableStock;
+                      return (
+                        <div
+                          key={line.itemId}
+                          className={`px-3 py-2 flex items-center justify-between gap-2 text-xs ${
+                            isInvalid ? 'bg-rose-50/70' : ''
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="font-bold text-stone-900 truncate">{line.itemName}</p>
+                            <p className="text-[10px] text-stone-500 truncate">
+                              Avail: {formatQty(line.availableStock)} {line.unit} • Issue:{' '}
+                              <span className={isInvalid ? 'text-rose-600 font-bold' : 'text-emerald-700 font-bold'}>
+                                {formatQty(line.quantity)} {line.unit}
+                              </span>
+                              {line.scannedBarcode ? ` • ${line.scannedBarcode}` : ''}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              aria-label={`Decrease quantity for ${line.itemName}`}
+                              onClick={() => handleStepCartItemQuantity(line.itemId, -1)}
+                              className="w-7 h-7 rounded-lg border border-stone-300 bg-white hover:bg-stone-100 text-[#0D2149] flex items-center justify-center"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <input
+                              type="number"
+                              inputMode={inputMeta.inputMode}
+                              min={inputMeta.min}
+                              step={inputMeta.step}
+                              aria-label={`Quantity for ${line.itemName}`}
+                              value={getEditableQtyDraft(line)}
+                              onChange={(e) => handleEditCartItemQuantity(line.itemId, e.target.value)}
+                              onBlur={() => handleBlurCartItemQuantity(line.itemId)}
+                              className={`w-14 h-7 px-1 text-center font-mono font-bold rounded-lg border text-xs ${
+                                isInvalid ? 'border-rose-400 text-rose-700' : 'border-stone-300 text-stone-900'
+                              }`}
+                            />
+                            <button
+                              type="button"
+                              aria-label={`Increase quantity for ${line.itemName}`}
+                              onClick={() => handleStepCartItemQuantity(line.itemId, 1)}
+                              className="w-7 h-7 rounded-lg border border-stone-300 bg-white hover:bg-stone-100 text-[#0D2149] flex items-center justify-center"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${line.itemName}`}
+                              onClick={() => handleRemoveCartItem(line.itemId)}
+                              className="p-1.5 rounded-lg text-stone-400 hover:text-rose-600 hover:bg-rose-50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        }}
+      />
     </div>
   );
 

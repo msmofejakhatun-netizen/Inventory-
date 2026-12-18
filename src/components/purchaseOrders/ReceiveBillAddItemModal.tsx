@@ -141,10 +141,25 @@ export const ReceiveBillAddItemModal: React.FC<ReceiveBillAddItemModalProps> = (
           it.name.toLowerCase().includes(q) ||
           (it.category || '').toLowerCase().includes(q) ||
           (it.unit || '').toLowerCase().includes(q) ||
-          (it.primaryVendorName || '').toLowerCase().includes(q)
+          (it.primaryVendorName || '').toLowerCase().includes(q) ||
+          (it.barcode || '').toLowerCase().includes(q) ||
+          (it.internalItemCode || '').toLowerCase().includes(q)
         );
       })
       .sort((a, b) => {
+        const aExact =
+          q &&
+          ((a.barcode || '').toLowerCase() === q ||
+            (a.internalItemCode || '').toLowerCase() === q)
+            ? 0
+            : 1;
+        const bExact =
+          q &&
+          ((b.barcode || '').toLowerCase() === q ||
+            (b.internalItemCode || '').toLowerCase() === q)
+            ? 0
+            : 1;
+        if (aExact !== bExact) return aExact - bExact;
         const aSame = poVendorId && a.primaryVendorId === poVendorId ? 0 : 1;
         const bSame = poVendorId && b.primaryVendorId === poVendorId ? 0 : 1;
         if (aSame !== bSame) return aSame - bSame;
@@ -454,6 +469,11 @@ export const ReceiveBillAddItemModal: React.FC<ReceiveBillAddItemModalProps> = (
                               {wasRemoved && (
                                 <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
                                   Removed from PO (can restore)
+                                </span>
+                              )}
+                              {it.barcode && (
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-stone-100 text-stone-600 border border-stone-200">
+                                  {it.barcode}
                                 </span>
                               )}
                             </div>

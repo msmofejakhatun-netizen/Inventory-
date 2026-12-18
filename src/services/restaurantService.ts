@@ -83,6 +83,11 @@ import {
   NotificationItem,
   AuditLog,
   Subscription,
+  BarcodeFormat,
+  BarcodeRegistryEntry,
+  ScanHistoryRecord,
+  ScanTransactionStatus,
+  ScanTransactionType,
 } from '../types';
 import {
   planUpdatedPoItemsAfterVerification,
@@ -91,10 +96,20 @@ import {
 import {
   canCallerAssignRole,
   canCallerManageMember,
+  canRegisterItemBarcode,
+  canReplaceExistingBarcode,
   isMembershipActiveForAccess,
   normalizeMembershipStatus,
   VALID_USER_ROLES,
 } from '../utils/rbac';
+import {
+  buildBarcodeRegistryKey,
+  computeConvertedStockQuantity,
+  detectBarcodeFormat,
+  generateInternalItemCode,
+  normalizeBarcodeValue,
+  validateBarcodeByFormat,
+} from '../utils/barcodeUtils';
 import {
   buildEmailLookupId,
   buildPhoneLookupId,
@@ -305,6 +320,11 @@ export interface PurchaseTransactionLineInput extends PurchaseItemRow {
     minimumStock?: number;
     maximumStock?: number;
     targetStockDays?: number;
+    barcode?: string;
+    barcodeFormat?: BarcodeFormat;
+    internalItemCode?: string;
+    packageUnitLabel?: string;
+    packageConversionFactor?: number;
   };
 }
 
@@ -466,6 +486,11 @@ export async function executePurchaseTransaction(
       effectiveUnitCost: calc.effectiveUnitCost,
       stockTreatment,
       ...(isCustomItem ? { isCustomItem: true } : {}),
+      ...(itemRow.scannedBarcode ? { scannedBarcode: normalizeBarcodeValue(itemRow.scannedBarcode) } : {}),
+      ...(itemRow.barcodeFormat ? { barcodeFormat: itemRow.barcodeFormat } : {}),
+      ...(itemRow.scannedPackCount !== undefined ? { scannedPackCount: Number(itemRow.scannedPackCount) } : {}),
+      ...(itemRow.packageUnitLabel ? { packageUnitLabel: itemRow.packageUnitLabel } : {}),
+      ...(itemRow.packageConversionFactor !== undefined ? { packageConversionFactor: Number(itemRow.packageConversionFactor) } : {}),
       previousRate: stockTreatment === 'BILL_RECORD_ONLY' ? 0 : Number(itemRow.previousRate) || 0,
       priceHikeAbsolute: stockTreatment === 'BILL_RECORD_ONLY' ? 0 : Number(itemRow.priceHikeAbsolute) || 0,
       priceHikePercent: stockTreatment === 'BILL_RECORD_ONLY' ? 0 : Number(itemRow.priceHikePercent) || 0,
@@ -515,8 +540,59 @@ export async function executePurchaseTransaction(
       const vendorData = vendorSnap.data() as Vendor;
 
       const existingItemSnaps = new Map<string, { ref: ReturnType<typeof getTenantDoc>; data: Item }>();
+      const barcodeLockRefsToClaim = new Map<
+        string,
+        {
+          barcodeRef: ReturnType<typeof getTenantDoc>;
+          barcodeKey: string;
+          barcode: string;
+          format: BarcodeFormat;
+          itemId: string;
+          itemName: string;
+          packageUnitLabel: string;
+          conversionFactor: number;
+        }
+      >();
+
       for (const entry of normalizedRowsWithMeta) {
-        const { cleanRow, shouldCreateInventoryItem } = entry;
+        const { cleanRow, shouldCreateInventoryItem, newItemRef, newItemMeta } = entry;
+        if (shouldCreateInventoryItem && newItemRef && newItemMeta?.barcode) {
+          const normalizedCode = normalizeBarcodeValue(newItemMeta.barcode);
+          if (normalizedCode) {
+            const fmt = newItemMeta.barcodeFormat || detectBarcodeFormat(normalizedCode);
+            const validation = validateBarcodeByFormat(normalizedCode, fmt);
+            if (!validation.valid) {
+              throw new Error(validation.error || `Invalid barcode for "${cleanRow.itemName}".`);
+            }
+            const bKey = buildBarcodeRegistryKey(normalizedCode);
+            if (barcodeLockRefsToClaim.has(bKey)) {
+              throw new Error(`Duplicate barcode "${normalizedCode}" used across multiple new items in the same bill.`);
+            }
+            const bRef = getTenantDoc(restaurantId, 'barcodes', bKey);
+            const bSnap = await transaction.get(bRef);
+            if (bSnap.exists()) {
+              const conflict = bSnap.data() as BarcodeRegistryEntry;
+              throw new Error(
+                `Barcode "${normalizedCode}" is already assigned to "${conflict.itemName}" in this store.`
+              );
+            }
+            const convFactor =
+              Number(newItemMeta.packageConversionFactor) > 0
+                ? Number(newItemMeta.packageConversionFactor)
+                : 1;
+            barcodeLockRefsToClaim.set(bKey, {
+              barcodeRef: bRef,
+              barcodeKey: bKey,
+              barcode: normalizedCode,
+              format: fmt,
+              itemId: newItemRef.id,
+              itemName: cleanRow.itemName,
+              packageUnitLabel: (newItemMeta.packageUnitLabel || '').trim() || cleanRow.unit,
+              conversionFactor: convFactor,
+            });
+          }
+        }
+
         if (cleanRow.stockTreatment !== 'ADD_TO_INVENTORY' || shouldCreateInventoryItem) {
           continue;
         }
@@ -551,6 +627,16 @@ export async function executePurchaseTransaction(
           const maxStock = Math.max(0, Number(newItemMeta?.maximumStock) || 0);
           const targetDays = Math.max(1, Number(newItemMeta?.targetStockDays) || 5);
           const effectiveUnitCost = Number(cleanRow.effectiveUnitCost ?? cleanRow.rate);
+          const trimmedBarcode = normalizeBarcodeValue(newItemMeta?.barcode || '');
+          const barcodeFmt = trimmedBarcode
+            ? newItemMeta?.barcodeFormat || detectBarcodeFormat(trimmedBarcode)
+            : undefined;
+          const packFactor =
+            Number(newItemMeta?.packageConversionFactor) > 0
+              ? Number(newItemMeta?.packageConversionFactor)
+              : 1;
+          const packUnit = (newItemMeta?.packageUnitLabel || '').trim() || cleanRow.unit;
+
           const createdItem: Item = {
             id: newItemRef.id,
             name: cleanRow.itemName,
@@ -569,12 +655,49 @@ export async function executePurchaseTransaction(
             targetStockDays: targetDays,
             taxPercent: cleanRow.gstEnabled ? Number(cleanRow.gstPercent) || 0 : 0,
             reorderLevel: minStock,
+            ...(trimmedBarcode
+              ? {
+                  barcode: trimmedBarcode,
+                  barcodeFormat: barcodeFmt,
+                  internalItemCode:
+                    newItemMeta?.internalItemCode ||
+                    generateInternalItemCode(cleanRow.itemName),
+                  packageUnitLabel: packUnit,
+                  packageConversionFactor: packFactor,
+                  barcodeAssignedAt: now,
+                  barcodeAssignedByUid: purchaseData.recordedByUid,
+                  barcodeAssignedByName: purchaseData.recordedByName,
+                }
+              : {}),
             status: 'active',
             restaurantId,
             updatedAt: now,
           };
           transaction.set(newItemRef, createdItem);
           createdInventoryAuditNames.push(`${createdItem.name} (${createdItem.unit})`);
+
+          if (trimmedBarcode && barcodeFmt) {
+            const bKey = buildBarcodeRegistryKey(trimmedBarcode);
+            const lockMeta = barcodeLockRefsToClaim.get(bKey);
+            if (lockMeta) {
+              const lockDoc: BarcodeRegistryEntry = {
+                key: bKey,
+                barcode: trimmedBarcode,
+                format: barcodeFmt,
+                itemId: newItemRef.id,
+                itemName: cleanRow.itemName,
+                packageUnitLabel: packUnit,
+                conversionFactor: packFactor,
+                isPrimary: true,
+                restaurantId,
+                assignedByUid: purchaseData.recordedByUid,
+                assignedByName: purchaseData.recordedByName,
+                createdAt: now,
+                updatedAt: now,
+              };
+              transaction.set(lockMeta.barcodeRef, lockDoc);
+            }
+          }
 
           const txnRef = doc(getTenantCol(restaurantId, 'stockTransactions'));
           const txnData: StockTransaction = {
@@ -596,6 +719,41 @@ export async function executePurchaseTransaction(
             createdAt: now,
           };
           transaction.set(txnRef, txnData);
+
+          if (cleanRow.scannedBarcode || trimmedBarcode) {
+            const scanRef = doc(getTenantCol(restaurantId, 'scanHistory'));
+            const scanRecord: ScanHistoryRecord = {
+              id: scanRef.id,
+              restaurantId,
+              itemId: newItemRef.id,
+              itemName: cleanRow.itemName,
+              barcode: cleanRow.scannedBarcode || trimmedBarcode,
+              barcodeFormat:
+                cleanRow.barcodeFormat ||
+                barcodeFmt ||
+                detectBarcodeFormat(cleanRow.scannedBarcode || trimmedBarcode),
+              scannedQuantity:
+                Number(cleanRow.scannedPackCount) > 0
+                  ? Number(cleanRow.scannedPackCount)
+                  : cleanRow.quantity,
+              packageUnitLabel: cleanRow.packageUnitLabel || packUnit,
+              conversionFactor:
+                Number(cleanRow.packageConversionFactor) > 0
+                  ? Number(cleanRow.packageConversionFactor)
+                  : packFactor,
+              convertedStockQuantity: cleanRow.quantity,
+              stockUnit: cleanRow.unit,
+              transactionType: 'STOCK_IN',
+              transactionStatus: 'SUCCESS',
+              referenceId: purchaseId,
+              referenceNumber: purchaseData.billNumber,
+              scannedByUid: purchaseData.recordedByUid,
+              scannedByName: purchaseData.recordedByName,
+              notes: `Purchase Inward Bill #${purchaseData.billNumber} (New Item Registered)`,
+              createdAt: now,
+            };
+            transaction.set(scanRef, scanRecord);
+          }
           continue;
         }
 
@@ -652,6 +810,38 @@ export async function executePurchaseTransaction(
           createdAt: now,
         };
         transaction.set(txnRef, txnData);
+
+        if (cleanRow.scannedBarcode) {
+          const scanRef = doc(getTenantCol(restaurantId, 'scanHistory'));
+          const scanRecord: ScanHistoryRecord = {
+            id: scanRef.id,
+            restaurantId,
+            itemId: cleanRow.itemId,
+            itemName: cleanRow.itemName,
+            barcode: cleanRow.scannedBarcode,
+            barcodeFormat: cleanRow.barcodeFormat || detectBarcodeFormat(cleanRow.scannedBarcode),
+            scannedQuantity:
+              Number(cleanRow.scannedPackCount) > 0
+                ? Number(cleanRow.scannedPackCount)
+                : cleanRow.quantity,
+            packageUnitLabel: cleanRow.packageUnitLabel || cleanRow.unit,
+            conversionFactor:
+              Number(cleanRow.packageConversionFactor) > 0
+                ? Number(cleanRow.packageConversionFactor)
+                : 1,
+            convertedStockQuantity: cleanRow.quantity,
+            stockUnit: cleanRow.unit,
+            transactionType: 'STOCK_IN',
+            transactionStatus: 'SUCCESS',
+            referenceId: purchaseId,
+            referenceNumber: purchaseData.billNumber,
+            scannedByUid: purchaseData.recordedByUid,
+            scannedByName: purchaseData.recordedByName,
+            notes: `Purchase Inward Bill #${purchaseData.billNumber}`,
+            createdAt: now,
+          };
+          transaction.set(scanRef, scanRecord);
+        }
 
         if (hikePct >= priceHikeThresholdPercent && prevRate > 0) {
           const notifRef = doc(getTenantCol(restaurantId, 'notifications'));
@@ -887,6 +1077,11 @@ export interface MultiItemIssueSessionLineInput {
   itemName: string;
   unit: string;
   quantity: number;
+  scannedBarcode?: string;
+  barcodeFormat?: BarcodeFormat;
+  scannedCount?: number;
+  packageUnitLabel?: string;
+  conversionFactor?: number;
 }
 
 export interface MultiItemIssueSessionInput {
@@ -903,6 +1098,7 @@ export interface MultiItemIssueSessionInput {
   items: MultiItemIssueSessionLineInput[];
   managerSignatureDataUrl?: string | null;
   draftSessionId?: string;
+  issueSource?: 'MANUAL' | 'BARCODE_SCANNER';
 }
 
 export interface MultiItemIssueSessionResult {
@@ -1066,6 +1262,13 @@ export async function executeMultiItemIssueSessionTransaction(
         previousStock: number;
         newStock: number;
         issueRef: ReturnType<typeof doc>;
+        scanMeta?: {
+          barcode: string;
+          barcodeFormat: BarcodeFormat;
+          scannedCount: number;
+          packageUnitLabel: string;
+          conversionFactor: number;
+        };
       }> = [];
 
       let sessionTotalValue = 0;
@@ -1086,6 +1289,11 @@ export async function executeMultiItemIssueSessionTransaction(
 
         const previousStock = getAuthoritativeAvailableStock(liveItem);
         const qty = Number(Number(line.quantity).toFixed(2));
+        if (!Number.isFinite(qty) || qty <= 0) {
+          throw new IssueSessionValidationError(
+            `Quantity for ${liveItem.name} must be greater than 0.`
+          );
+        }
 
         if (qty > previousStock) {
           throw new IssueSessionValidationError(
@@ -1099,6 +1307,13 @@ export async function executeMultiItemIssueSessionTransaction(
         const newStock = Number((previousStock - qty).toFixed(2));
         sessionTotalValue = Number((sessionTotalValue + value).toFixed(2));
 
+        const resolvedConv =
+          Number(line.conversionFactor) > 0 ? Number(line.conversionFactor) : 1;
+        const resolvedScannedCount =
+          Number(line.scannedCount) > 0
+            ? Number(Number(line.scannedCount).toFixed(2))
+            : Number((qty / resolvedConv).toFixed(2));
+
         preparedLines.push({
           itemRef: itemRefs[idx],
           liveItem,
@@ -1108,6 +1323,18 @@ export async function executeMultiItemIssueSessionTransaction(
           previousStock,
           newStock,
           issueRef: doc(getTenantCol(restaurantId, 'issues')),
+          ...(line.scannedBarcode
+            ? {
+                scanMeta: {
+                  barcode: normalizeBarcodeValue(line.scannedBarcode),
+                  barcodeFormat:
+                    line.barcodeFormat || detectBarcodeFormat(line.scannedBarcode),
+                  scannedCount: resolvedScannedCount > 0 ? resolvedScannedCount : qty,
+                  packageUnitLabel: line.packageUnitLabel || liveItem.unit,
+                  conversionFactor: resolvedConv,
+                },
+              }
+            : {}),
         });
       }
 
@@ -1194,7 +1421,45 @@ export async function executeMultiItemIssueSessionTransaction(
           rate: entry.rate,
           value: entry.value,
           issueRecordId: entry.issueRef.id,
+          ...(entry.scanMeta
+            ? {
+                scannedBarcode: entry.scanMeta.barcode,
+                barcodeFormat: entry.scanMeta.barcodeFormat,
+                scannedCount: entry.scanMeta.scannedCount,
+                packageUnitLabel: entry.scanMeta.packageUnitLabel,
+                conversionFactor: entry.scanMeta.conversionFactor,
+              }
+            : {}),
         });
+
+        if (entry.scanMeta) {
+          const scanRef = doc(getTenantCol(restaurantId, 'scanHistory'));
+          const scanRecord: ScanHistoryRecord = {
+            id: scanRef.id,
+            restaurantId,
+            itemId: entry.liveItem.id,
+            itemName: entry.liveItem.name,
+            barcode: entry.scanMeta.barcode,
+            barcodeFormat: entry.scanMeta.barcodeFormat,
+            scannedQuantity: entry.scanMeta.scannedCount,
+            packageUnitLabel: entry.scanMeta.packageUnitLabel,
+            conversionFactor: entry.scanMeta.conversionFactor,
+            convertedStockQuantity: entry.qty,
+            stockUnit: entry.liveItem.unit,
+            transactionType: 'DEPT_ISSUE',
+            transactionStatus: 'SUCCESS',
+            departmentId: input.departmentId,
+            departmentName: input.departmentName,
+            referenceId: sessionId,
+            referenceNumber: issueNumber,
+            scannedByUid: input.issuedByUid,
+            scannedByName: input.issuedByName,
+            ...(input.issuedByRole ? { scannedByRole: input.issuedByRole } : {}),
+            notes: `Department Issue ${issueNumber} to ${input.departmentName} (Received by ${receivedByName})`,
+            createdAt: now,
+          };
+          transaction.set(scanRef, scanRecord);
+        }
       }
 
       const sessionDoc: import('../types').IssueSession = {
@@ -1218,6 +1483,7 @@ export async function executeMultiItemIssueSessionTransaction(
         totalValue: sessionTotalValue,
         managerSignature: initialManagerSignature,
         receiverSignature: { status: 'PENDING' },
+        ...(input.issueSource ? { issueSource: input.issueSource } : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -6154,5 +6420,555 @@ export async function executeItemMasterRateUpdateTransaction(
     handleFirestoreError(err, OperationType.WRITE, `restaurants/${restaurantId}/items/${input.itemId}`);
   }
 }
+
+// ============================================================================
+// BARCODE & QR CODE MANAGEMENT, PACKAGING UNITS & SCAN HISTORY
+// ============================================================================
+
+export interface AssignItemBarcodeInput {
+  itemId: string;
+  barcode: string;
+  format: BarcodeFormat;
+  internalItemCode?: string;
+  packageUnitLabel?: string;
+  packageConversionFactor?: number;
+  actorUid: string;
+  actorName: string;
+  actorRole?: UserRole;
+  actorPermissions?: CustomPermissionsMap | null;
+}
+
+export interface AssignItemBarcodeResult {
+  itemId: string;
+  itemName: string;
+  barcode: string;
+  format: BarcodeFormat;
+  internalItemCode: string;
+  packageUnitLabel: string;
+  packageConversionFactor: number;
+  wasReplacement: boolean;
+}
+
+/**
+ * Atomically assigns or replaces an inventory item's Barcode / QR Code + Packaging Conversion.
+ * - Enforces RBAC: STOREKEEPER can assign an unassigned barcode; only OWNER/MANAGER (or manage_inventory) can replace an existing barcode.
+ * - Enforces strict 1:1 barcode-to-item uniqueness inside `restaurants/{restaurantId}/barcodes/{key}`.
+ * - Writes ScanHistory + AuditLog atomically.
+ */
+export async function assignItemBarcodeTransaction(
+  restaurantId: string,
+  input: AssignItemBarcodeInput
+): Promise<AssignItemBarcodeResult> {
+  if (!restaurantId || !input.itemId) {
+    throw new Error('Restaurant and inventory item are required.');
+  }
+
+  const normalizedBarcode = normalizeBarcodeValue(input.barcode);
+  const validation = validateBarcodeByFormat(normalizedBarcode, input.format);
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Invalid barcode value.');
+  }
+
+  if (!canRegisterItemBarcode(input.actorRole, input.actorPermissions)) {
+    throw new Error('Permission denied: You are not authorized to assign barcodes.');
+  }
+
+  const conversionFactor = Number(input.packageConversionFactor ?? 1);
+  if (!Number.isFinite(conversionFactor) || conversionFactor <= 0) {
+    throw new Error('Package conversion value must be greater than 0.');
+  }
+  const cleanConversionFactor = Number(conversionFactor.toFixed(4));
+
+  const newBarcodeKey = buildBarcodeRegistryKey(normalizedBarcode);
+  const itemRef = getTenantDoc(restaurantId, 'items', input.itemId);
+  const newLockRef = getTenantDoc(restaurantId, 'barcodes', newBarcodeKey);
+  const now = new Date().toISOString();
+
+  class BarcodeValidationError extends Error {
+    constructor(msg: string) {
+      super(msg);
+      this.name = 'BarcodeValidationError';
+    }
+  }
+
+  let committedResult: AssignItemBarcodeResult | null = null;
+
+  try {
+    await runTransaction(db, async (transaction) => {
+      // 1. READ PHASE
+      const itemSnap = await transaction.get(itemRef);
+      if (!itemSnap.exists()) {
+        throw new BarcodeValidationError('Inventory item not found.');
+      }
+      const liveItem = { ...(itemSnap.data() as Item), id: itemSnap.id };
+      if (liveItem.restaurantId && liveItem.restaurantId !== restaurantId) {
+        throw new BarcodeValidationError('Cross-restaurant inventory access is not allowed.');
+      }
+
+      const previousBarcode = normalizeBarcodeValue(liveItem.barcode || '');
+      const previousKey = previousBarcode ? buildBarcodeRegistryKey(previousBarcode) : '';
+      const isReplacingExistingBarcode =
+        Boolean(previousBarcode) && previousKey !== newBarcodeKey;
+
+      if (
+        isReplacingExistingBarcode &&
+        !canReplaceExistingBarcode(input.actorRole, input.actorPermissions)
+      ) {
+        throw new BarcodeValidationError(
+          'Permission denied: Only Owner or Manager can edit or replace an already-assigned barcode.'
+        );
+      }
+
+      const newLockSnap = await transaction.get(newLockRef);
+      if (newLockSnap.exists()) {
+        const existingLock = newLockSnap.data() as BarcodeRegistryEntry;
+        if (existingLock.itemId !== input.itemId) {
+          throw new BarcodeValidationError(
+            `Barcode "${normalizedBarcode}" is already assigned to "${existingLock.itemName}". Duplicate barcodes across items are not allowed.`
+          );
+        }
+      }
+
+      let oldLockRefToDelete: ReturnType<typeof getTenantDoc> | null = null;
+      if (isReplacingExistingBarcode && previousKey) {
+        const oldRef = getTenantDoc(restaurantId, 'barcodes', previousKey);
+        const oldSnap = await transaction.get(oldRef);
+        if (oldSnap.exists()) {
+          const oldData = oldSnap.data() as BarcodeRegistryEntry;
+          if (oldData.itemId === input.itemId) {
+            oldLockRefToDelete = oldRef;
+          }
+        }
+      }
+
+      // 2. WRITE PHASE
+      const cleanPackUnit =
+        String(input.packageUnitLabel || '').trim() ||
+        liveItem.packageUnitLabel ||
+        liveItem.unit ||
+        'packet';
+      const internalItemCode =
+        String(input.internalItemCode || liveItem.internalItemCode || '').trim() ||
+        generateInternalItemCode(liveItem.name);
+
+      if (oldLockRefToDelete) {
+        transaction.delete(oldLockRefToDelete);
+      }
+
+      const lockDoc: BarcodeRegistryEntry = {
+        key: newBarcodeKey,
+        barcode: normalizedBarcode,
+        format: input.format,
+        itemId: liveItem.id,
+        itemName: liveItem.name,
+        packageUnitLabel: cleanPackUnit,
+        conversionFactor: cleanConversionFactor,
+        isPrimary: true,
+        restaurantId,
+        assignedByUid: input.actorUid,
+        assignedByName: input.actorName,
+        createdAt: newLockSnap.exists()
+          ? (newLockSnap.data() as BarcodeRegistryEntry).createdAt || now
+          : now,
+        updatedAt: now,
+      };
+      transaction.set(newLockRef, lockDoc);
+
+      transaction.update(itemRef, {
+        barcode: normalizedBarcode,
+        barcodeFormat: input.format,
+        internalItemCode,
+        packageUnitLabel: cleanPackUnit,
+        packageConversionFactor: cleanConversionFactor,
+        barcodeAssignedAt: now,
+        barcodeAssignedByUid: input.actorUid,
+        barcodeAssignedByName: input.actorName,
+        updatedAt: now,
+      });
+
+      const scanRef = doc(getTenantCol(restaurantId, 'scanHistory'));
+      const scanRecord: ScanHistoryRecord = {
+        id: scanRef.id,
+        restaurantId,
+        itemId: liveItem.id,
+        itemName: liveItem.name,
+        barcode: normalizedBarcode,
+        barcodeFormat: input.format,
+        scannedQuantity: 1,
+        packageUnitLabel: cleanPackUnit,
+        conversionFactor: cleanConversionFactor,
+        convertedStockQuantity: cleanConversionFactor,
+        stockUnit: liveItem.unit,
+        transactionType: isReplacingExistingBarcode ? 'BARCODE_UPDATED' : 'BARCODE_ASSIGNED',
+        transactionStatus: 'SUCCESS',
+        referenceId: liveItem.id,
+        referenceNumber: internalItemCode,
+        scannedByUid: input.actorUid,
+        scannedByName: input.actorName,
+        ...(input.actorRole ? { scannedByRole: input.actorRole } : {}),
+        notes: isReplacingExistingBarcode
+          ? `Replaced barcode "${previousBarcode}" -> "${normalizedBarcode}" (${input.format})`
+          : `Assigned barcode "${normalizedBarcode}" (${input.format}) | 1 ${cleanPackUnit} = ${cleanConversionFactor} ${liveItem.unit}`,
+        createdAt: now,
+      };
+      transaction.set(scanRef, scanRecord);
+
+      const auditRef = doc(getTenantCol(restaurantId, 'auditLogs'));
+      const audit: AuditLog = {
+        id: auditRef.id,
+        actorUid: input.actorUid,
+        actorName: input.actorName,
+        ...(input.actorRole ? { actorRole: input.actorRole } : {}),
+        action: isReplacingExistingBarcode ? 'ITEM_BARCODE_REPLACED' : 'ITEM_BARCODE_ASSIGNED',
+        entity: 'Item',
+        entityId: liveItem.id,
+        details: `${
+          isReplacingExistingBarcode ? 'Replaced' : 'Assigned'
+        } ${input.format} barcode "${normalizedBarcode}" on "${liveItem.name}" (1 ${cleanPackUnit} = ${cleanConversionFactor} ${liveItem.unit})`,
+        restaurantId,
+        createdAt: now,
+      };
+      transaction.set(auditRef, audit);
+
+      committedResult = {
+        itemId: liveItem.id,
+        itemName: liveItem.name,
+        barcode: normalizedBarcode,
+        format: input.format,
+        internalItemCode,
+        packageUnitLabel: cleanPackUnit,
+        packageConversionFactor: cleanConversionFactor,
+        wasReplacement: isReplacingExistingBarcode,
+      };
+    });
+
+    if (!committedResult) {
+      throw new Error('Failed to save barcode details.');
+    }
+    return committedResult;
+  } catch (err) {
+    if (err instanceof BarcodeValidationError) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.WRITE, `restaurants/${restaurantId}/items/${input.itemId}`);
+  }
+}
+
+export interface CreateBarcodeInventoryItemInput {
+  name: string;
+  category: string;
+  unit: string;
+  departmentId?: string;
+  departmentName?: string;
+  primaryVendorId?: string;
+  primaryVendorName?: string;
+  barcode: string;
+  barcodeFormat: BarcodeFormat;
+  internalItemCode?: string;
+  packageUnitLabel?: string;
+  packageConversionFactor?: number;
+  scannedOpeningPacks: number;
+  unitRate: number;
+  minimumStock?: number;
+  maximumStock?: number;
+  actorUid: string;
+  actorName: string;
+  actorRole?: UserRole;
+  actorPermissions?: CustomPermissionsMap | null;
+}
+
+export interface CreateBarcodeInventoryItemResult {
+  item: Item;
+  openingStockAdded: number;
+}
+
+/**
+ * Registers a brand-new inventory item from an unknown scanned barcode in Current Stock,
+ * claims its unique barcode lock atomically, and posts optional opening/received stock.
+ */
+export async function createBarcodeInventoryItemTransaction(
+  restaurantId: string,
+  input: CreateBarcodeInventoryItemInput
+): Promise<CreateBarcodeInventoryItemResult> {
+  if (!restaurantId) {
+    throw new Error('Active restaurant context is required.');
+  }
+  if (!canRegisterItemBarcode(input.actorRole, input.actorPermissions)) {
+    throw new Error('Permission denied: You are not allowed to register inventory items/barcodes.');
+  }
+
+  const trimmedName = String(input.name || '').trim();
+  const trimmedUnit = String(input.unit || '').trim() || 'Pcs';
+  if (!trimmedName || trimmedName.length > 150) {
+    throw new Error('Please enter a valid item name (1–150 characters).');
+  }
+
+  const normalizedBarcode = normalizeBarcodeValue(input.barcode);
+  const validation = validateBarcodeByFormat(normalizedBarcode, input.barcodeFormat);
+  if (!validation.valid) {
+    throw new Error(validation.error || 'Invalid barcode.');
+  }
+
+  const convFactor = Number(input.packageConversionFactor ?? 1);
+  if (!Number.isFinite(convFactor) || convFactor <= 0) {
+    throw new Error('Package conversion value must be greater than 0.');
+  }
+  const cleanConvFactor = Number(convFactor.toFixed(4));
+  const packUnit = String(input.packageUnitLabel || '').trim() || trimmedUnit;
+  const scannedPacks = Math.max(0, Number(input.scannedOpeningPacks) || 0);
+  const openingStock = computeConvertedStockQuantity(scannedPacks, cleanConvFactor);
+  const unitRate = Math.max(0, Number(Number(input.unitRate || 0).toFixed(2)));
+
+  // Pre-check item name uniqueness
+  const itemsSnap = await getDocs(getTenantCol(restaurantId, 'items'));
+  const normalizedTargetName = trimmedName.toLowerCase().replace(/\s+/g, ' ');
+  itemsSnap.forEach((d) => {
+    const existing = d.data() as Item;
+    const existingName = String(existing.name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (existingName && existingName === normalizedTargetName) {
+      throw new Error(
+        `Inventory item "${existing.name}" already exists. Assign the barcode to the existing item instead of creating a duplicate.`
+      );
+    }
+  });
+
+  const newItemRef = doc(getTenantCol(restaurantId, 'items'));
+  const barcodeKey = buildBarcodeRegistryKey(normalizedBarcode);
+  const lockRef = getTenantDoc(restaurantId, 'barcodes', barcodeKey);
+  const now = new Date().toISOString();
+  const internalItemCode =
+    String(input.internalItemCode || '').trim() || generateInternalItemCode(trimmedName);
+
+  class CreateBarcodeItemError extends Error {
+    constructor(msg: string) {
+      super(msg);
+      this.name = 'CreateBarcodeItemError';
+    }
+  }
+
+  let createdItem: Item | null = null;
+
+  try {
+    await runTransaction(db, async (transaction) => {
+      const lockSnap = await transaction.get(lockRef);
+      if (lockSnap.exists()) {
+        const conflict = lockSnap.data() as BarcodeRegistryEntry;
+        throw new CreateBarcodeItemError(
+          `Barcode "${normalizedBarcode}" is already assigned to "${conflict.itemName}".`
+        );
+      }
+
+      const minStock = Math.max(0, Number(input.minimumStock) || 0);
+      const maxStock = Math.max(0, Number(input.maximumStock) || 0);
+
+      const newItem: Item = {
+        id: newItemRef.id,
+        name: trimmedName,
+        category: String(input.category || '').trim() || 'General',
+        unit: trimmedUnit,
+        departmentId: input.departmentId || '',
+        departmentName: input.departmentName || '',
+        primaryVendorId: input.primaryVendorId || '',
+        primaryVendorName: input.primaryVendorName || '',
+        currentStock: openingStock,
+        minimumStock: minStock,
+        maximumStock: maxStock,
+        targetStockDays: 5,
+        currentItemRate: unitRate,
+        lastPurchaseRate: unitRate,
+        averageStockRate: unitRate,
+        taxPercent: 0,
+        reorderLevel: minStock,
+        barcode: normalizedBarcode,
+        barcodeFormat: input.barcodeFormat,
+        internalItemCode,
+        packageUnitLabel: packUnit,
+        packageConversionFactor: cleanConvFactor,
+        barcodeAssignedAt: now,
+        barcodeAssignedByUid: input.actorUid,
+        barcodeAssignedByName: input.actorName,
+        status: 'active',
+        restaurantId,
+        updatedAt: now,
+      };
+      transaction.set(newItemRef, newItem);
+
+      const lockDoc: BarcodeRegistryEntry = {
+        key: barcodeKey,
+        barcode: normalizedBarcode,
+        format: input.barcodeFormat,
+        itemId: newItemRef.id,
+        itemName: trimmedName,
+        packageUnitLabel: packUnit,
+        conversionFactor: cleanConvFactor,
+        isPrimary: true,
+        restaurantId,
+        assignedByUid: input.actorUid,
+        assignedByName: input.actorName,
+        createdAt: now,
+        updatedAt: now,
+      };
+      transaction.set(lockRef, lockDoc);
+
+      if (openingStock > 0) {
+        const txnRef = doc(getTenantCol(restaurantId, 'stockTransactions'));
+        const txn: StockTransaction = {
+          id: txnRef.id,
+          itemId: newItemRef.id,
+          itemName: trimmedName,
+          unit: trimmedUnit,
+          type: 'PURCHASE_RECEIVE',
+          quantity: openingStock,
+          previousStock: 0,
+          newStock: openingStock,
+          rate: unitRate,
+          value: Number((openingStock * unitRate).toFixed(2)),
+          actorUid: input.actorUid,
+          actorName: input.actorName,
+          referenceId: newItemRef.id,
+          reason: `Barcode registration & initial stock (${scannedPacks} ${packUnit} × ${cleanConvFactor} = ${openingStock} ${trimmedUnit})`,
+          restaurantId,
+          createdAt: now,
+        };
+        transaction.set(txnRef, txn);
+      }
+
+      const scanRef = doc(getTenantCol(restaurantId, 'scanHistory'));
+      const scanRecord: ScanHistoryRecord = {
+        id: scanRef.id,
+        restaurantId,
+        itemId: newItemRef.id,
+        itemName: trimmedName,
+        barcode: normalizedBarcode,
+        barcodeFormat: input.barcodeFormat,
+        scannedQuantity: scannedPacks > 0 ? scannedPacks : 1,
+        packageUnitLabel: packUnit,
+        conversionFactor: cleanConvFactor,
+        convertedStockQuantity: openingStock,
+        stockUnit: trimmedUnit,
+        transactionType: openingStock > 0 ? 'STOCK_IN' : 'BARCODE_ASSIGNED',
+        transactionStatus: 'SUCCESS',
+        referenceId: newItemRef.id,
+        referenceNumber: internalItemCode,
+        scannedByUid: input.actorUid,
+        scannedByName: input.actorName,
+        ...(input.actorRole ? { scannedByRole: input.actorRole } : {}),
+        notes:
+          openingStock > 0
+            ? `Registered new barcoded item & added ${openingStock} ${trimmedUnit} (${scannedPacks} ${packUnit})`
+            : `Registered new barcoded item (${internalItemCode})`,
+        createdAt: now,
+      };
+      transaction.set(scanRef, scanRecord);
+
+      const auditRef = doc(getTenantCol(restaurantId, 'auditLogs'));
+      const audit: AuditLog = {
+        id: auditRef.id,
+        actorUid: input.actorUid,
+        actorName: input.actorName,
+        ...(input.actorRole ? { actorRole: input.actorRole } : {}),
+        action: 'BARCODE_ITEM_CREATED',
+        entity: 'Item',
+        entityId: newItemRef.id,
+        details: `Registered new item "${trimmedName}" with ${input.barcodeFormat} barcode "${normalizedBarcode}" (${openingStock} ${trimmedUnit})`,
+        restaurantId,
+        createdAt: now,
+      };
+      transaction.set(auditRef, audit);
+
+      createdItem = newItem;
+    });
+
+    if (!createdItem) {
+      throw new Error('Failed to create inventory item.');
+    }
+
+    return { item: createdItem, openingStockAdded: openingStock };
+  } catch (err) {
+    if (err instanceof CreateBarcodeItemError) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.WRITE, `restaurants/${restaurantId}/items`);
+  }
+}
+
+export async function recordScanHistoryEvent(
+  restaurantId: string,
+  payload: {
+    itemId: string;
+    itemName: string;
+    barcode: string;
+    barcodeFormat: BarcodeFormat;
+    scannedQuantity: number;
+    packageUnitLabel: string;
+    conversionFactor: number;
+    convertedStockQuantity: number;
+    stockUnit: string;
+    transactionType: ScanTransactionType;
+    transactionStatus: ScanTransactionStatus;
+    departmentId?: string;
+    departmentName?: string;
+    referenceId?: string;
+    referenceNumber?: string;
+    scannedByUid: string;
+    scannedByName: string;
+    scannedByRole?: UserRole;
+    notes?: string;
+  }
+): Promise<void> {
+  try {
+    const scanRef = doc(getTenantCol(restaurantId, 'scanHistory'));
+    const record: ScanHistoryRecord = {
+      id: scanRef.id,
+      restaurantId,
+      itemId: payload.itemId || 'unknown',
+      itemName: payload.itemName || 'Unknown Barcode',
+      barcode: normalizeBarcodeValue(payload.barcode) || 'UNKNOWN',
+      barcodeFormat: payload.barcodeFormat,
+      scannedQuantity: Math.max(1, Number(payload.scannedQuantity) || 1),
+      packageUnitLabel: payload.packageUnitLabel || payload.stockUnit || 'unit',
+      conversionFactor: Math.max(0.001, Number(payload.conversionFactor) || 1),
+      convertedStockQuantity: Math.max(0, Number(payload.convertedStockQuantity) || 0),
+      stockUnit: payload.stockUnit || 'unit',
+      transactionType: payload.transactionType,
+      transactionStatus: payload.transactionStatus,
+      ...(payload.departmentId ? { departmentId: payload.departmentId } : {}),
+      ...(payload.departmentName ? { departmentName: payload.departmentName } : {}),
+      ...(payload.referenceId ? { referenceId: payload.referenceId } : {}),
+      ...(payload.referenceNumber ? { referenceNumber: payload.referenceNumber } : {}),
+      scannedByUid: payload.scannedByUid,
+      scannedByName: payload.scannedByName,
+      ...(payload.scannedByRole ? { scannedByRole: payload.scannedByRole } : {}),
+      ...(payload.notes ? { notes: payload.notes } : {}),
+      createdAt: new Date().toISOString(),
+    };
+    await setDoc(scanRef, record);
+  } catch (err) {
+    console.warn('Non-fatal scanHistory write warning:', err);
+  }
+}
+
+export function subscribeToScanHistory(
+  restaurantId: string,
+  callback: (records: ScanHistoryRecord[]) => void,
+  maxRecords: number = 250
+) {
+  const q = query(
+    getTenantCol(restaurantId, 'scanHistory'),
+    orderBy('createdAt', 'desc'),
+    limit(maxRecords)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({ ...d.data(), id: d.id } as ScanHistoryRecord));
+      callback(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, `restaurants/${restaurantId}/scanHistory`);
+    }
+  );
+}
+
 
 

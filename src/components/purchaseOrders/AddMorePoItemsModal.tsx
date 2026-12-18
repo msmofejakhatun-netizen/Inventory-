@@ -122,10 +122,25 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
           it.name.toLowerCase().includes(q) ||
           (it.category || '').toLowerCase().includes(q) ||
           (it.primaryVendorName || '').toLowerCase().includes(q) ||
-          (it.unit || '').toLowerCase().includes(q)
+          (it.unit || '').toLowerCase().includes(q) ||
+          (it.barcode || '').toLowerCase().includes(q) ||
+          (it.internalItemCode || '').toLowerCase().includes(q)
         );
       })
       .sort((a, b) => {
+        const aExact =
+          q &&
+          ((a.barcode || '').toLowerCase() === q ||
+            (a.internalItemCode || '').toLowerCase() === q)
+            ? 0
+            : 1;
+        const bExact =
+          q &&
+          ((b.barcode || '').toLowerCase() === q ||
+            (b.internalItemCode || '').toLowerCase() === q)
+            ? 0
+            : 1;
+        if (aExact !== bExact) return aExact - bExact;
         // Show same-vendor items first for fast selection
         const aSame = a.primaryVendorId === po.vendorId ? 0 : 1;
         const bSame = b.primaryVendorId === po.vendorId ? 0 : 1;
@@ -733,6 +748,11 @@ export const AddMorePoItemsModal: React.FC<AddMorePoItemsModalProps> = ({
                               {isDifferentVendor && (
                                 <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
                                   Different Vendor
+                                </span>
+                              )}
+                              {item.barcode && (
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                                  {item.barcode}
                                 </span>
                               )}
                             </div>

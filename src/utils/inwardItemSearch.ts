@@ -85,11 +85,24 @@ export function searchActiveInventoryItems(items: Item[], rawQuery: string): Ite
   for (const item of activeUnique) {
     const nameLower = (item.name || '').trim().toLowerCase();
     if (!nameLower) continue;
+    const barcodeLower = (item.barcode || '').trim().toLowerCase();
+    const internalCodeLower = (item.internalItemCode || '').trim().toLowerCase();
 
-    // Every typed partial token must appear in the item name (case-insensitive)
+    if (barcodeLower && barcodeLower === query) {
+      scored.push({ item, rank: 0, nameLower });
+      continue;
+    }
+    if (internalCodeLower && internalCodeLower === query) {
+      scored.push({ item, rank: 0, nameLower });
+      continue;
+    }
+
+    const haystack = `${nameLower} ${barcodeLower} ${internalCodeLower}`.trim();
+
+    // Every typed partial token must appear in the item name or barcode/internal code
     let matchesAll = true;
     for (const token of tokens) {
-      if (!nameLower.includes(token)) {
+      if (!haystack.includes(token)) {
         matchesAll = false;
         break;
       }

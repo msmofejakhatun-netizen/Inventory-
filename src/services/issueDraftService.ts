@@ -1,7 +1,9 @@
 import { deleteDoc, doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from '../firebase/config';
-import { Issue } from '../types';
+import { BarcodeFormat, Issue } from '../types';
 import { DraftIssueCartItem, MAX_ITEMS_PER_ISSUE_SESSION, roundQty } from '../utils/issueManagement';
+
+const VALID_BARCODE_FORMATS: BarcodeFormat[] = ['EAN13', 'EAN8', 'UPCA', 'CODE128', 'QR'];
 
 export type DraftSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
 
@@ -85,6 +87,26 @@ export function sanitizeIssueSessionDraft(raw: Partial<IssueSessionDraft>): Issu
     const safeAvail = Number.isFinite(avail) && avail >= 0 ? roundQty(avail) : 0;
     const rate = Number(line.rate);
     const safeRate = Number.isFinite(rate) && rate >= 0 ? Number(rate.toFixed(4)) : 0;
+    const scannedBarcode =
+      typeof line.scannedBarcode === 'string' && line.scannedBarcode.trim()
+        ? line.scannedBarcode.trim().slice(0, 128)
+        : undefined;
+    const barcodeFormat = VALID_BARCODE_FORMATS.includes(line.barcodeFormat as BarcodeFormat)
+      ? (line.barcodeFormat as BarcodeFormat)
+      : undefined;
+    const rawScannedCount = Number(line.scannedCount);
+    const scannedCount =
+      Number.isFinite(rawScannedCount) && rawScannedCount > 0
+        ? roundQty(rawScannedCount)
+        : undefined;
+    const packageUnitLabel =
+      typeof line.packageUnitLabel === 'string' && line.packageUnitLabel.trim()
+        ? line.packageUnitLabel.trim().slice(0, 30)
+        : undefined;
+    const rawConv = Number(line.conversionFactor);
+    const conversionFactor =
+      Number.isFinite(rawConv) && rawConv > 0 ? Number(rawConv.toFixed(4)) : undefined;
+
     cartItems.push({
       itemId,
       itemName: String(line.itemName || 'Item').trim().slice(0, 150),
@@ -93,6 +115,11 @@ export function sanitizeIssueSessionDraft(raw: Partial<IssueSessionDraft>): Issu
       availableStock: safeAvail,
       rate: safeRate,
       value: Number((safeQty * safeRate).toFixed(2)),
+      ...(scannedBarcode ? { scannedBarcode } : {}),
+      ...(barcodeFormat ? { barcodeFormat } : {}),
+      ...(scannedCount ? { scannedCount } : {}),
+      ...(packageUnitLabel ? { packageUnitLabel } : {}),
+      ...(conversionFactor ? { conversionFactor } : {}),
     });
     if (cartItems.length >= MAX_ITEMS_PER_ISSUE_SESSION) break;
   }

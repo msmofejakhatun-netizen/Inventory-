@@ -140,6 +140,15 @@ export interface Department {
   createdAt: string;
 }
 
+export type BarcodeFormat = 'EAN13' | 'EAN8' | 'UPCA' | 'CODE128' | 'QR';
+
+export interface SecondaryBarcodeMapping {
+  code: string;
+  format: BarcodeFormat;
+  packageUnitLabel: string;
+  conversionFactor: number;
+}
+
 export interface Item {
   id: string;
   name: string;
@@ -160,8 +169,67 @@ export interface Item {
   shelfLifeDays?: number;
   reorderLevel: number;
   status: 'active' | 'inactive';
+  // Barcode & Packaging Unit Conversion Fields
+  barcode?: string;
+  barcodeFormat?: BarcodeFormat;
+  internalItemCode?: string;
+  packageUnitLabel?: string;
+  packageConversionFactor?: number;
+  secondaryBarcodes?: SecondaryBarcodeMapping[];
+  barcodeAssignedAt?: string;
+  barcodeAssignedByUid?: string;
+  barcodeAssignedByName?: string;
   restaurantId: string;
   updatedAt: string;
+}
+
+export interface BarcodeRegistryEntry {
+  key: string;
+  barcode: string;
+  format: BarcodeFormat;
+  itemId: string;
+  itemName: string;
+  packageUnitLabel?: string;
+  conversionFactor?: number;
+  isPrimary?: boolean;
+  restaurantId: string;
+  assignedByUid: string;
+  assignedByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ScanTransactionType =
+  | 'STOCK_IN'
+  | 'DEPT_ISSUE'
+  | 'BARCODE_ASSIGNED'
+  | 'BARCODE_UPDATED';
+
+export type ScanTransactionStatus = 'SUCCESS' | 'FAILED' | 'CANCELLED';
+
+export interface ScanHistoryRecord {
+  id: string;
+  restaurantId: string;
+  itemId: string;
+  itemName: string;
+  barcode: string;
+  barcodeFormat: BarcodeFormat;
+  scannedQuantity: number;
+  packageUnitLabel: string;
+  conversionFactor: number;
+  convertedStockQuantity: number;
+  stockUnit: string;
+  transactionType: ScanTransactionType;
+  transactionStatus: ScanTransactionStatus;
+  departmentId?: string;
+  departmentName?: string;
+  referenceId?: string;
+  referenceNumber?: string;
+  scannedByUid: string;
+  scannedByName: string;
+  scannedByRole?: UserRole;
+  notes?: string;
+  createdAt: string;
 }
 
 export interface Vendor {
@@ -247,6 +315,12 @@ export interface PurchaseItemRow {
   currentStock: number;
   targetStockDays: number;
   isAboveTarget: boolean;
+  // Optional barcode & pack scan metadata
+  scannedBarcode?: string;
+  barcodeFormat?: BarcodeFormat;
+  scannedPackCount?: number;
+  packageUnitLabel?: string;
+  packageConversionFactor?: number;
 }
 
 export type PurchasePaymentStatus = 'UNPAID' | 'PARTIALLY_PAID' | 'PAID' | 'unpaid' | 'partially_paid' | 'paid';
@@ -512,6 +586,11 @@ export interface IssueSessionItem {
   rate: number;
   value: number;
   issueRecordId?: string;
+  scannedBarcode?: string;
+  barcodeFormat?: BarcodeFormat;
+  scannedCount?: number;
+  packageUnitLabel?: string;
+  conversionFactor?: number;
 }
 
 export interface IssueSessionOriginalSnapshot {
@@ -553,6 +632,7 @@ export interface IssueSession {
   lastEditedByName?: string;
   lastEditReason?: string;
   isLegacy?: boolean;
+  issueSource?: 'MANUAL' | 'BARCODE_SCANNER';
   createdAt: string; // Actual system entry creation timestamp (ISO)
   updatedAt?: string;
 }

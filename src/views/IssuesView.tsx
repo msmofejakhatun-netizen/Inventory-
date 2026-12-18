@@ -13,6 +13,7 @@ import {
   PenTool,
   Plus,
   RotateCcw,
+  ScanBarcode,
   Search,
   X,
 } from 'lucide-react';
@@ -44,10 +45,13 @@ import { exportToCsv } from '../services/exportService';
 import { downloadStoreToKitchenIssuePdf } from '../services/issuePdfService';
 import { Badge } from '../components/common/Badge';
 import { NewIssueSessionModal } from '../components/issues/NewIssueSessionModal';
+import { primeCameraStreamFromUserGesture } from '../utils/cameraScannerUtils';
+import { unlockScannerAudio } from '../utils/scannerSound';
 import { IssueSessionDetailModal } from '../components/issues/IssueSessionDetailModal';
 import { EditIssueSessionModal } from '../components/issues/EditIssueSessionModal';
 import { IssueEditHistoryModal } from '../components/issues/IssueEditHistoryModal';
 import { SignaturePadModal } from '../components/issues/SignaturePadModal';
+import { ScanHistoryModal } from '../components/barcode/ScanHistoryModal';
 import { canUserEditDepartmentIssue } from '../utils/issueCorrection';
 import {
   IssueDateFilterPreset,
@@ -115,6 +119,8 @@ export const IssuesView: React.FC = () => {
 
   // Modals & Active Selections
   const [isNewSessionModalOpen, setIsNewSessionModalOpen] = useState(false);
+  const [openInScannerMode, setOpenInScannerMode] = useState(false);
+  const [isScanHistoryOpen, setIsScanHistoryOpen] = useState(false);
   const [savedDraft, setSavedDraft] = useState<IssueSessionDraft | null>(null);
   const [confirmClearDraftBanner, setConfirmClearDraftBanner] = useState(false);
   const [clearingDraft, setClearingDraft] = useState(false);
@@ -354,10 +360,21 @@ export const IssuesView: React.FC = () => {
   const handleOpenIssueWorkspace = useCallback(() => {
     markIssueWorkspaceOpen(activeRestaurantId, user?.uid || null, true);
     setConfirmClearDraftBanner(false);
+    setOpenInScannerMode(false);
+    setIsNewSessionModalOpen(true);
+  }, [activeRestaurantId, user?.uid]);
+
+  const handleOpenScannerIssueWorkspace = useCallback(() => {
+    unlockScannerAudio();
+    primeCameraStreamFromUserGesture(true);
+    markIssueWorkspaceOpen(activeRestaurantId, user?.uid || null, true);
+    setConfirmClearDraftBanner(false);
+    setOpenInScannerMode(true);
     setIsNewSessionModalOpen(true);
   }, [activeRestaurantId, user?.uid]);
 
   const handleCloseIssueWorkspace = useCallback(() => {
+    setOpenInScannerMode(false);
     setIsNewSessionModalOpen(false);
   }, []);
 
@@ -539,28 +556,50 @@ export const IssuesView: React.FC = () => {
 
         <div className="flex flex-wrap items-center gap-2">
           {canCreateIssueSession && (
-            <button
-              id="issue-stock-btn"
-              type="button"
-              onClick={handleOpenIssueWorkspace}
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#FF5A1F] hover:bg-[#e24c16] text-white text-xs font-bold shadow-xs transition-colors"
-            >
-              {savedDraft ? (
-                <>
-                  <History className="w-4 h-4" />
-                  <span>
-                    Resume Issue Draft ({savedDraft.cartItems.length}{' '}
-                    {savedDraft.cartItems.length === 1 ? 'item' : 'items'})
-                  </span>
-                </>
-              ) : (
-                <>
-                  <Plus className="w-4 h-4" />
-                  <span>Issue Stock to Kitchen</span>
-                </>
-              )}
-            </button>
+            <>
+              <button
+                id="scan-item-to-issue-btn"
+                type="button"
+                onClick={handleOpenScannerIssueWorkspace}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0D2149] hover:bg-[#153168] text-white text-xs font-extrabold tracking-wide shadow-xs transition-colors"
+              >
+                <ScanBarcode className="w-4 h-4 text-[#FF5A1F]" />
+                <span>SCAN ITEM TO ISSUE</span>
+              </button>
+
+              <button
+                id="issue-stock-btn"
+                type="button"
+                onClick={handleOpenIssueWorkspace}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#FF5A1F] hover:bg-[#e24c16] text-white text-xs font-bold shadow-xs transition-colors"
+              >
+                {savedDraft ? (
+                  <>
+                    <History className="w-4 h-4" />
+                    <span>
+                      Resume Issue Draft ({savedDraft.cartItems.length}{' '}
+                      {savedDraft.cartItems.length === 1 ? 'item' : 'items'})
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Plus className="w-4 h-4" />
+                    <span>Issue Stock to Kitchen</span>
+                  </>
+                )}
+              </button>
+            </>
           )}
+
+          <button
+            id="issues-scan-history-btn"
+            type="button"
+            onClick={() => setIsScanHistoryOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-stone-200 hover:bg-stone-50 text-stone-700 text-xs font-semibold transition-colors"
+          >
+            <History className="w-3.5 h-3.5 text-[#0D2149]" />
+            <span>Scan History</span>
+          </button>
 
           <button
             id="download-combined-issue-pdf-btn"
@@ -959,7 +998,13 @@ export const IssuesView: React.FC = () => {
                           <span className="inline-block px-2 py-0.5 rounded-md bg-[#0D2149]/8 text-[#0D2149] font-mono font-extrabold text-xs">
                             #{session.issueNumber}
                           </span>
-                          <div className="flex items-center gap-1 mt-0.5">
+                          <div className="flex items-center gap-1 mt-0.5 flex-wrap">
+                            {session.issueSource === 'BARCODE_SCANNER' && (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-teal-50 text-teal-700 border border-teal-200 text-[9px] font-bold">
+                                <ScanBarcode className="w-2.5 h-2.5" />
+                                Scanned
+                              </span>
+                            )}
                             {session.isLegacy && (
                               <span className="text-[10px] text-stone-400">Legacy</span>
                             )}
@@ -1145,6 +1190,12 @@ export const IssuesView: React.FC = () => {
                           {session.items?.length || session.totalItems || 0}{' '}
                           {(session.items?.length || 0) === 1 ? 'Item' : 'Items'}
                         </span>
+                        {session.issueSource === 'BARCODE_SCANNER' && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-teal-50 text-teal-700 border border-teal-200 text-[10px] font-bold">
+                            <ScanBarcode className="w-3 h-3" />
+                            Scanned
+                          </span>
+                        )}
                         {backdated && (
                           <span className="px-1.5 py-0.5 rounded bg-[#FF5A1F]/12 text-[#FF5A1F] text-[10px] font-bold">
                             Backdated
@@ -1316,6 +1367,7 @@ export const IssuesView: React.FC = () => {
         actorName={userProfile?.name || user?.displayName || user?.email || 'Storekeeper'}
         actorRole={activeRole}
         initialDraft={savedDraft}
+        startInScannerMode={openInScannerMode}
         onDraftUpdated={setSavedDraft}
         onClose={handleCloseIssueWorkspace}
         onSuccess={handleSessionCreated}
@@ -1404,6 +1456,13 @@ export const IssuesView: React.FC = () => {
         }
         onClose={() => setSigningTarget(null)}
         onSave={handleSaveSignature}
+      />
+
+      {/* Scan History & Error Audit Log Modal */}
+      <ScanHistoryModal
+        isOpen={isScanHistoryOpen}
+        restaurantId={activeRestaurantId}
+        onClose={() => setIsScanHistoryOpen(false)}
       />
     </div>
   );

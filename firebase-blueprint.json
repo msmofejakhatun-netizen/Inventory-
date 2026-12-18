@@ -210,10 +210,70 @@
         "shelfLifeDays": { "type": "number" },
         "reorderLevel": { "type": "number" },
         "status": { "type": "string", "enum": ["active", "inactive"] },
+        "barcode": { "type": "string", "maxLength": 500 },
+        "barcodeFormat": { "type": "string", "enum": ["EAN13", "EAN8", "UPCA", "CODE128", "QR"] },
+        "internalItemCode": { "type": "string", "maxLength": 64 },
+        "packageUnitLabel": { "type": "string", "maxLength": 40 },
+        "packageConversionFactor": { "type": "number" },
+        "secondaryBarcodes": { "type": "array" },
+        "barcodeAssignedAt": { "type": "string" },
+        "barcodeAssignedByUid": { "type": "string" },
+        "barcodeAssignedByName": { "type": "string" },
         "restaurantId": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
       "required": ["id", "name", "unit", "restaurantId"]
+    },
+    "BarcodeRegistry": {
+      "title": "BarcodeRegistry",
+      "description": "Unique restaurant-scoped barcode and QR code lock mapping each normalized barcode key to a single inventory item",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string" },
+        "barcode": { "type": "string", "maxLength": 500 },
+        "format": { "type": "string", "enum": ["EAN13", "EAN8", "UPCA", "CODE128", "QR"] },
+        "itemId": { "type": "string" },
+        "itemName": { "type": "string", "maxLength": 150 },
+        "packageUnitLabel": { "type": "string" },
+        "conversionFactor": { "type": "number" },
+        "isPrimary": { "type": "boolean" },
+        "restaurantId": { "type": "string" },
+        "assignedByUid": { "type": "string" },
+        "assignedByName": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["key", "barcode", "format", "itemId", "itemName", "restaurantId", "assignedByUid", "createdAt"]
+    },
+    "ScanHistory": {
+      "title": "ScanHistory",
+      "description": "Immutable barcode and QR scan activity audit log across Current Stock, Purchase Inward, and Department Issued",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "restaurantId": { "type": "string" },
+        "itemId": { "type": "string" },
+        "itemName": { "type": "string" },
+        "barcode": { "type": "string", "maxLength": 500 },
+        "barcodeFormat": { "type": "string", "enum": ["EAN13", "EAN8", "UPCA", "CODE128", "QR"] },
+        "scannedQuantity": { "type": "number" },
+        "packageUnitLabel": { "type": "string" },
+        "conversionFactor": { "type": "number" },
+        "convertedStockQuantity": { "type": "number" },
+        "stockUnit": { "type": "string" },
+        "transactionType": { "type": "string", "enum": ["STOCK_IN", "DEPT_ISSUE", "BARCODE_ASSIGNED", "BARCODE_UPDATED"] },
+        "transactionStatus": { "type": "string", "enum": ["SUCCESS", "FAILED", "CANCELLED"] },
+        "departmentId": { "type": "string" },
+        "departmentName": { "type": "string" },
+        "referenceId": { "type": "string" },
+        "referenceNumber": { "type": "string" },
+        "scannedByUid": { "type": "string" },
+        "scannedByName": { "type": "string" },
+        "scannedByRole": { "type": "string" },
+        "notes": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "restaurantId", "itemId", "itemName", "barcode", "barcodeFormat", "scannedQuantity", "convertedStockQuantity", "transactionType", "transactionStatus", "scannedByUid", "createdAt"]
     },
     "Vendor": {
       "title": "Vendor",
@@ -916,6 +976,14 @@
     "/restaurants/{restaurantId}/items/{itemId}": {
       "schema": "Item",
       "description": "Inventory items master with stock levels"
+    },
+    "/restaurants/{restaurantId}/barcodes/{barcodeKey}": {
+      "schema": "BarcodeRegistry",
+      "description": "Unique restaurant-scoped barcode and QR registry preventing duplicate barcode assignments"
+    },
+    "/restaurants/{restaurantId}/scanHistory/{scanId}": {
+      "schema": "ScanHistory",
+      "description": "Immutable barcode and QR scan history log"
     },
     "/restaurants/{restaurantId}/vendors/{vendorId}": {
       "schema": "Vendor",

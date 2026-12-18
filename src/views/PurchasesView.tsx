@@ -17,6 +17,9 @@ import {
   PackagePlus,
   Receipt,
   Check,
+  ScanBarcode,
+  History,
+  PlusCircle,
 } from 'lucide-react';
 import { collection, onSnapshot, query, orderBy, limit } from 'firebase/firestore';
 import { db } from '../firebase/config';
@@ -24,11 +27,13 @@ import { useAuth } from '../context/AuthContext';
 import {
   Item,
   Vendor,
+  Department,
   Purchase,
   PurchaseItemRow,
   PurchaseStockTreatment,
   VendorPayment,
   PaymentMode,
+  BarcodeFormat,
 } from '../types';
 import {
   getPurchasePaymentInfo,
@@ -71,6 +76,24 @@ import {
   SupplyTypeSelector,
   type ItemTaxDiscountControlValues,
 } from '../components/purchaseOrders/ItemTaxDiscountEditor';
+import {
+  computeConvertedStockQuantity,
+  findItemByScannedBarcode,
+  formatPackConversionSummary,
+} from '../utils/barcodeUtils';
+import { canRegisterItemBarcode } from '../utils/rbac';
+import { primeCameraStreamFromUserGesture } from '../utils/cameraScannerUtils';
+import { unlockScannerAudio } from '../utils/scannerSound';
+import {
+  MobileBarcodeScannerModal,
+  ScannedBarcodeEvent,
+  ScannerFeedbackBanner,
+} from '../components/barcode/MobileBarcodeScannerModal';
+import {
+  InwardBarcodeNewItemPayload,
+  RegisterBarcodeItemModal,
+} from '../components/barcode/RegisterBarcodeItemModal';
+import { ScanHistoryModal } from '../components/barcode/ScanHistoryModal';
 
 interface InwardDraftRow {
   rowId: string;
@@ -83,6 +106,17 @@ interface InwardDraftRow {
   customName?: string;
   customUnit?: string;
   customCategory?: string;
+  customBarcode?: string;
+  customBarcodeFormat?: BarcodeFormat;
+  customInternalItemCode?: string;
+  customDepartmentId?: string;
+  customDepartmentName?: string;
+  customMinStock?: number;
+  scannedBarcode?: string;
+  barcodeFormat?: BarcodeFormat;
+  scannedPackCount?: number;
+  packageUnitLabel?: string;
+  packageConversionFactor?: number;
   discountEnabled: boolean;
   discountType: DiscountType;
   discountValue: number;
@@ -92,18 +126,39 @@ interface InwardDraftRow {
 }
 
 export const PurchasesView: React.FC = () => {
-  const { activeRestaurant, activeRestaurantId, user, userProfile, hasPermission } = useAuth();
+  const {
+    activeRestaurant,
+    activeRestaurantId,
+    user,
+    userProfile,
+    activeRole,
+    activePermissions,
+    hasPermission,
+  } = useAuth();
 
   const canCreateInward = hasPermission('create_inward');
   const canViewVendorPayments = hasPermission('view_vendor_payments');
   const canManageVendorPayments = hasPermission('manage_vendor_payments');
+  const canRegisterBarcode = canRegisterItemBarcode(activeRole, activePermissions);
 
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [items, setItems] = useState<Item[]>([]);
   const [itemsLoading, setItemsLoading] = useState(true);
   const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [departments, setDepartments] = useState<Department[]>([]);
   const [payments, setPayments] = useState<VendorPayment[]>([]);
   const [loading, setLoading] = useState(true);
+
+  // Barcode scanner & history modal state
+  const [isInwardScannerOpen, setIsInwardScannerOpen] = useState(false);
+  const [inwardScannerFeedback, setInwardScannerFeedback] = useState<ScannerFeedbackBanner | null>(null);
+  const [inwardAutoAddPack, setInwardAutoAddPack] = useState(true);
+  const [registerUnknownBarcode, setRegisterUnknownBarcode] = useState<{
+    isOpen: boolean;
+    code: string;
+    format: BarcodeFormat;
+  } | null>(null);
+  const [isScanHistoryOpen, setIsScanHistoryOpen] = useState(false);
 
   // New Purchase Form Modal
   const rowIdCounterRef = useRef(0);
@@ -219,6 +274,16 @@ export const PurchasesView: React.FC = () => {
       (err) => console.error('Failed to load vendors:', err)
     );
 
+    const unsubDepts = onSnapshot(
+      collection(db, 'restaurants', activeRestaurantId, 'departments'),
+      (snap) => {
+        setDepartments(
+          snap.docs.map((d) => ({ ...(d.data() as Department), id: d.id }))
+        );
+      },
+      (err) => console.error('Failed to load departments:', err)
+    );
+
     let unsubPayments = () => {};
     if (canViewVendorPayments) {
       unsubPayments = onSnapshot(
@@ -234,6 +299,7 @@ export const PurchasesView: React.FC = () => {
       unsubPurchases();
       unsubItems();
       unsubVendors();
+      unsubDepts();
       unsubPayments();
     };
   }, [activeRestaurantId, canViewVendorPayments]);
@@ -278,6 +344,8 @@ export const PurchasesView: React.FC = () => {
 
   const handleClosePurchaseModal = useCallback(() => {
     setPendingNewInventoryConfirm({ isOpen: false, customRows: [] });
+    setIsInwardScannerOpen(false);
+    setRegisterUnknownBarcode(null);
     setIsModalOpen(false);
   }, []);
 
@@ -535,7 +603,24 @@ export const PurchasesView: React.FC = () => {
             newItemMeta: {
               category: (r.customCategory || 'General').trim() || 'General',
               targetStockDays: activeRestaurant?.defaultTargetDays || 5,
+              ...(r.customDepartmentId ? { departmentId: r.customDepartmentId } : {}),
+              ...(r.customDepartmentName ? { departmentName: r.customDepartmentName } : {}),
+              ...(r.customMinStock !== undefined ? { minimumStock: r.customMinStock } : {}),
+              ...(r.customBarcode ? { barcode: r.customBarcode } : {}),
+              ...(r.customBarcodeFormat ? { barcodeFormat: r.customBarcodeFormat } : {}),
+              ...(r.customInternalItemCode ? { internalItemCode: r.customInternalItemCode } : {}),
+              ...(r.packageUnitLabel ? { packageUnitLabel: r.packageUnitLabel } : {}),
+              ...(r.packageConversionFactor
+                ? { packageConversionFactor: r.packageConversionFactor }
+                : {}),
             },
+            ...(r.scannedBarcode ? { scannedBarcode: r.scannedBarcode } : {}),
+            ...(r.barcodeFormat ? { barcodeFormat: r.barcodeFormat } : {}),
+            ...(r.scannedPackCount ? { scannedPackCount: r.scannedPackCount } : {}),
+            ...(r.packageUnitLabel ? { packageUnitLabel: r.packageUnitLabel } : {}),
+            ...(r.packageConversionFactor
+              ? { packageConversionFactor: r.packageConversionFactor }
+              : {}),
             previousRate: 0,
             priceHikeAbsolute: 0,
             priceHikePercent: 0,
@@ -573,6 +658,13 @@ export const PurchasesView: React.FC = () => {
           amount: lineTotal,
           stockTreatment,
           isCustomItem: false,
+          ...(r.scannedBarcode ? { scannedBarcode: r.scannedBarcode } : {}),
+          ...(r.barcodeFormat ? { barcodeFormat: r.barcodeFormat } : {}),
+          ...(r.scannedPackCount ? { scannedPackCount: r.scannedPackCount } : {}),
+          ...(r.packageUnitLabel ? { packageUnitLabel: r.packageUnitLabel } : {}),
+          ...(r.packageConversionFactor
+            ? { packageConversionFactor: r.packageConversionFactor }
+            : {}),
           previousRate: prevRate,
           priceHikeAbsolute: Number(hikeAbs.toFixed(2)),
           priceHikePercent: hikePct,
@@ -1017,7 +1109,15 @@ export const PurchasesView: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            id="inward-scan-history-btn"
+            type="button"
+            onClick={() => setIsScanHistoryOpen(true)}
+            className="flex items-center gap-1.5 px-3 py-2 border border-stone-200 hover:bg-stone-50 text-stone-700 rounded-lg text-xs font-semibold"
+          >
+            <History className="w-3.5 h-3.5" /> Scan History
+          </button>
           {canCreateInward && (
             <button
               id="new-purchase-btn"
@@ -1310,6 +1410,19 @@ export const PurchasesView: React.FC = () => {
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <button
+                  id="inward-scan-barcode-btn"
+                  type="button"
+                  onClick={() => {
+                    unlockScannerAudio();
+                    primeCameraStreamFromUserGesture(true);
+                    setInwardScannerFeedback(null);
+                    setIsInwardScannerOpen(true);
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-2 sm:py-1.5 rounded-lg bg-[#0D2149] hover:bg-[#16346e] text-white text-xs font-bold transition-colors whitespace-nowrap shadow-xs"
+                >
+                  <ScanBarcode className="w-3.5 h-3.5 text-[#FF5A1F]" /> Scan Item Barcode
+                </button>
+                <button
                   id="inward-add-custom-item-btn"
                   type="button"
                   onClick={addCustomRow}
@@ -1505,6 +1618,77 @@ export const PurchasesView: React.FC = () => {
                         </div>
                       </div>
                     </div>
+
+                    {/* Package Conversion / Barcode Scan Pill + Quick +1 Pack */}
+                    {(row.scannedBarcode ||
+                      (selectedItemObj && Number(selectedItemObj.packageConversionFactor || 1) > 1)) && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-indigo-50/70 border border-indigo-200 text-[11px] text-indigo-900">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <ScanBarcode className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                          {(row.scannedBarcode || row.customBarcode) && (
+                            <span className="font-mono font-bold">
+                              {row.scannedBarcode || row.customBarcode}
+                            </span>
+                          )}
+                          <span className="font-semibold">
+                            {formatPackConversionSummary({
+                              packageUnitLabel:
+                                row.packageUnitLabel ||
+                                selectedItemObj?.packageUnitLabel ||
+                                selectedItemObj?.unit ||
+                                row.customUnit ||
+                                'pack',
+                              conversionFactor:
+                                row.packageConversionFactor ||
+                                selectedItemObj?.packageConversionFactor ||
+                                1,
+                              baseUnit: selectedItemObj?.unit || row.customUnit || 'unit',
+                            })}
+                          </span>
+                          {row.scannedPackCount && (
+                            <span className="px-1.5 py-0.5 rounded bg-white border border-indigo-200 font-bold text-indigo-800">
+                              {row.scannedPackCount}{' '}
+                              {row.packageUnitLabel || selectedItemObj?.packageUnitLabel || 'pack'} ={' '}
+                              {row.quantity}{' '}
+                              {selectedItemObj?.unit || row.customUnit || 'unit'}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const conv = Math.max(
+                              0.001,
+                              Number(
+                                row.packageConversionFactor ||
+                                  selectedItemObj?.packageConversionFactor ||
+                                  1
+                              )
+                            );
+                            setRows((prev) =>
+                              prev.map((entry) =>
+                                entry.rowId === row.rowId
+                                  ? {
+                                      ...entry,
+                                      scannedPackCount: (entry.scannedPackCount || 0) + 1,
+                                      quantity: Number((Number(entry.quantity || 0) + conv).toFixed(4)),
+                                      packageConversionFactor: conv,
+                                      packageUnitLabel:
+                                        entry.packageUnitLabel ||
+                                        selectedItemObj?.packageUnitLabel ||
+                                        selectedItemObj?.unit,
+                                    }
+                                  : entry
+                              )
+                            );
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10px]"
+                        >
+                          <PlusCircle className="w-3 h-3" /> +1{' '}
+                          {row.packageUnitLabel || selectedItemObj?.packageUnitLabel || 'pack'}
+                        </button>
+                      </div>
+                    )}
 
                     {/* Per-Item Unified GST & Discount Controls */}
                     <ItemTaxDiscountControls
@@ -2226,6 +2410,209 @@ export const PurchasesView: React.FC = () => {
           })()}
         </Modal>
       )}
+
+      {/* Mobile Camera Barcode Scanner for Purchase Inward */}
+      <MobileBarcodeScannerModal
+        isOpen={isInwardScannerOpen}
+        title="Scan Inward Stock Barcode"
+        subtitle="Scan item barcodes or QR codes to auto-fill purchase rows using package conversion"
+        allowContinuousMode
+        defaultContinuousMode
+        autoIncrementLabel="Auto-increment +1 pack per repeat scan"
+        autoIncrementEnabled={inwardAutoAddPack}
+        onToggleAutoIncrement={setInwardAutoAddPack}
+        feedback={inwardScannerFeedback}
+        onClearFeedback={() => setInwardScannerFeedback(null)}
+        pendingCountLabel={
+          rows.some((r) => r.itemId || (r.isCustomItem && r.customName))
+            ? `${rows.filter((r) => r.itemId || (r.isCustomItem && r.customName)).length} bill row(s)`
+            : undefined
+        }
+        onDoneReview={() => setIsInwardScannerOpen(false)}
+        onRegisterUnknownCode={
+          canRegisterBarcode
+            ? (code, fmt) => {
+                setIsInwardScannerOpen(false);
+                setRegisterUnknownBarcode({ isOpen: true, code, format: fmt });
+              }
+            : undefined
+        }
+        onClose={() => setIsInwardScannerOpen(false)}
+        onDetected={(ev: ScannedBarcodeEvent) => {
+          const lookup = findItemByScannedBarcode(activeItems, ev.code);
+          const matched = lookup?.item ?? null;
+          if (!matched) {
+            setInwardScannerFeedback({
+              status: 'UNKNOWN',
+              title: 'Unknown Barcode / QR Code',
+              detail: `No active inventory item matched "${ev.code}". Register this barcode to add it directly to this bill & Current Stock.`,
+              unknownCode: ev.code,
+              unknownFormat: ev.format,
+            });
+            return;
+          }
+
+          const conv = Math.max(
+            0.001,
+            Number(lookup?.conversionFactor ?? matched.packageConversionFactor) || 1
+          );
+          const packUnit = lookup?.packageUnitLabel || matched.packageUnitLabel || matched.unit;
+          const resolvedFormat = lookup?.matchedFormat || matched.barcodeFormat || ev.format;
+          const qtyToAdd = computeConvertedStockQuantity(1, conv);
+          const defaultRate = getEffectiveCurrentItemRate(matched);
+
+          setRows((prev) => {
+            const existingIdx = prev.findIndex(
+              (r) => !r.isCustomItem && r.itemId === matched.id && r.stockTreatment === 'ADD_TO_INVENTORY'
+            );
+            if (existingIdx !== -1) {
+              if (!inwardAutoAddPack) {
+                return prev;
+              }
+              return prev.map((r, i) =>
+                i === existingIdx
+                  ? {
+                      ...r,
+                      quantity: Number((Number(r.quantity || 0) + qtyToAdd).toFixed(4)),
+                      scannedBarcode: ev.code,
+                      barcodeFormat: resolvedFormat,
+                      scannedPackCount: (r.scannedPackCount || 0) + 1,
+                      packageUnitLabel: packUnit,
+                      packageConversionFactor: conv,
+                    }
+                  : r
+              );
+            }
+
+            const newDraftRow: InwardDraftRow = {
+              rowId: createRowId(),
+              itemId: matched.id,
+              quantity: qtyToAdd,
+              rate: defaultRate,
+              isRateManuallyEdited: false,
+              stockTreatment: 'ADD_TO_INVENTORY',
+              isCustomItem: false,
+              scannedBarcode: ev.code,
+              barcodeFormat: resolvedFormat,
+              scannedPackCount: 1,
+              packageUnitLabel: packUnit,
+              packageConversionFactor: conv,
+              discountEnabled: false,
+              discountType: 'PERCENT',
+              discountValue: 0,
+              gstEnabled: false,
+              gstPercent: 0,
+              hsnSac: '',
+            };
+
+            if (prev.length === 1 && !prev[0].itemId && !prev[0].isCustomItem) {
+              return [newDraftRow];
+            }
+            return [...prev, newDraftRow];
+          });
+
+          setInwardScannerFeedback({
+            status: 'SUCCESS',
+            title: `Added: ${matched.name}`,
+            detail:
+              conv > 1
+                ? `+1 ${packUnit} = +${qtyToAdd} ${matched.unit} added to inward bill`
+                : `+${qtyToAdd} ${matched.unit} added to inward bill`,
+          });
+        }}
+      />
+
+      {/* Register Unknown Scanned Barcode inside Purchase Inward */}
+      <RegisterBarcodeItemModal
+        isOpen={Boolean(registerUnknownBarcode?.isOpen)}
+        initialBarcode={registerUnknownBarcode?.code || ''}
+        initialFormat={registerUnknownBarcode?.format}
+        items={items}
+        departments={departments}
+        vendors={vendors}
+        restaurantId={activeRestaurantId || ''}
+        currencySymbol={currencySymbol}
+        actorUid={user?.uid || ''}
+        actorName={userProfile?.name || user?.displayName || 'Staff'}
+        actorRole={activeRole}
+        actorPermissions={activePermissions}
+        mode="INWARD_CALLBACK"
+        onClose={() => setRegisterUnknownBarcode(null)}
+        onInwardDraftReady={(payload: InwardBarcodeNewItemPayload) => {
+          const newCustomRow: InwardDraftRow = {
+            rowId: createRowId(),
+            itemId: '',
+            quantity: payload.convertedQuantity,
+            rate: payload.unitRate,
+            isRateManuallyEdited: true,
+            stockTreatment: 'ADD_TO_INVENTORY',
+            isCustomItem: true,
+            customName: payload.name,
+            customUnit: payload.unit,
+            customCategory: payload.category,
+            customBarcode: payload.barcode,
+            customBarcodeFormat: payload.barcodeFormat,
+            customInternalItemCode: payload.internalItemCode,
+            customDepartmentId: payload.departmentId,
+            customDepartmentName: payload.departmentName,
+            customMinStock: payload.minimumStock,
+            scannedBarcode: payload.barcode,
+            barcodeFormat: payload.barcodeFormat,
+            scannedPackCount: payload.scannedPacks,
+            packageUnitLabel: payload.packageUnitLabel,
+            packageConversionFactor: payload.packageConversionFactor,
+            discountEnabled: false,
+            discountType: 'PERCENT',
+            discountValue: 0,
+            gstEnabled: false,
+            gstPercent: 0,
+            hsnSac: '',
+          };
+          setRows((prev) =>
+            prev.length === 1 && !prev[0].itemId && !prev[0].isCustomItem
+              ? [newCustomRow]
+              : [...prev, newCustomRow]
+          );
+          setRegisterUnknownBarcode(null);
+        }}
+        onLinkedExistingItem={(linked) => {
+          const conv = Math.max(0.001, Number(linked.packageConversionFactor) || 1);
+          const qtyToAdd = computeConvertedStockQuantity(1, conv);
+          const newRow: InwardDraftRow = {
+            rowId: createRowId(),
+            itemId: linked.id,
+            quantity: qtyToAdd,
+            rate: getEffectiveCurrentItemRate(linked),
+            isRateManuallyEdited: false,
+            stockTreatment: 'ADD_TO_INVENTORY',
+            isCustomItem: false,
+            scannedBarcode: linked.barcode,
+            barcodeFormat: linked.barcodeFormat,
+            scannedPackCount: 1,
+            packageUnitLabel: linked.packageUnitLabel || linked.unit,
+            packageConversionFactor: conv,
+            discountEnabled: false,
+            discountType: 'PERCENT',
+            discountValue: 0,
+            gstEnabled: false,
+            gstPercent: 0,
+            hsnSac: '',
+          };
+          setRows((prev) =>
+            prev.length === 1 && !prev[0].itemId && !prev[0].isCustomItem
+              ? [newRow]
+              : [...prev, newRow]
+          );
+          setRegisterUnknownBarcode(null);
+        }}
+      />
+
+      {/* Scan History Audit Modal */}
+      <ScanHistoryModal
+        isOpen={isScanHistoryOpen}
+        restaurantId={activeRestaurantId || ''}
+        onClose={() => setIsScanHistoryOpen(false)}
+      />
     </div>
   );
 };

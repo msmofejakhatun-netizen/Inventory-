@@ -4,6 +4,7 @@ export type PermissionKey =
   | 'view_dashboard'
   | 'view_inventory'
   | 'manage_inventory'
+  | 'manage_barcodes'
   | 'adjust_stock'
   | 'view_purchases'
   | 'create_inward'
@@ -68,6 +69,12 @@ export const PERMISSION_DEFINITIONS: PermissionDefinition[] = [
     key: 'manage_inventory',
     label: 'Manage Items & Rates',
     description: 'Create, edit, archive, or delete master inventory items',
+    category: 'Inventory',
+  },
+  {
+    key: 'manage_barcodes',
+    label: 'Manage & Scan Barcodes / QR',
+    description: 'Scan barcodes, register unassigned barcodes, and print labels',
     category: 'Inventory',
   },
   {
@@ -208,6 +215,7 @@ const OWNER_DEFAULTS: RolePermissionsMap = {
   view_dashboard: true,
   view_inventory: true,
   manage_inventory: true,
+  manage_barcodes: true,
   adjust_stock: true,
   view_purchases: true,
   create_inward: true,
@@ -238,6 +246,7 @@ const MANAGER_DEFAULTS: RolePermissionsMap = {
   view_dashboard: true,
   view_inventory: true,
   manage_inventory: true,
+  manage_barcodes: true,
   adjust_stock: true,
   view_purchases: true,
   create_inward: true,
@@ -268,6 +277,7 @@ const STOREKEEPER_DEFAULTS: RolePermissionsMap = {
   view_dashboard: true,
   view_inventory: true,
   manage_inventory: false,
+  manage_barcodes: true,
   adjust_stock: true,
   view_purchases: true,
   create_inward: true,
@@ -298,6 +308,7 @@ const DEPARTMENT_STAFF_DEFAULTS: RolePermissionsMap = {
   view_dashboard: true,
   view_inventory: true,
   manage_inventory: false,
+  manage_barcodes: false,
   adjust_stock: false,
   view_purchases: false,
   create_inward: false,
@@ -350,7 +361,7 @@ export function resolveEffectivePermissions(
   customPermissions?: CustomPermissionsMap | null
 ): RolePermissionsMap {
   if (!role || !VALID_USER_ROLES.has(role)) {
-    return { ...DEPARTMENT_STAFF_DEFAULTS, view_dashboard: false, view_inventory: false, view_issues: false, sign_issue_receipt: false, create_emergency_issue: false };
+    return { ...DEPARTMENT_STAFF_DEFAULTS, view_dashboard: false, view_inventory: false, manage_barcodes: false, view_issues: false, sign_issue_receipt: false, create_emergency_issue: false };
   }
   if (role === 'OWNER') {
     return { ...OWNER_DEFAULTS };
@@ -468,3 +479,32 @@ export function canCallerManageMember(params: {
     error: 'Only Restaurant Owners or Managers can manage team members.',
   };
 }
+
+/**
+ * Only OWNER/MANAGER (or users granted `manage_inventory`) can edit/replace an existing barcode.
+ */
+export function canReplaceExistingBarcode(
+  role: UserRole | null | undefined,
+  customPermissions?: CustomPermissionsMap | null
+): boolean {
+  if (!role) return false;
+  if (role === 'OWNER' || role === 'MANAGER') return true;
+  return hasEffectivePermission(role, customPermissions, 'manage_inventory');
+}
+
+/**
+ * OWNER, MANAGER, and STOREKEEPER (with `manage_barcodes`) can assign/register a barcode
+ * to an item that doesn't have one yet, generate labels, and scan stock.
+ */
+export function canRegisterItemBarcode(
+  role: UserRole | null | undefined,
+  customPermissions?: CustomPermissionsMap | null
+): boolean {
+  if (!role) return false;
+  if (role === 'OWNER' || role === 'MANAGER') return true;
+  return (
+    hasEffectivePermission(role, customPermissions, 'manage_barcodes') ||
+    hasEffectivePermission(role, customPermissions, 'manage_inventory')
+  );
+}
+

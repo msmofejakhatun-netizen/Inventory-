@@ -20,6 +20,11 @@ app.use(
   })
 );
 
+app.use((_req, res, next) => {
+  res.setHeader('Permissions-Policy', 'camera=*');
+  next();
+});
+
 // API routes
 app.use('/api', apiRouter);
 
