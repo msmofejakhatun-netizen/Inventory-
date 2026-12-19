@@ -2270,14 +2270,15 @@ export async function handleVercelNodeRequest(
   app: express.Express,
   req: IncomingMessage,
   res: ServerResponse,
-  overrideUrl?: string
+  overrideUrl?: string,
+  maxBodyBytes: number = 1024 * 1024
 ): Promise<void> {
   const reqAny = req as any;
   const method = (req.method || 'GET').toUpperCase();
 
   if (method !== 'GET' && method !== 'HEAD' && !reqAny.rawBody) {
     if (req.readable && !req.readableEnded) {
-      const MAX_RAW_BODY_BYTES = 1024 * 1024; // 1 MiB cap for webhook & API JSON bodies
+      const MAX_RAW_BODY_BYTES = Math.max(1024 * 1024, Number(maxBodyBytes) || 1024 * 1024);
       const chunks: Buffer[] = [];
       let totalBytes = 0;
       for await (const chunk of req) {
@@ -2286,7 +2287,14 @@ export async function handleVercelNodeRequest(
         if (totalBytes > MAX_RAW_BODY_BYTES) {
           res.statusCode = 413;
           res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ received: false, error: 'Request payload too large.' }));
+          res.end(
+            JSON.stringify({
+              ok: false,
+              received: false,
+              code: 'FILE_TOO_LARGE',
+              error: 'Request payload too large. Maximum supported invoice upload is 20 MB.',
+            })
+          );
           return;
         }
         chunks.push(bufChunk);

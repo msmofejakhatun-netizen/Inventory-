@@ -31,5 +31,6 @@ function normalizeProcurementUrl(rawUrl?: string): string {
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   const targetUrl = normalizeProcurementUrl(req.url);
-  return handleVercelNodeRequest(procurementApp, req, res, targetUrl);
+  const maxBodyBytes = targetUrl.includes('scan-invoice') ? 25 * 1024 * 1024 : 2 * 1024 * 1024;
+  return handleVercelNodeRequest(procurementApp, req, res, targetUrl, maxBodyBytes);
 }

@@ -425,7 +425,13 @@ export interface Purchase {
   lastCorrectionAt?: string;
   lastCorrectionId?: string;
   invoiceImageUrl?: string;
+  billPhotoUrl?: string;
   invoiceImagePath?: string;
+  invoiceFileName?: string;
+  invoiceMimeType?: string;
+  overallDiscountAmount?: number;
+  aiScanUsed?: boolean;
+  aiScanConfidence?: 'HIGH' | 'MEDIUM' | 'LOW';
   recordedByUid: string;
   recordedByName: string;
   restaurantId: string;

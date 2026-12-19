@@ -27,6 +27,8 @@ import {
   PackagePlus,
   RotateCcw,
   History,
+  Sparkles,
+  FileText,
 } from 'lucide-react';
 import {
   collection,
@@ -46,6 +48,7 @@ import {
   PurchaseOrderStatus,
   BillVerificationAuditEntry,
   RemovedVerificationItemSnapshot,
+  Purchase,
 } from '../types';
 import {
   createPurchaseOrder,
@@ -93,6 +96,11 @@ import {
   type ItemTaxDiscountControlValues,
 } from '../components/purchaseOrders/ItemTaxDiscountEditor';
 import type { ReceiveInvoicePricingMode } from '../types';
+import {
+  AiInvoiceApplyPayload,
+  AiInvoiceScannerModal,
+} from '../components/purchases/AiInvoiceScannerModal';
+import { findDuplicatePurchaseBill } from '../utils/invoiceScannerUtils';
 
 export function normalizePurchaseOrderStatus(rawStatus: any): PurchaseOrderStatus {
   if (!rawStatus) return 'DRAFT';
@@ -146,6 +154,16 @@ interface ReceiveModalState {
   auditHistory: BillVerificationAuditEntry[];
   isAddItemModalOpen: boolean;
   removeConfirmRowKey: string | null;
+  isAiScannerOpen: boolean;
+  overallDiscountAmount: number;
+  aiScanUsed: boolean;
+  aiScanConfidence?: 'HIGH' | 'MEDIUM' | 'LOW';
+  aiMatchSummary?: {
+    matchedCount: number;
+    mismatchedCount: number;
+    additionalCount: number;
+    unbilledCount: number;
+  } | null;
   invoiceImageFile: File | null;
   invoiceImagePreview: string | null;
   isOverride: boolean;
@@ -167,6 +185,7 @@ export const PurchaseOrdersView: React.FC = () => {
   const [orders, setOrders] = useState<PurchaseOrder[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [items, setItems] = useState<Item[]>([]);
+  const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Filter state
@@ -263,6 +282,11 @@ export const PurchaseOrdersView: React.FC = () => {
     auditHistory: [],
     isAddItemModalOpen: false,
     removeConfirmRowKey: null,
+    isAiScannerOpen: false,
+    overallDiscountAmount: 0,
+    aiScanUsed: false,
+    aiScanConfidence: undefined,
+    aiMatchSummary: null,
     invoiceImageFile: null,
     invoiceImagePreview: null,
     isOverride: false,
@@ -333,10 +357,23 @@ export const PurchaseOrdersView: React.FC = () => {
       (err) => console.error('Failed to load items for PO:', err)
     );
 
+    const unsubPurchases = onSnapshot(
+      query(
+        collection(db, 'restaurants', activeRestaurantId, 'purchases'),
+        orderBy('createdAt', 'desc'),
+        limit(150)
+      ),
+      (snap) => {
+        setPurchases(snap.docs.map((d) => ({ ...(d.data() as Purchase), id: d.id })));
+      },
+      (err) => console.warn('Could not listen to purchases for duplicate check:', err)
+    );
+
     return () => {
       unsubOrders();
       unsubVendors();
       unsubItems();
+      unsubPurchases();
     };
   }, [activeRestaurantId]);
 
@@ -946,6 +983,11 @@ Please confirm receipt and delivery schedule.`;
         : [],
       isAddItemModalOpen: false,
       removeConfirmRowKey: null,
+      isAiScannerOpen: false,
+      overallDiscountAmount: 0,
+      aiScanUsed: false,
+      aiScanConfidence: undefined,
+      aiMatchSummary: null,
       invoiceImageFile: null,
       invoiceImagePreview: isReadOnlyReceived && po.invoiceImageUrl ? po.invoiceImageUrl : null,
       isOverride: false,
@@ -954,6 +996,158 @@ Please confirm receipt and delivery schedule.`;
       confirmPoDifference: false,
       validationError: null,
       isSubmitting: false,
+    });
+  };
+
+  const handleApplyAiScanToReceiveModal = (payload: AiInvoiceApplyPayload) => {
+    const actorUid = user?.uid || 'system';
+    const actorName = userProfile?.name || user?.displayName || 'Authorized User';
+    const nowIso = new Date().toISOString();
+
+    setReceiveModal((prev) => {
+      const poBaseRows = prev.items.filter((row) => !row.addedDuringBillVerification);
+      const matchedByPoIdx = new Map<number, (typeof payload.items)[number]>();
+      const extraScannedRows: (typeof payload.items) = [];
+
+      let matchedCount = 0;
+      let mismatchedCount = 0;
+
+      payload.items.forEach((scannedRow) => {
+        if (
+          typeof scannedRow.matchedPoItemIndex === 'number' &&
+          scannedRow.matchedPoItemIndex >= 0 &&
+          !matchedByPoIdx.has(scannedRow.matchedPoItemIndex)
+        ) {
+          matchedByPoIdx.set(scannedRow.matchedPoItemIndex, scannedRow);
+          if (scannedRow.poMatchCategory === 'MATCHED') matchedCount += 1;
+          else mismatchedCount += 1;
+        } else {
+          extraScannedRows.push(scannedRow);
+        }
+      });
+
+      const updatedPoRows: VerificationLineRow[] = poBaseRows.map((row, idx) => {
+        const matched = matchedByPoIdx.get(idx);
+        if (!matched) {
+          return {
+            ...row,
+            newlyReceivedQty: 0,
+          };
+        }
+        return {
+          ...row,
+          newlyReceivedQty: matched.quantity,
+          actualRate: matched.rate,
+          discountEnabled: matched.discountEnabled,
+          discountType: matched.discountType,
+          discountValue: matched.discountValue,
+          gstEnabled: matched.gstEnabled,
+          gstPercent: matched.gstPercent,
+          hsnSac: matched.hsnSac || row.hsnSac,
+          removedFromBillVerification: false,
+          removalReason: undefined,
+          removedByUid: undefined,
+          removedByName: undefined,
+          removedAt: undefined,
+        };
+      });
+
+      const newExtraAuditEntries: BillVerificationAuditEntry[] = [];
+      const addedVerificationRows: VerificationLineRow[] = extraScannedRows.map((ex, idx) => {
+        const resolvedItemId =
+          !ex.isCustomItem && ex.inventoryItemId
+            ? ex.inventoryItemId
+            : `custom_ai_${Date.now()}_${idx}`;
+        const createInventoryMaster =
+          !ex.isCustomItem || ex.stockTreatment === 'ADD_TO_INVENTORY';
+        const addedReason = 'Detected on scanned supplier invoice (missing from PO)';
+
+        newExtraAuditEntries.push(
+          createBillVerificationAuditEntry({
+            action: 'ITEM_ADDED',
+            itemId: resolvedItemId,
+            itemName: ex.itemName,
+            unit: ex.unit || 'Unit',
+            originalQty: 0,
+            updatedQty: ex.quantity,
+            reason: addedReason,
+            isPoItem: false,
+            isAddedItem: true,
+            isCustomItem: ex.isCustomItem,
+            createInventoryMaster,
+            actorUid,
+            actorName,
+            timestamp: nowIso,
+          })
+        );
+
+        return {
+          rowKey: `added_ai_${resolvedItemId}_${idx}`,
+          itemId: resolvedItemId,
+          itemName: ex.itemName,
+          unit: ex.unit || 'Unit',
+          orderedQty: 0,
+          previouslyReceivedQty: 0,
+          newlyReceivedQty: ex.quantity,
+          estimatedRate: 0,
+          actualRate: ex.rate,
+          poDiscountEnabled: false,
+          poDiscountType: 'PERCENT',
+          poDiscountValue: 0,
+          poGstEnabled: false,
+          poGstPercent: 0,
+          poHsnSac: '',
+          discountEnabled: ex.discountEnabled,
+          discountType: ex.discountType,
+          discountValue: ex.discountValue,
+          gstEnabled: ex.gstEnabled,
+          gstPercent: ex.gstPercent,
+          hsnSac: ex.hsnSac,
+          addedDuringBillVerification: true,
+          isCustomItem: ex.isCustomItem,
+          createInventoryMaster,
+          addedReason,
+          addedByUid: actorUid,
+          addedByName: actorName,
+          addedAt: nowIso,
+        };
+      });
+
+      const mergedItems = [...updatedPoRows, ...addedVerificationRows];
+      const nextFinal = recomputeReceiveFinalTotal(
+        mergedItems,
+        payload.supplyType,
+        payload.roundOffMode,
+        payload.manualRoundOff
+      );
+      const unbilledCount = poBaseRows.filter((_, idx) => !matchedByPoIdx.has(idx)).length;
+
+      return {
+        ...prev,
+        isAiScannerOpen: false,
+        billNumber: payload.invoiceNumber || prev.billNumber,
+        billDate: payload.invoiceDate || prev.billDate,
+        pricingMode: 'ACTUAL_SUPPLIER_INVOICE',
+        supplyType: payload.supplyType,
+        roundOffMode: payload.roundOffMode,
+        manualRoundOff: payload.manualRoundOff,
+        overallDiscountAmount: payload.overallDiscountAmount,
+        aiScanUsed: true,
+        aiScanConfidence: payload.aiConfidence,
+        aiMatchSummary: {
+          matchedCount,
+          mismatchedCount,
+          additionalCount: addedVerificationRows.length,
+          unbilledCount,
+        },
+        items: mergedItems,
+        auditHistory: [...prev.auditHistory, ...newExtraAuditEntries],
+        invoiceImageFile: payload.attachedFile || prev.invoiceImageFile,
+        invoiceImagePreview: payload.attachedPreviewUrl || prev.invoiceImagePreview,
+        vendorInvoiceTotal: payload.printedGrandTotal || nextFinal,
+        vendorTotalManuallyEdited: Boolean(payload.printedGrandTotal),
+        validationError: null,
+      };
     });
   };
 
@@ -1314,6 +1508,13 @@ Please confirm receipt and delivery schedule.`;
 
   const hasPriceHike = priceHikedItems.length > 0;
 
+  const receiveDuplicateCheck = findDuplicatePurchaseBill({
+    billNumber: receiveModal.billNumber,
+    vendorId: receiveModal.po?.vendorId,
+    vendorName: receiveModal.po?.vendorName,
+    purchases,
+  });
+
   const handleConfirmReceiveOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeRestaurantId || !receiveModal.po) return;
@@ -1333,6 +1534,11 @@ Please confirm receipt and delivery schedule.`;
 
     if (!receiveModal.billNumber.trim()) {
       setErr('Please enter the Vendor Invoice / Bill Number.');
+      return;
+    }
+
+    if (receiveDuplicateCheck.isDuplicate) {
+      setErr(receiveDuplicateCheck.reason);
       return;
     }
 
@@ -1458,9 +1664,11 @@ Please confirm receipt and delivery schedule.`;
         removedItems: removedSnapshots,
       });
 
-      // Upload invoice image if provided
+      // Upload invoice photo/PDF if provided
       let invoiceImageUrl = '';
       let invoiceImagePath = '';
+      let invoiceFileName = receiveModal.invoiceImageFile?.name || '';
+      let invoiceMimeType = receiveModal.invoiceImageFile?.type || '';
 
       if (receiveModal.invoiceImageFile) {
         const uploadRes = await uploadInvoiceImage(
@@ -1470,6 +1678,8 @@ Please confirm receipt and delivery schedule.`;
         );
         invoiceImageUrl = uploadRes.downloadUrl;
         invoiceImagePath = uploadRes.storagePath;
+        invoiceFileName = uploadRes.fileName;
+        invoiceMimeType = uploadRes.mimeType;
       }
 
       // Format payload for atomic receive transaction
@@ -1538,6 +1748,12 @@ Please confirm receipt and delivery schedule.`;
             : 'Normal inward receipt'),
         invoiceImageUrl,
         invoiceImagePath,
+        invoiceFileName: invoiceFileName || undefined,
+        invoiceMimeType: invoiceMimeType || undefined,
+        overallDiscountAmount:
+          receiveModal.overallDiscountAmount > 0 ? receiveModal.overallDiscountAmount : undefined,
+        aiScanUsed: receiveModal.aiScanUsed || undefined,
+        aiScanConfidence: receiveModal.aiScanConfidence,
         items: lineItems,
         removedItems: removedSnapshots,
         billVerificationAuditHistory: finalAuditHistory,
@@ -2784,21 +3000,67 @@ Please confirm receipt and delivery schedule.`;
                 </div>
               </div>
 
-              {/* Upload Bill / Invoice Photo */}
+              {/* AI Supplier Bill Scanner + PO Match Banner */}
+              {!isReadOnlyReceived && (
+                <div className="p-3.5 rounded-xl bg-indigo-50/60 border border-indigo-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-bold text-indigo-950">
+                        AI Supplier Bill Scanner &amp; PO Matcher
+                      </span>
+                      {receiveModal.aiScanUsed && receiveModal.aiMatchSummary && (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-white border border-indigo-200 text-indigo-900">
+                          Matched: {receiveModal.aiMatchSummary.matchedCount} · Mismatched:{' '}
+                          {receiveModal.aiMatchSummary.mismatchedCount} · Additional:{' '}
+                          {receiveModal.aiMatchSummary.additionalCount}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-indigo-800">
+                      Scan supplier PDF, gallery photo, or camera shot to auto-fill billed quantities, rates, item-wise GST, and additional items.
+                    </p>
+                  </div>
+                  <button
+                    id="po-receive-ai-scan-btn"
+                    type="button"
+                    onClick={() =>
+                      setReceiveModal((prev) => ({
+                        ...prev,
+                        isAiScannerOpen: true,
+                        validationError: null,
+                      }))
+                    }
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0D2149] hover:bg-[#16336e] text-white text-xs font-bold shadow-2xs shrink-0"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-[#FF5A1F]" />
+                    Scan Supplier Bill (AI)
+                  </button>
+                </div>
+              )}
+
+              {/* Duplicate Bill Alert */}
+              {!isReadOnlyReceived && receiveDuplicateCheck.isDuplicate && (
+                <div className="p-3 bg-rose-50 border border-rose-300 rounded-xl flex items-start gap-2 text-xs text-rose-900">
+                  <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{receiveDuplicateCheck.reason}</span>
+                </div>
+              )}
+
+              {/* Upload Bill / Invoice PDF or Photo */}
               {!isReadOnlyReceived ? (
                 <div className="p-3 border border-stone-200 rounded-xl space-y-2">
                   <div className="flex items-center justify-between">
                     <label className="text-xs font-bold text-stone-700 uppercase tracking-wider flex items-center gap-1.5">
                       <Camera className="w-3.5 h-3.5 text-stone-500" />
-                      Upload Bill / Invoice Photo (Camera or File)
+                      Original Supplier Bill (PDF or Photo)
                     </label>
-                    {receiveModal.invoiceImagePreview && (
+                    {(receiveModal.invoiceImagePreview || receiveModal.invoiceImageFile) && (
                       <button
                         type="button"
                         onClick={handleRemoveImage}
                         className="text-xs text-rose-600 hover:underline flex items-center gap-1"
                       >
-                        <X className="w-3 h-3" /> Remove Photo
+                        <X className="w-3 h-3" /> Remove Attachment
                       </button>
                     )}
                   </div>
@@ -2807,20 +3069,30 @@ Please confirm receipt and delivery schedule.`;
                     <input
                       type="file"
                       ref={fileInputRef}
-                      accept="image/*"
-                      capture="environment"
+                      accept="application/pdf,image/*"
                       onChange={handleImageSelect}
                       className="text-xs text-stone-500 file:mr-2 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-stone-100 file:text-stone-700 hover:file:bg-stone-200 cursor-pointer"
                     />
-                    {receiveModal.invoiceImagePreview && (
+                    {(receiveModal.invoiceImagePreview || receiveModal.invoiceImageFile) && (
                       <div className="flex items-center gap-2">
-                        <img
-                          src={receiveModal.invoiceImagePreview}
-                          alt="Invoice Preview"
-                          className="w-12 h-12 object-cover rounded-lg border border-stone-300"
-                        />
+                        {receiveModal.invoiceImageFile &&
+                        (receiveModal.invoiceImageFile.type === 'application/pdf' ||
+                          receiveModal.invoiceImageFile.name.toLowerCase().endsWith('.pdf')) ? (
+                          <div className="px-2.5 py-1.5 rounded-lg bg-stone-100 border border-stone-300 flex items-center gap-1.5 text-xs font-mono text-stone-800">
+                            <FileText className="w-4 h-4 text-rose-600 shrink-0" />
+                            <span className="truncate max-w-[180px]">
+                              {receiveModal.invoiceImageFile.name}
+                            </span>
+                          </div>
+                        ) : receiveModal.invoiceImagePreview ? (
+                          <img
+                            src={receiveModal.invoiceImagePreview}
+                            alt="Invoice Preview"
+                            className="w-12 h-12 object-cover rounded-lg border border-stone-300"
+                          />
+                        ) : null}
                         <span className="text-[11px] text-emerald-700 font-medium">
-                          Photo attached
+                          Bill file attached
                         </span>
                       </div>
                     )}
@@ -2828,14 +3100,13 @@ Please confirm receipt and delivery schedule.`;
                 </div>
               ) : receiveModal.invoiceImagePreview ? (
                 <div className="p-3 border border-stone-200 rounded-xl flex items-center justify-between text-xs">
-                  <span className="font-semibold text-stone-700">Uploaded Invoice Image</span>
+                  <span className="font-semibold text-stone-700">Uploaded Original Supplier Bill</span>
                   <a
                     href={receiveModal.invoiceImagePreview}
-                    target="_blank"
-                    rel="noreferrer"
+                    download={receiveModal.po?.billNumber ? `bill_${receiveModal.po.billNumber}` : 'supplier_bill'}
                     className="inline-flex items-center gap-1 text-teal-700 hover:underline font-semibold"
                   >
-                    <ExternalLink className="w-3.5 h-3.5" /> Open Bill Photo
+                    <ExternalLink className="w-3.5 h-3.5" /> Download / View Bill
                   </a>
                 </div>
               ) : null}
@@ -3447,6 +3718,33 @@ Please confirm receipt and delivery schedule.`;
                 />
               );
             })()}
+
+            {/* Stacked AI Supplier Bill Scanner inside PO Receive Modal */}
+            <AiInvoiceScannerModal
+              isOpen={receiveModal.isAiScannerOpen}
+              mode="PO_RECEIVE"
+              restaurantId={activeRestaurantId || ''}
+              currencySymbol={currencySymbol}
+              vendors={vendors}
+              items={items}
+              purchases={purchases}
+              purchaseOrder={receiveModal.po}
+              defaultDateKey={
+                receiveModal.billDate ||
+                getLocalDateKey(new Date(), activeRestaurant?.timezone)
+              }
+              onClose={() =>
+                setReceiveModal((prev) => ({ ...prev, isAiScannerOpen: false }))
+              }
+              onApply={handleApplyAiScanToReceiveModal}
+              onAttachFileOnly={(file, previewUrl) =>
+                setReceiveModal((prev) => ({
+                  ...prev,
+                  invoiceImageFile: file,
+                  invoiceImagePreview: previewUrl,
+                }))
+              }
+            />
           </Modal>
         );
       })()}

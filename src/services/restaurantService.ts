@@ -40,6 +40,7 @@ import {
   type IssueEditLineInput,
   type IssueEditPlanResult,
 } from '../utils/issueCorrection';
+import { findDuplicatePurchaseBill } from '../utils/invoiceScannerUtils';
 import {
   computePoVsInvoiceReconciliation,
   computePurchaseDocumentTotals,
@@ -353,6 +354,13 @@ export async function executePurchaseTransaction(
     paymentStatus: 'unpaid' | 'partially_paid' | 'paid' | 'UNPAID' | 'PARTIALLY_PAID' | 'PAID';
     isOverride: boolean;
     overrideReason?: string;
+    invoiceImageUrl?: string;
+    invoiceImagePath?: string;
+    invoiceFileName?: string;
+    invoiceMimeType?: string;
+    overallDiscountAmount?: number;
+    aiScanUsed?: boolean;
+    aiScanConfidence?: 'HIGH' | 'MEDIUM' | 'LOW';
     items: PurchaseTransactionLineInput[];
     recordedByUid: string;
     recordedByName: string;
@@ -366,6 +374,28 @@ export async function executePurchaseTransaction(
   const roundOffMode: RoundOffMode = purchaseData.roundOffMode
     ? normalizeRoundOffMode(purchaseData.roundOffMode)
     : 'NONE';
+
+  // Prevent duplicate invoice entries (vendor + normalized bill number)
+  if (purchaseData.billNumber?.trim()) {
+    const existingVendorBillsSnap = await getDocs(
+      query(
+        getTenantCol(restaurantId, 'purchases'),
+        where('vendorId', '==', purchaseData.vendorId)
+      )
+    );
+    const existingVendorBills = existingVendorBillsSnap.docs.map(
+      (d) => ({ ...(d.data() as Purchase), id: d.id })
+    );
+    const dupCheck = findDuplicatePurchaseBill({
+      billNumber: purchaseData.billNumber,
+      vendorId: purchaseData.vendorId,
+      vendorName: purchaseData.vendorName,
+      purchases: existingVendorBills,
+    });
+    if (dupCheck.isDuplicate) {
+      throw new Error(dupCheck.reason);
+    }
+  }
 
   // Pre-generate new item refs and validate no silent duplicate names when creating new inventory items
   const newItemsRequested = purchaseData.items.filter(
@@ -915,6 +945,15 @@ export async function executePurchaseTransaction(
         overrideReason: purchaseData.overrideReason || '',
         itemsCount: normalizedItems.length,
         items: normalizedItems,
+        ...(purchaseData.invoiceImageUrl ? { invoiceImageUrl: purchaseData.invoiceImageUrl } : {}),
+        ...(purchaseData.invoiceImagePath ? { invoiceImagePath: purchaseData.invoiceImagePath } : {}),
+        ...(purchaseData.invoiceFileName ? { invoiceFileName: purchaseData.invoiceFileName } : {}),
+        ...(purchaseData.invoiceMimeType ? { invoiceMimeType: purchaseData.invoiceMimeType } : {}),
+        ...(purchaseData.overallDiscountAmount && purchaseData.overallDiscountAmount > 0
+          ? { overallDiscountAmount: purchaseData.overallDiscountAmount }
+          : {}),
+        ...(purchaseData.aiScanUsed ? { aiScanUsed: true } : {}),
+        ...(purchaseData.aiScanConfidence ? { aiScanConfidence: purchaseData.aiScanConfidence } : {}),
         recordedByUid: purchaseData.recordedByUid,
         recordedByName: purchaseData.recordedByName,
         restaurantId,
@@ -3264,6 +3303,11 @@ export interface ReceiveOrderTransactionParams {
   overrideReason?: string;
   invoiceImageUrl?: string;
   invoiceImagePath?: string;
+  invoiceFileName?: string;
+  invoiceMimeType?: string;
+  overallDiscountAmount?: number;
+  aiScanUsed?: boolean;
+  aiScanConfidence?: 'HIGH' | 'MEDIUM' | 'LOW';
   items: ReceiveOrderLineItem[];
   removedItems?: RemovedVerificationItemSnapshot[];
   billVerificationAuditHistory?: BillVerificationAuditEntry[];
@@ -3290,6 +3334,11 @@ export async function receivePurchaseOrderTransaction(
     overrideReason,
     invoiceImageUrl,
     invoiceImagePath,
+    invoiceFileName,
+    invoiceMimeType,
+    overallDiscountAmount,
+    aiScanUsed,
+    aiScanConfidence,
     items,
     removedItems = [],
     billVerificationAuditHistory = [],
@@ -3300,6 +3349,34 @@ export async function receivePurchaseOrderTransaction(
   } = params;
 
   try {
+    // Check duplicate invoice numbers against recorded bills before transaction
+    if (billNumber?.trim()) {
+      const prePoSnap = await getDoc(getTenantDoc(restaurantId, 'purchaseOrders', poId));
+      if (prePoSnap.exists()) {
+        const prePo = prePoSnap.data() as PurchaseOrder;
+        if (prePo.vendorId) {
+          const existingBillsSnap = await getDocs(
+            query(
+              getTenantCol(restaurantId, 'purchases'),
+              where('vendorId', '==', prePo.vendorId)
+            )
+          );
+          const existingBills = existingBillsSnap.docs.map(
+            (d) => ({ ...(d.data() as Purchase), id: d.id })
+          );
+          const dupCheck = findDuplicatePurchaseBill({
+            billNumber,
+            vendorId: prePo.vendorId,
+            vendorName: prePo.vendorName,
+            purchases: existingBills,
+          });
+          if (dupCheck.isDuplicate) {
+            throw new Error(dupCheck.reason);
+          }
+        }
+      }
+    }
+
     return await runTransaction(db, async (transaction) => {
       const now = new Date().toISOString();
       const poRef = getTenantDoc(restaurantId, 'purchaseOrders', poId);
@@ -4029,6 +4106,11 @@ export async function receivePurchaseOrderTransaction(
             : `Confirmed partial receipt #${receivingBatchNumber} of PO #${poData.poNumber} protected from direct edits`,
         invoiceImageUrl: invoiceImageUrl || '',
         invoiceImagePath: invoiceImagePath || '',
+        ...(invoiceFileName ? { invoiceFileName } : {}),
+        ...(invoiceMimeType ? { invoiceMimeType } : {}),
+        ...(overallDiscountAmount && overallDiscountAmount > 0 ? { overallDiscountAmount } : {}),
+        ...(aiScanUsed ? { aiScanUsed: true } : {}),
+        ...(aiScanConfidence ? { aiScanConfidence } : {}),
         recordedByUid,
         recordedByName,
         restaurantId,

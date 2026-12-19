@@ -1,8 +1,10 @@
 import express, { Request, Response } from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { GoogleGenAI } from '@google/genai';
 import { fromFirestoreFields, isValidTenantId } from './subscriptionCore.js';
 import {
   evaluatePlatformAdminAuthorization,
@@ -37,6 +39,7 @@ import {
   type IssueEditLineInput,
 } from '../src/utils/issueCorrection.js';
 import { hasEffectivePermission } from '../src/utils/rbac.js';
+import { normalizeRawAiInvoicePayload } from '../src/utils/invoiceScannerUtils.js';
 import type {
   BillCorrectionItemDelta,
   BillCorrectionRecord,
@@ -297,7 +300,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
   const nowMs = deps.nowMs || (() => Date.now());
   const router = express.Router();
 
-  router.use(express.json({ limit: '2mb' }));
+  router.use(express.json({ limit: '30mb' }));
 
   async function authenticateRequest(req: Request): Promise<
     | { ok: true; user: VerifiedProcurementUser; idToken: string; db: ProcurementFirestoreAdapter }
@@ -1953,6 +1956,831 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
     }
   });
 
+  // ============================================================================
+  // 5. AI PURCHASE INVOICE UPLOAD & OCR EXTRACTION
+  //    Supports multipart/form-data, raw binary streams, chunked uploads (>3 MB),
+  //    and JSON fallback up to 20 MB without server crashes or Base64 JSON bloat.
+  // ============================================================================
+  const MAX_INVOICE_FILE_BYTES = 20 * 1024 * 1024; // 20 MB raw invoice document limit
+  const MAX_INVOICE_CHUNK_BYTES = 3 * 1024 * 1024; // 3 MB max per chunk
+  const CHUNK_SESSION_TTL_MS = 15 * 60 * 1000;
+  const CHUNK_BASE_DIR = path.resolve(os.tmpdir(), 'stoqo-invoice-chunks');
+
+  const ALLOWED_INVOICE_MIME_TYPES = new Set([
+    'application/pdf',
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+  ]);
+
+  function normalizeInvoiceMimeType(rawMime: unknown, fileName?: string): string {
+    const lower = String(rawMime || '').split(';')[0].trim().toLowerCase();
+    if (lower === 'image/jpg') return 'image/jpeg';
+    if (ALLOWED_INVOICE_MIME_TYPES.has(lower)) return lower;
+    const ext = String(fileName || '').split('.').pop()?.toLowerCase() || '';
+    if (ext === 'pdf') return 'application/pdf';
+    if (ext === 'png') return 'image/png';
+    if (ext === 'webp') return 'image/webp';
+    if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+    return lower;
+  }
+
+  class UploadPayloadError extends Error {
+    status: number;
+    code: string;
+    constructor(status: number, code: string, message: string) {
+      super(message);
+      this.status = status;
+      this.code = code;
+    }
+  }
+
+  async function readRequestBinaryBuffer(req: Request, maxBytes: number): Promise<Buffer> {
+    const reqAny = req as any;
+    if (Buffer.isBuffer(reqAny.rawBody)) {
+      if (reqAny.rawBody.length > maxBytes) {
+        throw new UploadPayloadError(
+          413,
+          'FILE_TOO_LARGE',
+          `Uploaded payload exceeds the ${(maxBytes / (1024 * 1024)).toFixed(0)} MB maximum limit.`
+        );
+      }
+      return reqAny.rawBody;
+    }
+
+    const contentLengthHeader = Number(req.headers['content-length'] || 0);
+    if (Number.isFinite(contentLengthHeader) && contentLengthHeader > maxBytes) {
+      req.resume();
+      throw new UploadPayloadError(
+        413,
+        'FILE_TOO_LARGE',
+        `Uploaded file (${(contentLengthHeader / (1024 * 1024)).toFixed(1)} MB) exceeds the ${(maxBytes / (1024 * 1024)).toFixed(0)} MB limit.`
+      );
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        throw new UploadPayloadError(
+          413,
+          'FILE_TOO_LARGE',
+          `Uploaded file exceeds the ${(maxBytes / (1024 * 1024)).toFixed(0)} MB limit.`
+        );
+      }
+      chunks.push(buf);
+    }
+    return Buffer.concat(chunks);
+  }
+
+  function parseMultipartFormData(
+    rawBuf: Buffer,
+    contentTypeHeader: string
+  ): {
+    fields: Record<string, string>;
+    fileBuffer: Buffer | null;
+    fileName: string;
+    mimeType: string;
+  } {
+    const boundaryMatch = contentTypeHeader.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+    const boundary = boundaryMatch?.[1] || boundaryMatch?.[2] || '';
+    if (!boundary) {
+      throw new UploadPayloadError(400, 'INVALID_MULTIPART', 'Missing multipart boundary header.');
+    }
+
+    const boundaryMarker = Buffer.from(`--${boundary}`, 'latin1');
+    const crlfCrlf = Buffer.from('\r\n\r\n', 'latin1');
+    const fields: Record<string, string> = {};
+    let fileBuffer: Buffer | null = null;
+    let fileName = '';
+    let mimeType = '';
+
+    let pos = rawBuf.indexOf(boundaryMarker);
+    while (pos >= 0) {
+      pos += boundaryMarker.length;
+      // Closing boundary `--`
+      if (rawBuf[pos] === 0x2d && rawBuf[pos + 1] === 0x2d) break;
+      if (rawBuf[pos] === 0x0d && rawBuf[pos + 1] === 0x0a) pos += 2;
+
+      const nextBoundaryPos = rawBuf.indexOf(boundaryMarker, pos);
+      if (nextBoundaryPos < 0) break;
+
+      const headerEnd = rawBuf.indexOf(crlfCrlf, pos);
+      if (headerEnd < 0 || headerEnd > nextBoundaryPos) {
+        pos = nextBoundaryPos;
+        continue;
+      }
+
+      const headerText = rawBuf.subarray(pos, headerEnd).toString('utf8');
+      let bodyEnd = nextBoundaryPos;
+      if (rawBuf[bodyEnd - 2] === 0x0d && rawBuf[bodyEnd - 1] === 0x0a) {
+        bodyEnd -= 2;
+      }
+      const partBody = rawBuf.subarray(headerEnd + 4, bodyEnd);
+
+      const dispMatch = headerText.match(/content-disposition:\s*form-data;([^\r\n]+)/i);
+      const dispAttrs = dispMatch?.[1] || '';
+      const nameMatch = dispAttrs.match(/\bname="([^"]+)"/i);
+      const fieldName = nameMatch?.[1] || '';
+      const fileNameMatch = dispAttrs.match(/\bfilename="([^"]*)"/i);
+      const partMimeMatch = headerText.match(/content-type:\s*([^\r\n;]+)/i);
+
+      if (fileNameMatch) {
+        if (!fileBuffer || fieldName === 'file') {
+          fileBuffer = partBody;
+          fileName = fileNameMatch[1] || 'invoice';
+          mimeType = (partMimeMatch?.[1] || '').trim().toLowerCase();
+        }
+      } else if (fieldName) {
+        fields[fieldName] = partBody.toString('utf8');
+      }
+
+      pos = nextBoundaryPos;
+    }
+
+    return { fields, fileBuffer, fileName, mimeType };
+  }
+
+  function resolveSafeChunkSessionDir(uid: string, uploadId: string): string {
+    if (!/^[a-zA-Z0-9_-]{8,64}$/.test(uploadId)) {
+      throw new UploadPayloadError(400, 'INVALID_UPLOAD_ID', 'Invalid upload session identifier.');
+    }
+    const safeUid = sanitizeIdPart(uid) || 'user';
+    const sessionDir = path.resolve(CHUNK_BASE_DIR, `${safeUid}_${uploadId}`);
+    if (!sessionDir.startsWith(CHUNK_BASE_DIR + path.sep)) {
+      throw new UploadPayloadError(400, 'INVALID_UPLOAD_ID', 'Invalid chunk session path.');
+    }
+    return sessionDir;
+  }
+
+  async function pruneExpiredChunkSessions(): Promise<void> {
+    try {
+      if (!fs.existsSync(CHUNK_BASE_DIR)) return;
+      const entries = await fs.promises.readdir(CHUNK_BASE_DIR, { withFileTypes: true });
+      const cutoff = Date.now() - CHUNK_SESSION_TTL_MS;
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const dirPath = path.resolve(CHUNK_BASE_DIR, entry.name);
+        if (!dirPath.startsWith(CHUNK_BASE_DIR + path.sep)) continue;
+        try {
+          const stat = await fs.promises.stat(dirPath);
+          if (stat.mtimeMs < cutoff) {
+            await fs.promises.rm(dirPath, { recursive: true, force: true });
+          }
+        } catch {
+          // ignore concurrent cleanup
+        }
+      }
+    } catch {
+      // non-fatal cleanup
+    }
+  }
+
+  async function authorizeInvoiceScanRequest(req: Request, restaurantId: string) {
+    const auth = await authenticateRequest(req);
+    if (auth.ok === false) {
+      return { ok: false as const, status: auth.status, code: auth.code, error: auth.error };
+    }
+    if (!isValidTenantId(restaurantId)) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'INVALID_REQUEST',
+        error: 'Valid restaurantId is required.',
+      };
+    }
+
+    const ctx = await resolveTenantContext(auth.db, restaurantId, auth.user);
+    if (!ctx.restaurant || ctx.isDeleted) {
+      return { ok: false as const, status: 404, code: 'RESTAURANT_NOT_FOUND', error: 'Restaurant not found.' };
+    }
+    if (!ctx.role && !ctx.isSuperAdmin) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'CROSS_TENANT_FORBIDDEN',
+        error: 'You do not have access to this restaurant.',
+      };
+    }
+
+    const actorRole = String(ctx.role || 'DEPARTMENT_STAFF').toUpperCase() as UserRole;
+    const canScan =
+      ctx.isSuperAdmin ||
+      ['OWNER', 'MANAGER', 'STOREKEEPER'].includes(actorRole) ||
+      hasEffectivePermission(actorRole, ctx.member?.permissions, 'create_inward') ||
+      hasEffectivePermission(actorRole, ctx.member?.permissions, 'receive_po');
+
+    if (!canScan) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: 'ROLE_FORBIDDEN',
+        error: 'Only Owner, Manager, Storekeeper, or authorized procurement staff can scan invoices.',
+      };
+    }
+
+    if (!ctx.isEntitled && !ctx.isSuperAdmin) {
+      return {
+        ok: false as const,
+        status: 402,
+        code: 'SUBSCRIPTION_REQUIRED',
+        error: 'An active subscription or trial is required to use AI invoice scanning.',
+      };
+    }
+
+    return { ok: true as const, user: auth.user };
+  }
+
+  async function extractInvoiceWithGemini(params: {
+    fileBuffer: Buffer;
+    mimeType: string;
+    fileName: string;
+    mode?: string;
+    expectedVendorName?: string;
+    poNumber?: string;
+  }) {
+    const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
+    if (!geminiApiKey) {
+      throw new UploadPayloadError(
+        503,
+        'AI_UNAVAILABLE',
+        'AI invoice scanner service is currently unavailable. You can attach the file and enter details manually.'
+      );
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey: geminiApiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+    const INVOICE_EXTRACTION_SCHEMA = {
+      type: 'object',
+      properties: {
+        vendorName: { type: 'string', description: 'Supplier / vendor business name printed at top of invoice.' },
+        vendorGstin: { type: 'string', description: 'Supplier 15-character GSTIN if printed, else empty string.' },
+        invoiceNumber: { type: 'string', description: 'Tax invoice / bill number (e.g. INV-1024).' },
+        invoiceDate: { type: 'string', description: 'Invoice date normalized as YYYY-MM-DD, or empty string if unreadable.' },
+        supplyType: {
+          type: 'string',
+          enum: ['INTRA_STATE', 'INTER_STATE'],
+          description: 'INTRA_STATE when CGST+SGST apply or same state; INTER_STATE when IGST applies.',
+        },
+        overallDiscountAmount: {
+          type: 'number',
+          description: 'Overall invoice-level discount amount in currency (excluding line-item discounts). 0 if none.',
+        },
+        overallDiscountPercent: {
+          type: 'number',
+          description: 'Overall invoice discount percentage if explicitly printed. 0 if none.',
+        },
+        taxableTotal: { type: 'number', description: 'Total taxable value before GST.' },
+        cgstTotal: { type: 'number', description: 'Total CGST amount across invoice (0 if inter-state).' },
+        sgstTotal: { type: 'number', description: 'Total SGST amount across invoice (0 if inter-state).' },
+        igstTotal: { type: 'number', description: 'Total IGST amount across invoice (0 if intra-state).' },
+        totalGst: { type: 'number', description: 'Sum of all GST taxes (CGST+SGST or IGST).' },
+        roundOff: { type: 'number', description: 'Signed round-off adjustment printed on invoice (can be negative, 0 if none).' },
+        grandTotal: { type: 'number', description: 'Final printed net invoice payable amount.' },
+        pageCount: { type: 'number', description: 'Number of invoice pages read (1 for single image/page).' },
+        overallConfidence: {
+          type: 'string',
+          enum: ['HIGH', 'MEDIUM', 'LOW'],
+          description: 'Overall extraction certainty based on print clarity and total reconciliation.',
+        },
+        uncertainFields: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'List of header field names that were blurry, partially obscured, or inferred.',
+        },
+        warnings: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Human-readable notes about blurry lines, missing totals, or handwritten edits.',
+        },
+        items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              itemName: { type: 'string', description: 'Exact product / ingredient / service description.' },
+              hsnSac: { type: 'string', description: 'HSN or SAC code for this line item, or empty string.' },
+              quantity: { type: 'number', description: 'Billed quantity.' },
+              unit: { type: 'string', description: 'Unit of measure (kg, g, ltr, ml, pcs, box, bag, etc.).' },
+              rate: { type: 'number', description: 'Pre-tax per-unit purchase rate before line discount.' },
+              discountEnabled: { type: 'boolean', description: 'True if this item has a line-level discount.' },
+              discountType: { type: 'string', enum: ['PERCENT', 'FIXED'] },
+              discountValue: { type: 'number', description: 'Discount percentage or fixed amount as printed.' },
+              discountAmount: { type: 'number', description: 'Line discount monetary amount.' },
+              taxableAmount: { type: 'number', description: 'Line taxable value after line discount, before GST.' },
+              gstEnabled: { type: 'boolean', description: 'True if GST > 0% applies to this specific item.' },
+              gstPercent: { type: 'number', description: 'Total GST % specifically for THIS item (e.g. 2.5+2.5=5, 9+9=18, or 0).' },
+              cgstPercent: { type: 'number', description: 'Line CGST % (0 if IGST or GST exempt).' },
+              sgstPercent: { type: 'number', description: 'Line SGST % (0 if IGST or GST exempt).' },
+              igstPercent: { type: 'number', description: 'Line IGST % (0 if CGST+SGST or GST exempt).' },
+              cgstAmount: { type: 'number', description: 'Line CGST monetary amount.' },
+              sgstAmount: { type: 'number', description: 'Line SGST monetary amount.' },
+              igstAmount: { type: 'number', description: 'Line IGST monetary amount.' },
+              gstAmount: { type: 'number', description: 'Total GST monetary amount for this line.' },
+              finalAmount: { type: 'number', description: 'Line net amount including GST.' },
+              confidence: { type: 'string', enum: ['HIGH', 'MEDIUM', 'LOW'] },
+              uncertainFields: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Field names on this row that need user verification.',
+              },
+            },
+            required: [
+              'itemName',
+              'hsnSac',
+              'quantity',
+              'unit',
+              'rate',
+              'discountEnabled',
+              'discountType',
+              'discountValue',
+              'discountAmount',
+              'taxableAmount',
+              'gstEnabled',
+              'gstPercent',
+              'cgstPercent',
+              'sgstPercent',
+              'igstPercent',
+              'cgstAmount',
+              'sgstAmount',
+              'igstAmount',
+              'gstAmount',
+              'finalAmount',
+              'confidence',
+              'uncertainFields',
+            ],
+          },
+        },
+      },
+      required: [
+        'vendorName',
+        'vendorGstin',
+        'invoiceNumber',
+        'invoiceDate',
+        'supplyType',
+        'overallDiscountAmount',
+        'overallDiscountPercent',
+        'taxableTotal',
+        'cgstTotal',
+        'sgstTotal',
+        'igstTotal',
+        'totalGst',
+        'roundOff',
+        'grandTotal',
+        'pageCount',
+        'overallConfidence',
+        'uncertainFields',
+        'warnings',
+        'items',
+      ],
+    };
+
+    const systemInstruction =
+      'You are a high-precision Indian GST Purchase Invoice & Supplier Bill OCR extraction engine for STOQO restaurant procurement. ' +
+      'Extract EVERY line item across ALL pages accurately. Never summarize, skip, or invent items. ' +
+      'CRITICAL GST RULES: ' +
+      '1. Detect GST percentage PER INDIVIDUAL LINE ITEM (e.g. fresh milk/vegetables 0%, tea/oil/spices 5%, butter/cheese/ghee 12%, packaging/cleaning/equipment 18%). NEVER force one GST rate across all items when items have mixed rates. ' +
+      '2. If the invoice prints CGST % + SGST %, sum them into gstPercent (e.g. 2.5% CGST + 2.5% SGST -> gstPercent: 5, supplyType: INTRA_STATE). If IGST is printed -> supplyType: INTER_STATE, gstPercent = igstPercent. ' +
+      '3. If a line prints GST amount or tax summary table by HSN/rate but omits line %, compute exact item gstPercent accurately and match the tax breakup. ' +
+      '4. Distinguish item-wise discounts from overall invoice-level discounts (overallDiscountAmount). Keep rate as unit price BEFORE tax and before discount whenever clear; if printed rates are tax-inclusive, back-calculate taxable unit rate cleanly and note it in warnings. ' +
+      '5. Convert dates to YYYY-MM-DD (prefer DD/MM/YYYY interpretation for Indian bills like 04/05/2026 -> 2026-05-04). ' +
+      '6. Mark confidence honestly as LOW or MEDIUM and list uncertainFields whenever handwriting, faded ink, cropped edges, or folded pages create ambiguity.';
+
+    const contextHint =
+      params.mode === 'PO_RECEIVE' && (params.expectedVendorName || params.poNumber)
+        ? `Context: Matching against Purchase Order ${params.poNumber || ''} for vendor "${params.expectedVendorName || ''}". Still extract the ACTUAL values printed on the supplier invoice faithfully—never overwrite actual invoice values with PO expectations.`
+        : `Context: Direct Purchase Inward invoice (${String(params.fileName || 'invoice')}).`;
+
+    const contentKind: 'document' | 'image' =
+      params.mimeType === 'application/pdf' ? 'document' : 'image';
+
+    // For large files (> 6 MB, e.g. large multi-page PDFs), prefer Gemini Files API
+    // to avoid inflating large payloads in memory; fall back to inline data if needed.
+    let uploadedGeminiFileName: string | null = null;
+    let mediaBlock: {
+      type: 'document' | 'image';
+      mime_type: any;
+      uri?: string;
+      data?: string;
+    };
+
+    if (params.fileBuffer.length > 6 * 1024 * 1024) {
+      try {
+        const blob = new Blob([new Uint8Array(params.fileBuffer)], { type: params.mimeType });
+        const uploaded = await ai.files.upload({
+          file: blob,
+          config: {
+            mimeType: params.mimeType,
+            displayName: String(params.fileName || 'invoice').slice(0, 100),
+          },
+        });
+        if (uploaded?.uri) {
+          uploadedGeminiFileName = uploaded.name || null;
+          mediaBlock = {
+            type: contentKind,
+            mime_type: params.mimeType as any,
+            uri: uploaded.uri,
+          };
+        } else {
+          mediaBlock = {
+            type: contentKind,
+            mime_type: params.mimeType as any,
+            data: params.fileBuffer.toString('base64'),
+          };
+        }
+      } catch (filesErr) {
+        console.warn('Gemini Files API upload skipped; falling back to inline content:', filesErr);
+        mediaBlock = {
+          type: contentKind,
+          mime_type: params.mimeType as any,
+          data: params.fileBuffer.toString('base64'),
+        };
+      }
+    } else {
+      mediaBlock = {
+        type: contentKind,
+        mime_type: params.mimeType as any,
+        data: params.fileBuffer.toString('base64'),
+      };
+    }
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        input: [
+          mediaBlock as any,
+          {
+            type: 'text',
+            text: `${contextHint}\nExtract all header fields, tax totals, discounts, and every line item into strict JSON matching the schema.`,
+          },
+        ],
+        system_instruction: systemInstruction,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: INVOICE_EXTRACTION_SCHEMA,
+        },
+        store: false,
+      });
+
+      const rawOutput = interaction.output_text?.trim();
+      if (!rawOutput) {
+        throw new UploadPayloadError(
+          422,
+          'AI_EMPTY_EXTRACTION',
+          'Could not read text from this invoice. Please try a clearer image/PDF or enter details manually.'
+        );
+      }
+
+      let parsedRaw: any;
+      try {
+        parsedRaw = JSON.parse(rawOutput);
+      } catch {
+        const jsonMatch = rawOutput.match(/\{[\s\S]*\}/);
+        if (!jsonMatch) {
+          throw new UploadPayloadError(
+            422,
+            'AI_PARSE_FAILED',
+            'Invoice formatting could not be structured automatically. You can enter details manually while keeping the bill attached.'
+          );
+        }
+        parsedRaw = JSON.parse(jsonMatch[0]);
+      }
+
+      return normalizeRawAiInvoicePayload(parsedRaw);
+    } finally {
+      if (uploadedGeminiFileName) {
+        ai.files.delete({ name: uploadedGeminiFileName }).catch(() => {});
+      }
+    }
+  }
+
+  // Direct multipart/form-data, application/octet-stream, or legacy JSON scan route
+  router.post('/scan-invoice', async (req: Request, res: Response) => {
+    try {
+      const contentType = String(req.headers['content-type'] || '').toLowerCase();
+
+      let restaurantId = '';
+      let fileBuffer: Buffer | null = null;
+      let rawMimeType = '';
+      let fileName = 'invoice';
+      let mode = 'PURCHASE_INWARD';
+      let expectedVendorName = '';
+      let poNumber = '';
+
+      if (contentType.includes('multipart/form-data')) {
+        const rawBody = await readRequestBinaryBuffer(req, MAX_INVOICE_FILE_BYTES + 2 * 1024 * 1024);
+        const parsed = parseMultipartFormData(rawBody, String(req.headers['content-type'] || ''));
+        restaurantId = parsed.fields.restaurantId || '';
+        fileBuffer = parsed.fileBuffer;
+        rawMimeType = parsed.fields.mimeType || parsed.mimeType || '';
+        fileName = parsed.fields.fileName || parsed.fileName || 'invoice';
+        mode = parsed.fields.mode || 'PURCHASE_INWARD';
+        expectedVendorName = parsed.fields.expectedVendorName || '';
+        poNumber = parsed.fields.poNumber || '';
+      } else if (contentType.includes('application/octet-stream')) {
+        fileBuffer = await readRequestBinaryBuffer(req, MAX_INVOICE_FILE_BYTES);
+        restaurantId = String(req.headers['x-restaurant-id'] || '').trim();
+        rawMimeType = String(req.headers['x-mime-type'] || '').trim();
+        const safeDecode = (val: unknown, fallback = '') => {
+          try {
+            return decodeURIComponent(String(val || fallback));
+          } catch {
+            return String(val || fallback);
+          }
+        };
+        fileName = safeDecode(req.headers['x-file-name'], 'invoice');
+        mode = String(req.headers['x-scan-mode'] || 'PURCHASE_INWARD').trim();
+        expectedVendorName = safeDecode(req.headers['x-expected-vendor'], '');
+        poNumber = safeDecode(req.headers['x-po-number'], '');
+      } else {
+        const body = req.body || {};
+        restaurantId = String(body.restaurantId || '');
+        rawMimeType = String(body.mimeType || '');
+        fileName = String(body.fileName || 'invoice');
+        mode = String(body.mode || 'PURCHASE_INWARD');
+        expectedVendorName = String(body.expectedVendorName || '');
+        poNumber = String(body.poNumber || '');
+        if (typeof body.fileBase64 === 'string' && body.fileBase64.trim()) {
+          const cleanBase64 = body.fileBase64.replace(/^data:[^;]+;base64,/, '').trim();
+          fileBuffer = Buffer.from(cleanBase64, 'base64');
+        }
+      }
+
+      const authCheck = await authorizeInvoiceScanRequest(req, restaurantId);
+      if (authCheck.ok === false) {
+        return res.status(authCheck.status).json({ code: authCheck.code, error: authCheck.error });
+      }
+
+      if (!fileBuffer || fileBuffer.length <= 0) {
+        return res.status(400).json({
+          code: 'MISSING_FILE',
+          error: 'Invoice file data is required.',
+        });
+      }
+
+      if (fileBuffer.length > MAX_INVOICE_FILE_BYTES) {
+        return res.status(413).json({
+          code: 'FILE_TOO_LARGE',
+          error: 'Invoice file exceeds the 20 MB maximum upload limit. Please compress or split the document.',
+        });
+      }
+
+      const normalizedMime = normalizeInvoiceMimeType(rawMimeType, fileName);
+      if (!ALLOWED_INVOICE_MIME_TYPES.has(normalizedMime)) {
+        return res.status(400).json({
+          code: 'UNSUPPORTED_FILE_TYPE',
+          error: 'Unsupported file format. Please upload a PDF, JPG, PNG, or WEBP invoice.',
+        });
+      }
+
+      const invoice = await extractInvoiceWithGemini({
+        fileBuffer,
+        mimeType: normalizedMime,
+        fileName,
+        mode,
+        expectedVendorName,
+        poNumber,
+      });
+
+      return res.json({
+        ok: true,
+        model: 'gemini-4-hydrogen',
+        invoice,
+      });
+    } catch (err: any) {
+      console.error('POST /api/procurement/scan-invoice error:', err);
+      const status = Number(err?.status || err?.statusCode || 500);
+      const safeStatus = status >= 400 && status < 600 ? status : 500;
+      return res.status(safeStatus).json({
+        code: err?.code || 'AI_SCAN_ERROR',
+        error:
+          err?.message ||
+          'Failed to scan purchase invoice automatically. Please retry or enter the bill manually.',
+      });
+    }
+  });
+
+  // Chunked Binary Upload: receives 1.5 MB raw binary chunks for large PDFs (> 3 MB)
+  router.post('/scan-invoice-chunk', async (req: Request, res: Response) => {
+    try {
+      const restaurantId = String(req.headers['x-restaurant-id'] || '').trim();
+      const authCheck = await authorizeInvoiceScanRequest(req, restaurantId);
+      if (authCheck.ok === false) {
+        return res.status(authCheck.status).json({ code: authCheck.code, error: authCheck.error });
+      }
+
+      const uploadId = String(req.headers['x-upload-id'] || '').trim();
+      const chunkIndex = Number(req.headers['x-chunk-index']);
+      const totalChunks = Number(req.headers['x-total-chunks']);
+      const fileName = decodeURIComponent(String(req.headers['x-file-name'] || 'invoice'));
+      const normalizedMime = normalizeInvoiceMimeType(req.headers['x-mime-type'], fileName);
+
+      if (!ALLOWED_INVOICE_MIME_TYPES.has(normalizedMime)) {
+        return res.status(400).json({
+          code: 'UNSUPPORTED_FILE_TYPE',
+          error: 'Unsupported file format. Please upload a PDF, JPG, PNG, or WEBP invoice.',
+        });
+      }
+
+      if (
+        !Number.isInteger(chunkIndex) ||
+        !Number.isInteger(totalChunks) ||
+        chunkIndex < 0 ||
+        totalChunks < 1 ||
+        totalChunks > 32 ||
+        chunkIndex >= totalChunks
+      ) {
+        return res.status(400).json({
+          code: 'INVALID_CHUNK_METADATA',
+          error: 'Invalid chunk index or chunk count.',
+        });
+      }
+
+      const chunkBuf = await readRequestBinaryBuffer(req, MAX_INVOICE_CHUNK_BYTES);
+      if (chunkBuf.length <= 0) {
+        return res.status(400).json({
+          code: 'EMPTY_CHUNK',
+          error: 'Uploaded file chunk is empty.',
+        });
+      }
+
+      void pruneExpiredChunkSessions();
+      const sessionDir = resolveSafeChunkSessionDir(authCheck.user.uid, uploadId);
+      await fs.promises.mkdir(sessionDir, { recursive: true });
+
+      const metaPath = path.resolve(sessionDir, 'meta.json');
+      let meta: {
+        uid: string;
+        restaurantId: string;
+        fileName: string;
+        mimeType: string;
+        totalChunks: number;
+        chunkSizes: Record<string, number>;
+      };
+
+      if (fs.existsSync(metaPath)) {
+        meta = JSON.parse(await fs.promises.readFile(metaPath, 'utf8'));
+        if (meta.uid !== authCheck.user.uid || meta.restaurantId !== restaurantId) {
+          return res.status(403).json({
+            code: 'CHUNK_SESSION_FORBIDDEN',
+            error: 'Upload session does not match your account.',
+          });
+        }
+      } else {
+        meta = {
+          uid: authCheck.user.uid,
+          restaurantId,
+          fileName,
+          mimeType: normalizedMime,
+          totalChunks,
+          chunkSizes: {},
+        };
+      }
+
+      const chunkFilePath = path.resolve(
+        sessionDir,
+        `chunk_${String(chunkIndex).padStart(4, '0')}.bin`
+      );
+      if (!chunkFilePath.startsWith(sessionDir + path.sep)) {
+        return res.status(400).json({ code: 'INVALID_CHUNK_PATH', error: 'Invalid chunk path.' });
+      }
+
+      await fs.promises.writeFile(chunkFilePath, chunkBuf);
+      meta.chunkSizes[String(chunkIndex)] = chunkBuf.length;
+
+      const cumulativeBytes = Object.values(meta.chunkSizes).reduce((s, n) => s + Number(n || 0), 0);
+      if (cumulativeBytes > MAX_INVOICE_FILE_BYTES) {
+        await fs.promises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+        return res.status(413).json({
+          code: 'FILE_TOO_LARGE',
+          error: 'Invoice file exceeds the 20 MB maximum upload limit.',
+        });
+      }
+
+      await fs.promises.writeFile(metaPath, JSON.stringify(meta));
+
+      return res.json({
+        ok: true,
+        uploadId,
+        chunkIndex,
+        totalChunks,
+        receivedBytes: cumulativeBytes,
+      });
+    } catch (err: any) {
+      console.error('POST /api/procurement/scan-invoice-chunk error:', err);
+      const status = Number(err?.status || err?.statusCode || 500);
+      const safeStatus = status >= 400 && status < 600 ? status : 500;
+      return res.status(safeStatus).json({
+        code: err?.code || 'CHUNK_UPLOAD_ERROR',
+        error: err?.message || 'Failed to upload invoice chunk. Please retry.',
+      });
+    }
+  });
+
+  // Chunked Binary Finalize: assembles chunks from /tmp, frees disk, runs AI OCR
+  router.post('/scan-invoice-complete', async (req: Request, res: Response) => {
+    let sessionDirToClean: string | null = null;
+    try {
+      const { restaurantId, uploadId, mode, expectedVendorName, poNumber } = req.body || {};
+      const authCheck = await authorizeInvoiceScanRequest(req, String(restaurantId || ''));
+      if (authCheck.ok === false) {
+        return res.status(authCheck.status).json({ code: authCheck.code, error: authCheck.error });
+      }
+
+      const sessionDir = resolveSafeChunkSessionDir(authCheck.user.uid, String(uploadId || ''));
+      sessionDirToClean = sessionDir;
+
+      const metaPath = path.resolve(sessionDir, 'meta.json');
+      if (!fs.existsSync(metaPath)) {
+        return res.status(404).json({
+          code: 'CHUNK_SESSION_NOT_FOUND',
+          error: 'Upload session expired or not found. Please select the file and retry.',
+        });
+      }
+
+      const meta = JSON.parse(await fs.promises.readFile(metaPath, 'utf8'));
+      if (meta.uid !== authCheck.user.uid || meta.restaurantId !== String(restaurantId)) {
+        return res.status(403).json({
+          code: 'CHUNK_SESSION_FORBIDDEN',
+          error: 'Upload session does not match your account.',
+        });
+      }
+
+      const parts: Buffer[] = [];
+      let totalSize = 0;
+      for (let i = 0; i < Number(meta.totalChunks); i += 1) {
+        const partPath = path.resolve(sessionDir, `chunk_${String(i).padStart(4, '0')}.bin`);
+        if (!partPath.startsWith(sessionDir + path.sep) || !fs.existsSync(partPath)) {
+          return res.status(400).json({
+            code: 'MISSING_UPLOAD_CHUNK',
+            error: `Upload is incomplete (missing part ${i + 1} of ${meta.totalChunks}). Please retry.`,
+          });
+        }
+        const buf = await fs.promises.readFile(partPath);
+        totalSize += buf.length;
+        if (totalSize > MAX_INVOICE_FILE_BYTES) {
+          return res.status(413).json({
+            code: 'FILE_TOO_LARGE',
+            error: 'Assembled invoice exceeds the 20 MB maximum upload limit.',
+          });
+        }
+        parts.push(buf);
+      }
+
+      const fullBuffer = Buffer.concat(parts);
+      // Clean temporary chunk files before awaiting Gemini AI extraction
+      await fs.promises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+      sessionDirToClean = null;
+
+      const invoice = await extractInvoiceWithGemini({
+        fileBuffer: fullBuffer,
+        mimeType: meta.mimeType,
+        fileName: meta.fileName,
+        mode: String(mode || 'PURCHASE_INWARD'),
+        expectedVendorName: String(expectedVendorName || ''),
+        poNumber: String(poNumber || ''),
+      });
+
+      return res.json({
+        ok: true,
+        model: 'gemini-4-hydrogen',
+        invoice,
+      });
+    } catch (err: any) {
+      console.error('POST /api/procurement/scan-invoice-complete error:', err);
+      const status = Number(err?.status || err?.statusCode || 500);
+      const safeStatus = status >= 400 && status < 600 ? status : 500;
+      return res.status(safeStatus).json({
+        code: err?.code || 'AI_SCAN_ERROR',
+        error:
+          err?.message ||
+          'Failed to process uploaded invoice automatically. Please retry or enter manually.',
+      });
+    } finally {
+      if (sessionDirToClean) {
+        fs.promises.rm(sessionDirToClean, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  });
+
+  // Ensure any oversized body or parser error returns clean JSON instead of HTML 413
+  router.use((err: any, _req: Request, res: Response, next: express.NextFunction) => {
+    if (err?.type === 'entity.too.large' || err?.status === 413 || err?.statusCode === 413) {
+      return res.status(413).json({
+        ok: false,
+        code: 'FILE_TOO_LARGE',
+        error: 'Uploaded invoice exceeds the 20 MB maximum upload limit.',
+      });
+    }
+    return next(err);
+  });
+
   return { procurementRouter: router };
 }
 
@@ -1963,5 +2791,15 @@ export function createProcurementExpressApp(deps: ProcurementCoreDependencies = 
   app.use('/api/procurement', procurementRouter);
   app.use('/procurement', procurementRouter);
   app.use('/', procurementRouter);
+  app.use((err: any, _req: Request, res: Response, next: express.NextFunction) => {
+    if (err?.type === 'entity.too.large' || err?.status === 413 || err?.statusCode === 413) {
+      return res.status(413).json({
+        ok: false,
+        code: 'FILE_TOO_LARGE',
+        error: 'Uploaded invoice exceeds the 20 MB maximum upload limit.',
+      });
+    }
+    return next(err);
+  });
   return app;
 }

@@ -37,6 +37,7 @@ export function createApiRouter(deps: ApiRouterDependencies = {}) {
 
   router.use(
     express.json({
+      limit: '30mb',
       verify: (req: any, _res, buf) => {
         req.rawBody = buf;
       },
@@ -158,6 +159,17 @@ Executive Insight: [2 short sentences analyzing priorities for today based ONLY 
       console.error('AI brief error:', error);
       res.status(500).json({ error: 'Failed to generate daily brief' });
     }
+  });
+
+  router.use((err: any, _req: Request, res: Response, next: express.NextFunction) => {
+    if (err?.type === 'entity.too.large' || err?.status === 413 || err?.statusCode === 413) {
+      return res.status(413).json({
+        ok: false,
+        code: 'FILE_TOO_LARGE',
+        error: 'Uploaded invoice exceeds the maximum request limit (20 MB max).',
+      });
+    }
+    return next(err);
   });
 
   return router;

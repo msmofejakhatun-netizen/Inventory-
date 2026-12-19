@@ -89,14 +89,17 @@ if (
 }
 
 const expressApp = express();
-expressApp.use(
-  express.json({
-    verify: (req: any, _res, buf) => {
-      req.rawBody = buf;
-    },
-  })
-);
 expressApp.use('/api', apiRouter);
+expressApp.use((err: any, _req: any, res: any, next: any) => {
+  if (err?.type === 'entity.too.large' || err?.status === 413 || err?.statusCode === 413) {
+    return res.status(413).json({
+      ok: false,
+      code: 'FILE_TOO_LARGE',
+      error: 'Uploaded invoice exceeds the maximum request limit. Please upload a file under 20 MB.',
+    });
+  }
+  return next(err);
+});
 
 export default defineConfig(() => {
   return {

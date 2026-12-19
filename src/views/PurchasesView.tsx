@@ -20,9 +20,12 @@ import {
   ScanBarcode,
   History,
   PlusCircle,
+  Sparkles,
+  Camera,
+  X,
 } from 'lucide-react';
 import { collection, onSnapshot, query, orderBy, limit } from 'firebase/firestore';
-import { db } from '../firebase/config';
+import { db, uploadInvoiceImage } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
 import {
   Item,
@@ -94,6 +97,11 @@ import {
   RegisterBarcodeItemModal,
 } from '../components/barcode/RegisterBarcodeItemModal';
 import { ScanHistoryModal } from '../components/barcode/ScanHistoryModal';
+import {
+  AiInvoiceApplyPayload,
+  AiInvoiceScannerModal,
+} from '../components/purchases/AiInvoiceScannerModal';
+import { findDuplicatePurchaseBill } from '../utils/invoiceScannerUtils';
 
 interface InwardDraftRow {
   rowId: string;
@@ -175,6 +183,15 @@ export const PurchasesView: React.FC = () => {
   const [roundOffMode, setRoundOffMode] = useState<RoundOffMode>('AUTO');
   const [manualRoundOff, setManualRoundOff] = useState<number>(0);
   const [rows, setRows] = useState<InwardDraftRow[]>([]);
+  const [isAiInvoiceScannerOpen, setIsAiInvoiceScannerOpen] = useState(false);
+  const [invoiceAttachmentFile, setInvoiceAttachmentFile] = useState<File | null>(null);
+  const [invoiceAttachmentPreview, setInvoiceAttachmentPreview] = useState<string | null>(null);
+  const [overallDiscountAmount, setOverallDiscountAmount] = useState<number>(0);
+  const [aiScanUsed, setAiScanUsed] = useState(false);
+  const [aiScanConfidence, setAiScanConfidence] = useState<'HIGH' | 'MEDIUM' | 'LOW' | undefined>(
+    undefined
+  );
+  const manualAttachmentInputRef = useRef<HTMLInputElement | null>(null);
 
   // Explicit confirmation prompt before creating new inventory item(s) from custom rows
   const [pendingNewInventoryConfirm, setPendingNewInventoryConfirm] = useState<{
@@ -198,6 +215,7 @@ export const PurchasesView: React.FC = () => {
 
   // Inward Purchase Details Modal state
   const [viewingPurchase, setViewingPurchase] = useState<Purchase | null>(null);
+  const [showPurchaseAttachmentPreview, setShowPurchaseAttachmentPreview] = useState(false);
 
   // Bill Payment Modal state
   const [payingPurchase, setPayingPurchase] = useState<Purchase | null>(null);
@@ -346,16 +364,22 @@ export const PurchasesView: React.FC = () => {
     setPendingNewInventoryConfirm({ isOpen: false, customRows: [] });
     setIsInwardScannerOpen(false);
     setRegisterUnknownBarcode(null);
+    setIsAiInvoiceScannerOpen(false);
     setIsModalOpen(false);
   }, []);
 
-  const openNewPurchaseModal = () => {
+  const resetInwardFormState = useCallback(() => {
     setBillNumber('');
     setBillDate(getLocalDateKey(new Date(), activeRestaurant?.timezone));
     setSelectedVendorId(vendors[0]?.id || '');
     setSupplyType('INTRA_STATE');
     setRoundOffMode('AUTO');
     setManualRoundOff(0);
+    setInvoiceAttachmentFile(null);
+    setInvoiceAttachmentPreview(null);
+    setOverallDiscountAmount(0);
+    setAiScanUsed(false);
+    setAiScanConfidence(undefined);
     setRows([
       {
         rowId: createRowId(),
@@ -377,8 +401,92 @@ export const PurchasesView: React.FC = () => {
     setIsOverride(false);
     setOverrideReason('');
     setFormError(null);
+  }, [activeRestaurant?.timezone, vendors, createRowId]);
+
+  const openNewPurchaseModal = () => {
+    resetInwardFormState();
     setIsModalOpen(true);
   };
+
+  const openAiScanPurchaseModal = () => {
+    resetInwardFormState();
+    setIsModalOpen(true);
+    setIsAiInvoiceScannerOpen(true);
+  };
+
+  const handleApplyAiScannedBill = useCallback(
+    (payload: AiInvoiceApplyPayload) => {
+      if (payload.vendorId) setSelectedVendorId(payload.vendorId);
+      setBillNumber(payload.invoiceNumber);
+      setBillDate(payload.invoiceDate);
+      setSupplyType(payload.supplyType);
+      setRoundOffMode(payload.roundOffMode);
+      setManualRoundOff(payload.manualRoundOff);
+      setOverallDiscountAmount(payload.overallDiscountAmount);
+      setAiScanUsed(true);
+      setAiScanConfidence(payload.aiConfidence);
+
+      if (payload.attachedFile) {
+        setInvoiceAttachmentFile(payload.attachedFile);
+        setInvoiceAttachmentPreview(payload.attachedPreviewUrl);
+      }
+
+      const mappedRows: InwardDraftRow[] = payload.items.map((it) => {
+        if (!it.isCustomItem && it.inventoryItemId) {
+          return {
+            rowId: createRowId(),
+            itemId: it.inventoryItemId,
+            quantity: it.quantity,
+            rate: it.rate,
+            isRateManuallyEdited: true,
+            stockTreatment: it.stockTreatment,
+            isCustomItem: false,
+            discountEnabled: it.discountEnabled,
+            discountType: it.discountType,
+            discountValue: it.discountValue,
+            gstEnabled: it.gstEnabled,
+            gstPercent: it.gstPercent,
+            hsnSac: it.hsnSac,
+          };
+        }
+        return {
+          rowId: createRowId(),
+          itemId: '',
+          quantity: it.quantity,
+          rate: it.rate,
+          isRateManuallyEdited: true,
+          stockTreatment: it.stockTreatment,
+          isCustomItem: true,
+          customName: it.itemName,
+          customUnit: it.unit || 'Pcs',
+          customCategory: 'General',
+          discountEnabled: it.discountEnabled,
+          discountType: it.discountType,
+          discountValue: it.discountValue,
+          gstEnabled: it.gstEnabled,
+          gstPercent: it.gstPercent,
+          hsnSac: it.hsnSac,
+        };
+      });
+
+      if (mappedRows.length > 0) {
+        setRows(mappedRows);
+      }
+      setFormError(null);
+      setIsAiInvoiceScannerOpen(false);
+    },
+    [createRowId]
+  );
+
+  const duplicateBillMatch = useMemo(() => {
+    const vendorObj = vendors.find((v) => v.id === selectedVendorId);
+    return findDuplicatePurchaseBill({
+      billNumber,
+      vendorId: selectedVendorId,
+      vendorName: vendorObj?.name || '',
+      purchases,
+    });
+  }, [billNumber, selectedVendorId, vendors, purchases]);
 
   const addRow = useCallback(() => {
     setRows((prev) => [
@@ -732,6 +840,10 @@ export const PurchasesView: React.FC = () => {
       setFormError('Please select a vendor.');
       return { valid: false, customInventoryCandidates: [] };
     }
+    if (duplicateBillMatch.isDuplicate) {
+      setFormError(duplicateBillMatch.reason);
+      return { valid: false, customInventoryCandidates: [] };
+    }
     if (analyzedRows.length === 0) {
       setFormError('Please add at least one item.');
       return { valid: false, customInventoryCandidates: [] };
@@ -867,6 +979,23 @@ export const PurchasesView: React.FC = () => {
         })),
       });
 
+      let uploadedImageUrl = '';
+      let uploadedImagePath = '';
+      let uploadedFileName = invoiceAttachmentFile?.name || '';
+      let uploadedMimeType = invoiceAttachmentFile?.type || '';
+
+      if (invoiceAttachmentFile) {
+        const uploaded = await uploadInvoiceImage(
+          activeRestaurantId,
+          `inward_${Date.now()}`,
+          invoiceAttachmentFile
+        );
+        uploadedImageUrl = uploaded.downloadUrl;
+        uploadedImagePath = uploaded.storagePath;
+        uploadedFileName = uploaded.fileName;
+        uploadedMimeType = uploaded.mimeType;
+      }
+
       await executePurchaseTransaction(
         activeRestaurantId,
         {
@@ -882,6 +1011,13 @@ export const PurchasesView: React.FC = () => {
           manualRoundOff,
           isOverride,
           overrideReason: isOverride ? overrideReason.trim() : undefined,
+          invoiceImageUrl: uploadedImageUrl || undefined,
+          invoiceImagePath: uploadedImagePath || undefined,
+          invoiceFileName: uploadedFileName || undefined,
+          invoiceMimeType: uploadedMimeType || undefined,
+          overallDiscountAmount: overallDiscountAmount > 0 ? overallDiscountAmount : undefined,
+          aiScanUsed: aiScanUsed || undefined,
+          aiScanConfidence,
           items: analyzedRows,
           recordedByUid: user?.uid || 'staff',
           recordedByName: userProfile?.name || user?.displayName || 'Staff',
@@ -1119,13 +1255,23 @@ export const PurchasesView: React.FC = () => {
             <History className="w-3.5 h-3.5" /> Scan History
           </button>
           {canCreateInward && (
-            <button
-              id="new-purchase-btn"
-              onClick={openNewPurchaseModal}
-              className="flex items-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
-            >
-              <Plus className="w-4 h-4" /> Record Inward Bill
-            </button>
+            <>
+              <button
+                id="ai-scan-inward-btn"
+                type="button"
+                onClick={openAiScanPurchaseModal}
+                className="flex items-center gap-1.5 px-4 py-2 bg-[#0D2149] hover:bg-[#16346e] text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
+              >
+                <Sparkles className="w-4 h-4 text-[#FF5A1F]" /> Scan Invoice (AI)
+              </button>
+              <button
+                id="new-purchase-btn"
+                onClick={openNewPurchaseModal}
+                className="flex items-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
+              >
+                <Plus className="w-4 h-4" /> Record Inward Bill
+              </button>
+            </>
           )}
           <button
             onClick={handleExportCsv}
@@ -1332,6 +1478,97 @@ export const PurchasesView: React.FC = () => {
         maxWidth="3xl"
       >
         <form onSubmit={handleSubmitPurchase} className="space-y-4">
+          {/* AI Invoice Auto-Scan & Attachment Bar */}
+          <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-bold text-stone-900">
+                  AI Invoice Auto-Fill &amp; Original Bill Attachment
+                </span>
+                {aiScanUsed && (
+                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                    AI Extracted{overallDiscountAmount > 0 ? ` · Overall Disc ${currencySymbol}${overallDiscountAmount.toFixed(2)}` : ''}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-stone-500">
+                Upload a PDF, pick a gallery photo, or snap with camera — original bill is archived in Bill Records.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <input
+                ref={manualAttachmentInputRef}
+                type="file"
+                accept="application/pdf,image/*"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  setInvoiceAttachmentFile(file);
+                  setInvoiceAttachmentPreview(URL.createObjectURL(file));
+                }}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => manualAttachmentInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-stone-300 hover:bg-stone-100 text-xs font-semibold text-stone-700"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                {invoiceAttachmentFile ? 'Change File' : 'Attach PDF / Photo'}
+              </button>
+              <button
+                id="modal-ai-scan-invoice-btn"
+                type="button"
+                onClick={() => setIsAiInvoiceScannerOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#0D2149] hover:bg-[#16346e] text-white text-xs font-bold shadow-2xs"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#FF5A1F]" />
+                Scan Invoice with AI
+              </button>
+            </div>
+          </div>
+
+          {invoiceAttachmentFile && (
+            <div className="px-3 py-2 rounded-lg bg-white border border-stone-200 flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                {invoiceAttachmentPreview &&
+                !String(invoiceAttachmentFile.type || '').toLowerCase().includes('pdf') &&
+                !invoiceAttachmentFile.name.toLowerCase().endsWith('.pdf') ? (
+                  <img
+                    src={invoiceAttachmentPreview}
+                    alt="Attached Bill"
+                    className="w-8 h-8 object-cover rounded border border-stone-300 shrink-0"
+                  />
+                ) : (
+                  <FileText className="w-4 h-4 text-amber-600 shrink-0" />
+                )}
+                <span className="font-mono text-stone-800 truncate">{invoiceAttachmentFile.name}</span>
+                <span className="text-[10px] text-emerald-700 font-semibold shrink-0">
+                  Attached (saved with bill)
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setInvoiceAttachmentFile(null);
+                  setInvoiceAttachmentPreview(null);
+                }}
+                className="inline-flex items-center gap-1 text-rose-600 hover:underline text-[11px] font-semibold shrink-0"
+              >
+                <X className="w-3 h-3" /> Remove
+              </button>
+            </div>
+          )}
+
+          {duplicateBillMatch.isDuplicate && (
+            <div className="p-3 bg-rose-50 border border-rose-300 text-xs text-rose-900 rounded-lg flex items-start gap-2">
+              <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{duplicateBillMatch.reason}</span>
+            </div>
+          )}
+
           {formError && (
             <div className="p-3 bg-rose-50 border border-rose-200 text-xs text-rose-800 rounded-lg flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
@@ -2171,7 +2408,10 @@ export const PurchasesView: React.FC = () => {
       {viewingPurchase && (
         <Modal
           isOpen={!!viewingPurchase}
-          onClose={() => setViewingPurchase(null)}
+          onClose={() => {
+            setViewingPurchase(null);
+            setShowPurchaseAttachmentPreview(false);
+          }}
           title={`Purchase Bill Details — Bill #${viewingPurchase.billNumber}`}
           subtitle={`Supplier: ${viewingPurchase.vendorName} · Invoice Date: ${viewingPurchase.billDate}`}
           maxWidth="2xl"
@@ -2379,6 +2619,61 @@ export const PurchasesView: React.FC = () => {
                       <span className="tabular-nums">{currencySymbol}{breakdown.grandTotal.toFixed(2)}</span>
                     </div>
                   </div>
+
+                  {(viewingPurchase.invoiceImageUrl || (viewingPurchase as any).billPhotoUrl) && (() => {
+                    const attachmentUrl =
+                      viewingPurchase.invoiceImageUrl || (viewingPurchase as any).billPhotoUrl || '';
+                    const fileName =
+                      viewingPurchase.invoiceFileName || `bill_${viewingPurchase.billNumber}`;
+                    const isPdf =
+                      viewingPurchase.invoiceMimeType === 'application/pdf' ||
+                      fileName.toLowerCase().endsWith('.pdf') ||
+                      attachmentUrl.toLowerCase().startsWith('data:application/pdf') ||
+                      attachmentUrl.toLowerCase().includes('.pdf?');
+                    return (
+                      <div className="p-3 bg-stone-50 border-t border-stone-200 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-stone-700">
+                            Original Supplier Bill ({fileName})
+                          </span>
+                          <div className="flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => setShowPurchaseAttachmentPreview((p) => !p)}
+                              className="inline-flex items-center gap-1 text-xs font-bold text-[#0D2149] hover:underline"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              {showPurchaseAttachmentPreview ? 'Hide Preview' : 'Preview Bill'}
+                            </button>
+                            <a
+                              href={attachmentUrl}
+                              download={fileName}
+                              className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-700 hover:underline"
+                            >
+                              <Download className="w-3.5 h-3.5" /> Download Original Bill
+                            </a>
+                          </div>
+                        </div>
+                        {showPurchaseAttachmentPreview && (
+                          isPdf ? (
+                            <iframe
+                              src={attachmentUrl}
+                              title="Original Supplier Invoice PDF"
+                              className="w-full h-80 rounded-lg border border-stone-200 bg-white"
+                            />
+                          ) : (
+                            <div className="bg-white rounded-lg border border-stone-200 p-2 flex justify-center">
+                              <img
+                                src={attachmentUrl}
+                                alt={fileName}
+                                className="max-h-80 w-auto rounded object-contain"
+                              />
+                            </div>
+                          )
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="pt-2 flex justify-end gap-2 border-t border-stone-100">
@@ -2612,6 +2907,24 @@ export const PurchasesView: React.FC = () => {
         isOpen={isScanHistoryOpen}
         restaurantId={activeRestaurantId || ''}
         onClose={() => setIsScanHistoryOpen(false)}
+      />
+
+      {/* AI Purchase Invoice Scanner Modal */}
+      <AiInvoiceScannerModal
+        isOpen={isAiInvoiceScannerOpen}
+        mode="PURCHASE_INWARD"
+        restaurantId={activeRestaurantId || ''}
+        currencySymbol={currencySymbol}
+        vendors={vendors}
+        items={items}
+        purchases={purchases}
+        defaultDateKey={getLocalDateKey(new Date(), activeRestaurant?.timezone)}
+        onClose={() => setIsAiInvoiceScannerOpen(false)}
+        onApply={handleApplyAiScannedBill}
+        onAttachFileOnly={(file, previewUrl) => {
+          setInvoiceAttachmentFile(file);
+          setInvoiceAttachmentPreview(previewUrl);
+        }}
       />
     </div>
   );

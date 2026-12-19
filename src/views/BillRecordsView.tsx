@@ -11,7 +11,6 @@ import {
   FileText,
   FilterX,
   AlertTriangle,
-  ExternalLink,
   PackageCheck,
   FileSpreadsheet,
   Lock,
@@ -19,6 +18,8 @@ import {
   History,
   CheckCircle2,
   Trash2,
+  Sparkles,
+  Image as ImageIcon,
 } from 'lucide-react';
 import { collection, onSnapshot, orderBy, query } from 'firebase/firestore';
 import { db } from '../firebase/config';
@@ -96,6 +97,38 @@ export const BillRecordsView: React.FC = () => {
   const [viewingBillId, setViewingBillId] = useState<string | null>(null);
   const [correctingBill, setCorrectingBill] = useState<Purchase | null>(null);
   const [correctionSuccessMsg, setCorrectionSuccessMsg] = useState<string | null>(null);
+  const [viewingAttachment, setViewingAttachment] = useState<{
+    url: string;
+    fileName: string;
+    isPdf: boolean;
+    billNumber?: string;
+    vendorName?: string;
+    aiScanUsed?: boolean;
+  } | null>(null);
+
+  const openOriginalBillPreview = (bill: Purchase) => {
+    const url = bill.invoiceImageUrl || bill.billPhotoUrl;
+    if (!url) return;
+    const fileName =
+      bill.invoiceFileName ||
+      `bill_${(bill.billNumber || bill.id || 'attachment').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    const lowerUrl = url.toLowerCase();
+    const lowerName = fileName.toLowerCase();
+    const isPdf =
+      bill.invoiceMimeType === 'application/pdf' ||
+      lowerName.endsWith('.pdf') ||
+      lowerUrl.startsWith('data:application/pdf') ||
+      lowerUrl.includes('.pdf?') ||
+      lowerUrl.endsWith('.pdf');
+    setViewingAttachment({
+      url,
+      fileName: isPdf && !lowerName.endsWith('.pdf') ? `${fileName}.pdf` : fileName,
+      isPdf,
+      billNumber: bill.billNumber,
+      vendorName: bill.vendorName,
+      aiScanUsed: Boolean(bill.aiScanUsed),
+    });
+  };
 
   const canApplyBillCorrection = activeRole === 'OWNER' || isPlatformAdmin;
 
@@ -682,16 +715,25 @@ export const BillRecordsView: React.FC = () => {
                             <span className="font-mono font-bold text-stone-900">
                               {bill.billNumber || '—'}
                             </span>
-                            {bill.billPhotoUrl && (
-                              <a
-                                href={bill.billPhotoUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                title="Open uploaded bill photo"
-                                className="text-amber-600 hover:text-amber-700"
+                            {(bill.invoiceImageUrl || bill.billPhotoUrl) && (
+                              <button
+                                type="button"
+                                onClick={() => openOriginalBillPreview(bill)}
+                                title="View uploaded original supplier bill"
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-200 text-[10px] font-bold transition-colors"
                               >
-                                <ExternalLink className="w-3.5 h-3.5" />
-                              </a>
+                                <FileText className="w-3 h-3" />
+                                <span>Bill</span>
+                              </button>
+                            )}
+                            {bill.aiScanUsed && (
+                              <span
+                                title="Extracted with AI Invoice Scanner"
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold"
+                              >
+                                <Sparkles className="w-2.5 h-2.5" />
+                                AI
+                              </span>
                             )}
                           </div>
                           {locked && (
@@ -1573,21 +1615,46 @@ export const BillRecordsView: React.FC = () => {
                   </div>
                 )}
 
-                {/* Bill Photo / Attachment if uploaded */}
-                {viewingBill.billPhotoUrl && (
-                  <div className="p-3 bg-stone-50 border border-stone-200 rounded-xl flex items-center justify-between gap-3">
-                    <span className="text-xs font-semibold text-stone-700">
-                      Uploaded Bill Attachment
-                    </span>
-                    <a
-                      href={viewingBill.billPhotoUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-700 hover:text-amber-800 underline underline-offset-2"
-                    >
-                      <span>View Bill Photo</span>
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
+                {/* Original Supplier Bill PDF / Photo Attachment */}
+                {(viewingBill.invoiceImageUrl || viewingBill.billPhotoUrl) && (
+                  <div className="p-3 bg-stone-50 border border-stone-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FileText className="w-4 h-4 text-amber-600 shrink-0" />
+                      <div className="min-w-0">
+                        <span className="text-xs font-semibold text-stone-800 block truncate">
+                          Original Supplier Bill
+                          {viewingBill.invoiceFileName ? ` (${viewingBill.invoiceFileName})` : ''}
+                        </span>
+                        {viewingBill.aiScanUsed && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-700">
+                            <Sparkles className="w-3 h-3" />
+                            Extracted via AI Invoice Scanner
+                            {viewingBill.aiScanConfidence ? ` (${viewingBill.aiScanConfidence} confidence)` : ''}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => openOriginalBillPreview(viewingBill)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition-colors"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>View Original</span>
+                      </button>
+                      <a
+                        href={viewingBill.invoiceImageUrl || viewingBill.billPhotoUrl}
+                        download={
+                          viewingBill.invoiceFileName ||
+                          `bill_${viewingBill.billNumber || viewingBill.id}`
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-100 text-stone-700 text-xs font-semibold transition-colors"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download</span>
+                      </a>
+                    </div>
                   </div>
                 )}
 
@@ -1665,6 +1732,58 @@ export const BillRecordsView: React.FC = () => {
             );
           }}
         />
+      )}
+
+      {/* Original Supplier Bill PDF / Photo Preview Modal */}
+      {viewingAttachment && (
+        <Modal
+          isOpen={!!viewingAttachment}
+          onClose={() => setViewingAttachment(null)}
+          title={`Original Supplier Bill${viewingAttachment.billNumber ? ` — ${viewingAttachment.billNumber}` : ''}`}
+          subtitle={
+            viewingAttachment.vendorName
+              ? `Supplier: ${viewingAttachment.vendorName}${viewingAttachment.aiScanUsed ? ' · Extracted with AI Invoice Scanner' : ''}`
+              : viewingAttachment.fileName
+          }
+          maxWidth="3xl"
+        >
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 bg-stone-50 rounded-xl border border-stone-200 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                {viewingAttachment.isPdf ? (
+                  <FileText className="w-4 h-4 text-rose-600 shrink-0" />
+                ) : (
+                  <ImageIcon className="w-4 h-4 text-amber-600 shrink-0" />
+                )}
+                <span className="font-mono text-stone-700 truncate">{viewingAttachment.fileName}</span>
+              </div>
+              <a
+                href={viewingAttachment.url}
+                download={viewingAttachment.fileName}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D2149] hover:bg-[#16336e] text-white font-semibold text-xs shrink-0 transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download Original
+              </a>
+            </div>
+
+            {viewingAttachment.isPdf ? (
+              <iframe
+                src={viewingAttachment.url}
+                title="Original Supplier Invoice PDF"
+                className="w-full h-[70vh] rounded-xl border border-stone-200 bg-white"
+              />
+            ) : (
+              <div className="bg-stone-900/5 rounded-xl border border-stone-200 p-2 flex items-center justify-center max-h-[72vh] overflow-auto">
+                <img
+                  src={viewingAttachment.url}
+                  alt={viewingAttachment.fileName}
+                  className="max-h-[68vh] w-auto rounded-lg object-contain"
+                />
+              </div>
+            )}
+          </div>
+        </Modal>
       )}
     </div>
   );
