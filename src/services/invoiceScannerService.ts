@@ -30,7 +30,7 @@ export interface PreparedInvoiceFile {
 
 export const MAX_INVOICE_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB final upload limit
 export const MAX_RAW_IMAGE_INPUT_BYTES = 35 * 1024 * 1024; // 35 MB raw mobile camera photo before compression
-export const DIRECT_MULTIPART_THRESHOLD_BYTES = 3 * 1024 * 1024; // <= 3 MB direct multipart, > 3 MB chunked binary
+export const DIRECT_MULTIPART_THRESHOLD_BYTES = Math.floor(2.5 * 1024 * 1024); // <= 2.5 MB direct multipart, > 2.5 MB chunked binary
 export const INVOICE_CHUNK_SIZE_BYTES = Math.floor(1.5 * 1024 * 1024); // 1.5 MB per raw binary chunk
 
 export function formatFileSizeHuman(bytes: number): string {
@@ -54,8 +54,8 @@ function generateUploadId(): string {
   return `inv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-async function encodeCanvasToJpegBlob(
-  img: HTMLImageElement,
+async function encodeCanvasSourceToJpegBlob(
+  source: CanvasImageSource,
   targetW: number,
   targetH: number,
   quality: number
@@ -67,9 +67,11 @@ async function encodeCanvasToJpegBlob(
   if (!ctx) {
     throw new Error('Could not initialize image compressor.');
   }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, targetW, targetH);
-  ctx.drawImage(img, 0, 0, targetW, targetH);
+  ctx.drawImage(source, 0, 0, targetW, targetH);
 
   try {
     return await new Promise<Blob>((resolve, reject) => {
@@ -93,27 +95,58 @@ async function optimizeInvoiceImage(file: File): Promise<{
 }> {
   const rawMime = String(file.type || '').toLowerCase().trim();
   const normalizedRawMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
-  const imgUrl = URL.createObjectURL(file);
+  const isHeicLike =
+    normalizedRawMime === 'image/heic' ||
+    normalizedRawMime === 'image/heif' ||
+    /\.(heic|heif)$/i.test(file.name || '');
+
+  let bitmap: ImageBitmap | null = null;
+  let imgUrl: string | null = null;
+  let drawSource: CanvasImageSource;
+  let width = 0;
+  let height = 0;
 
   try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Could not decode this image file. Please try JPG, PNG, or WEBP.'));
-      el.src = imgUrl;
-    });
-
-    if (typeof img.decode === 'function') {
-      await img.decode().catch(() => {});
+    if (typeof createImageBitmap === 'function') {
+      try {
+        bitmap = await createImageBitmap(file);
+        drawSource = bitmap;
+        width = bitmap.width;
+        height = bitmap.height;
+      } catch {
+        bitmap = null;
+      }
     }
 
-    const width = img.naturalWidth || img.width;
-    const height = img.naturalHeight || img.height;
+    if (!bitmap) {
+      imgUrl = URL.createObjectURL(file);
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () =>
+          reject(
+            new Error(
+              isHeicLike
+                ? 'This browser cannot decode HEIC/HEIF photos directly. Please switch your camera format to JPG or upload a JPG/PNG/PDF.'
+                : 'Could not decode this image file. Please try JPG, PNG, or WEBP.'
+            )
+          );
+        el.src = imgUrl;
+      });
+
+      if (typeof img.decode === 'function') {
+        await img.decode().catch(() => {});
+      }
+
+      drawSource = img;
+      width = img.naturalWidth || img.width;
+      height = img.naturalHeight || img.height;
+    }
 
     const alreadyCompact =
-      width <= 1800 &&
-      height <= 1800 &&
-      file.size <= 750 * 1024 &&
+      width <= 2200 &&
+      height <= 2200 &&
+      file.size <= 900 * 1024 &&
       (normalizedRawMime === 'image/jpeg' ||
         normalizedRawMime === 'image/png' ||
         normalizedRawMime === 'image/webp');
@@ -126,12 +159,12 @@ async function optimizeInvoiceImage(file: File): Promise<{
       };
     }
 
-    // Progressive multi-pass compression keeps text sharp while ensuring fast, reliable uploads
+    // Progressive high-clarity compression keeps small HSN/GST print sharp for 50-100 item bills
     const compressionPasses: Array<{ maxDim: number; quality: number }> = [
-      { maxDim: 1800, quality: 0.85 },
-      { maxDim: 1600, quality: 0.76 },
-      { maxDim: 1400, quality: 0.68 },
-      { maxDim: 1200, quality: 0.6 },
+      { maxDim: 2200, quality: 0.84 },
+      { maxDim: 1800, quality: 0.78 },
+      { maxDim: 1500, quality: 0.7 },
+      { maxDim: 1200, quality: 0.62 },
     ];
 
     let bestBlob: Blob | null = null;
@@ -139,9 +172,9 @@ async function optimizeInvoiceImage(file: File): Promise<{
       const scale = Math.min(1, pass.maxDim / Math.max(width, height, 1));
       const targetW = Math.max(1, Math.round(width * scale));
       const targetH = Math.max(1, Math.round(height * scale));
-      const candidate = await encodeCanvasToJpegBlob(img, targetW, targetH, pass.quality);
+      const candidate = await encodeCanvasSourceToJpegBlob(drawSource, targetW, targetH, pass.quality);
       bestBlob = candidate;
-      if (candidate.size <= 1.4 * 1024 * 1024) {
+      if (candidate.size <= 1.5 * 1024 * 1024) {
         break;
       }
     }
@@ -171,7 +204,12 @@ async function optimizeInvoiceImage(file: File): Promise<{
       wasCompressed: true,
     };
   } finally {
-    URL.revokeObjectURL(imgUrl);
+    if (bitmap && typeof bitmap.close === 'function') {
+      bitmap.close();
+    }
+    if (imgUrl) {
+      URL.revokeObjectURL(imgUrl);
+    }
   }
 }
 
@@ -265,6 +303,18 @@ export async function prepareInvoiceFileForAiScan(
   };
 }
 
+function extractNonJsonServerDetail(responseText: string): string {
+  const raw = String(responseText || '').trim();
+  if (!raw) return '';
+  const withoutTags = raw
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return withoutTags.slice(0, 160);
+}
+
 function parseServerResponseSafe(status: number, responseText: string): {
   data: any;
   errorMessage: string | null;
@@ -291,14 +341,21 @@ function parseServerResponseSafe(status: number, responseText: string): {
     return { data, errorMessage: null };
   }
 
+  const nonJsonDetail = !data?.error ? extractNonJsonServerDetail(responseText) : '';
+  const fallback5xx = nonJsonDetail
+    ? `Server returned HTTP ${status}: ${nonJsonDetail}. Please retry or enter manually.`
+    : status === 504 || status === 502
+    ? `Invoice extraction gateway timed out (HTTP ${status}). Your file is still attached — please tap Retry Scan.`
+    : `The server returned HTTP ${status} while processing this invoice. Please retry or enter manually.`;
+
   return {
     data,
-    code: data?.code,
+    code: data?.code || (status === 504 || status === 502 ? 'AI_TIMEOUT' : undefined),
     errorMessage:
       data?.error ||
       (status >= 500
-        ? 'The server encountered an issue processing this invoice. Please retry or enter manually.'
-        : 'Could not extract invoice data automatically. Please review or enter manually.'),
+        ? fallback5xx
+        : nonJsonDetail || 'Could not extract invoice data automatically. Please review or enter manually.'),
   };
 }
 
@@ -587,37 +644,101 @@ async function uploadInvoiceViaChunks(params: {
     statusText: 'All parts uploaded — AI is reading pages, HSN codes & GST rates...',
   });
 
-  const completeRes = await fetch('/api/procurement/scan-invoice-complete', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${params.token}`,
-    },
-    signal: params.signal,
-    body: JSON.stringify({
-      restaurantId: params.restaurantId,
-      uploadId,
-      mode: params.mode,
-      expectedVendorName: params.expectedVendorName,
-      poNumber: params.poNumber,
-    }),
-  });
+  const completeAttempts = 2;
+  let lastCompleteErr: Error | null = null;
+  for (let attempt = 1; attempt <= completeAttempts; attempt += 1) {
+    if (params.signal?.aborted) {
+      throw createAbortError();
+    }
 
-  const rawText = await completeRes.text().catch(() => '');
-  const parsed = parseServerResponseSafe(completeRes.status, rawText);
-  if (parsed.errorMessage || !parsed.data?.invoice) {
-    const err = new Error(
-      parsed.errorMessage || 'Could not extract invoice data automatically.'
-    ) as Error & { code?: string; status?: number };
-    err.code = parsed.code;
-    err.status = completeRes.status;
-    throw err;
+    const timeoutController = new AbortController();
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      timeoutController.abort();
+    }, 160_000);
+
+    const onCallerAbort = () => timeoutController.abort();
+    params.signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+    try {
+      const completeRes = await fetch('/api/procurement/scan-invoice-complete', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.token}`,
+        },
+        signal: timeoutController.signal,
+        body: JSON.stringify({
+          restaurantId: params.restaurantId,
+          uploadId,
+          mode: params.mode,
+          expectedVendorName: params.expectedVendorName,
+          poNumber: params.poNumber,
+        }),
+      });
+
+      const rawText = await completeRes.text().catch(() => '');
+      const parsed = parseServerResponseSafe(completeRes.status, rawText);
+      if (parsed.errorMessage || !parsed.data?.invoice) {
+        const err = new Error(
+          parsed.errorMessage || 'Could not extract invoice data automatically.'
+        ) as Error & { code?: string; status?: number };
+        err.code = parsed.code;
+        err.status = completeRes.status;
+
+        const isRetryableComplete =
+          completeRes.status === 502 ||
+          completeRes.status === 503 ||
+          completeRes.status === 504 ||
+          parsed.code === 'AI_TIMEOUT' ||
+          parsed.code === 'AI_TEMPORARY_ERROR';
+        if (isRetryableComplete && attempt < completeAttempts) {
+          lastCompleteErr = err;
+          await new Promise((r) => setTimeout(r, 900 * attempt));
+          continue;
+        }
+        throw err;
+      }
+
+      return {
+        invoice: parsed.data.invoice as AiScannedInvoice,
+        model: String(parsed.data.model || 'gemini-4-hydrogen'),
+      };
+    } catch (err: any) {
+      if (params.signal?.aborted) {
+        throw createAbortError();
+      }
+      if (timedOut) {
+        const timeoutErr = new Error(
+          'Invoice extraction timed out while reading the uploaded document. Your file is still attached — please tap Retry Scan.'
+        ) as Error & { code?: string; status?: number };
+        timeoutErr.code = 'AI_TIMEOUT';
+        timeoutErr.status = 504;
+        lastCompleteErr = timeoutErr;
+        if (attempt < completeAttempts) {
+          await new Promise((r) => setTimeout(r, 800));
+          continue;
+        }
+        throw timeoutErr;
+      }
+      lastCompleteErr = err;
+      const status = Number(err?.status || 0);
+      if (
+        attempt < completeAttempts &&
+        (status === 502 || status === 503 || status === 504 || err?.name === 'TypeError')
+      ) {
+        await new Promise((r) => setTimeout(r, 900 * attempt));
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
+      params.signal?.removeEventListener('abort', onCallerAbort);
+    }
   }
 
-  return {
-    invoice: parsed.data.invoice as AiScannedInvoice,
-    model: String(parsed.data.model || 'gemini-4-hydrogen'),
-  };
+  throw lastCompleteErr || new Error('Could not extract invoice data automatically.');
 }
 
 export async function scanPurchaseInvoiceWithAi(params: {

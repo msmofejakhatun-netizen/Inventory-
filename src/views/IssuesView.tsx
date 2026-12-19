@@ -1580,12 +1580,20 @@ export const IssuesView: React.FC = () => {
         hasManageInventoryPermission={canManageInventory}
         allCorrections={issueCorrections}
         onClose={() => setIsBulkPriceSyncOpen(false)}
-        onCompleted={({ itemLinesUpdated, recordsUpdated, uniqueSkippedItemsCount }) => {
+        onCompleted={({
+          itemLinesUpdated,
+          recordsUpdated,
+          uniqueSkippedItemsCount,
+          failedRecordsCount,
+          partialFailure,
+        }) => {
           showNotice(
-            'success',
+            partialFailure ? 'warning' : 'success',
             `Updated ${itemLinesUpdated} issued ${
               itemLinesUpdated === 1 ? 'item' : 'items'
             } across ${recordsUpdated} ${recordsUpdated === 1 ? 'record' : 'records'} to latest rates.${
+              failedRecordsCount > 0 ? ` ${failedRecordsCount} record(s) failed.` : ''
+            }${
               uniqueSkippedItemsCount > 0
                 ? ` ${uniqueSkippedItemsCount} item(s) skipped for manual correction.`
                 : ''

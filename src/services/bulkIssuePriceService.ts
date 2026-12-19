@@ -17,9 +17,17 @@ import {
   buildBulkIssuePriceSyncPlan,
   type BulkIssuePriceSyncPlan,
   type BulkPriceRateMode,
+  type ManualSkippedItemMapping,
 } from '../utils/bulkIssuePriceSync';
 
-const MAX_OPS_PER_BATCH = 400;
+/**
+ * Smaller batch size (~15 records / 45 ops max) keeps each atomic commit fast,
+ * well inside Firestore rules cross-document lookup budgets, and produces smooth progress
+ * indicators even for 200+ historical issue records.
+ */
+const MAX_OPS_PER_BATCH = 45;
+
+const VALID_ROLES: UserRole[] = ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'];
 
 function generateRunId(): string {
   const ts = Date.now().toString(36);
@@ -28,6 +36,40 @@ function generateRunId(): string {
       ? crypto.randomUUID().replace(/-/g, '').slice(0, 8)
       : Math.random().toString(36).slice(2, 10);
   return `${ts}${rand}`;
+}
+
+/**
+ * Recursively removes `undefined` object properties so Firestore `writeBatch`
+ * never throws when preserving legacy items with optional fields.
+ */
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+function getReadableErrorMessage(err: unknown): string {
+  if (!err) return 'Unknown Firestore error';
+  if (err instanceof Error) {
+    try {
+      const parsed = JSON.parse(err.message);
+      if (parsed && typeof parsed.error === 'string') return parsed.error;
+    } catch {
+      // plain error message
+    }
+    return err.message;
+  }
+  return String(err);
 }
 
 export interface BulkIssuePricePreviewResult {
@@ -44,7 +86,8 @@ export interface BulkIssuePricePreviewResult {
  */
 export async function previewAllIssuedPricesSync(
   restaurantId: string,
-  rateMode: BulkPriceRateMode = 'CURRENT_RATE'
+  rateMode: BulkPriceRateMode = 'CURRENT_RATE',
+  manualMappings?: Record<string, ManualSkippedItemMapping>
 ): Promise<BulkIssuePricePreviewResult> {
   if (!restaurantId) {
     throw new Error('Restaurant ID is required.');
@@ -66,6 +109,8 @@ export async function previewAllIssuedPricesSync(
       sessions,
       issues,
       rateMode,
+      restaurantId,
+      manualMappings,
     });
 
     return {
@@ -78,6 +123,14 @@ export async function previewAllIssuedPricesSync(
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, `restaurants/${restaurantId}/issueSessions`);
   }
+}
+
+export interface BulkSyncFailedRecordDetail {
+  recordId: string;
+  issueNumber: string;
+  isLegacy: boolean;
+  path: string;
+  error: string;
 }
 
 export interface ExecuteBulkIssuePriceSyncInput {
@@ -98,16 +151,20 @@ export interface ExecuteBulkIssuePriceSyncResult {
   previousTotalValue: number;
   updatedTotalValue: number;
   totalValueDelta: number;
+  failedRecordsCount: number;
+  failedRecords: BulkSyncFailedRecordDetail[];
+  partialFailure: boolean;
   completedAt: string;
 }
 
 /**
  * Executes a verified bulk price-only update across ALL affected `issueSessions`
- * and standalone legacy `issues` records in chunked Firestore batches (<= 400 ops/batch):
+ * and standalone legacy `issues` records in small chunked Firestore batches (<= 45 ops/batch):
  * - NEVER modifies `items` stock balance or valuation fields
  * - NEVER writes to `stockTransactions` or creates duplicate `issues`/`issueSessions`
  * - Preserves `originalSnapshot` (sessions) & `originalRate`/`originalValue` (issues)
  * - Logs immutable `issueCorrections` (`correctionType: 'PRICE_ONLY'`) & summary `auditLogs`
+ * - Isolates any single failing record so valid records still commit cleanly with exact error diagnostics
  */
 export async function executeAllIssuedPricesSync(
   restaurantId: string,
@@ -137,6 +194,9 @@ export async function executeAllIssuedPricesSync(
   }
 
   const safeActorName = input.actorName.trim().slice(0, 100);
+  const safeActorRole: UserRole = VALID_ROLES.includes(input.actorRole)
+    ? input.actorRole
+    : 'OWNER';
   const runId = generateRunId();
   const nowIso = new Date().toISOString();
   const modeLabel =
@@ -146,8 +206,14 @@ export async function executeAllIssuedPricesSync(
     400
   );
 
-  // Build atomic per-record write groups so no single record splits across two batches
   interface WriteGroup {
+    recordId: string;
+    issueNumber: string;
+    isLegacy: boolean;
+    changedLineCount: number;
+    previousTotalValue: number;
+    updatedTotalValue: number;
+    targetPath: string;
     opsCount: number;
     apply: (batch: ReturnType<typeof writeBatch>) => void;
   }
@@ -164,7 +230,18 @@ export async function executeAllIssuedPricesSync(
     const correctionRef = doc(db, 'restaurants', restaurantId, 'issueCorrections', correctionId);
     const opsCount = 2 + sessUpd.linkedIssueUpdates.length;
 
+    const cleanOrigItems = stripUndefinedDeep(sessUpd.session.items);
+    const cleanUpdatedItems = stripUndefinedDeep(sessUpd.updatedItems);
+    const cleanItemDeltas = stripUndefinedDeep(sessUpd.itemDeltas);
+
     groups.push({
+      recordId: sessUpd.session.id,
+      issueNumber: sessUpd.issueNumber,
+      isLegacy: false,
+      changedLineCount: sessUpd.changedLineCount,
+      previousTotalValue: sessUpd.previousTotalValue,
+      updatedTotalValue: sessUpd.newTotalValue,
+      targetPath: `restaurants/${restaurantId}/issueSessions/${sessUpd.session.id} (+ issueCorrections/${correctionId})`,
       opsCount,
       apply: (batch) => {
         for (const linked of sessUpd.linkedIssueUpdates) {
@@ -189,48 +266,48 @@ export async function executeAllIssuedPricesSync(
         }
 
         const sessionPayload: Record<string, unknown> = {
-          items: sessUpd.updatedItems,
+          items: cleanUpdatedItems,
           totalValue: sessUpd.newTotalValue,
-          editCount: Number(sessUpd.session.editCount || 0) + 1,
+          editCount: sessUpd.previousEditCount + 1,
           lastEditedAt: nowIso,
           lastEditedByUid: input.actorUid,
           lastEditedByName: safeActorName,
           lastEditReason: correctionReason,
           updatedAt: nowIso,
         };
-        if (!sessUpd.session.originalSnapshot) {
-          sessionPayload.originalSnapshot = {
-            issueDate: sessUpd.session.issueDate,
-            departmentId: sessUpd.session.departmentId,
-            departmentName: sessUpd.session.departmentName,
+        if (!sessUpd.hasOriginalSnapshot) {
+          sessionPayload.originalSnapshot = stripUndefinedDeep({
+            issueDate: sessUpd.issueDate,
+            departmentId: sessUpd.departmentId,
+            departmentName: sessUpd.departmentName,
             notes: sessUpd.session.notes || '',
-            items: sessUpd.session.items,
+            items: cleanOrigItems,
             totalValue: sessUpd.previousTotalValue,
             capturedAt: nowIso,
-          };
+          });
         }
         batch.update(sessionRef, sessionPayload);
 
-        const correctionRecord: IssueCorrectionRecord = {
+        const correctionRecord: IssueCorrectionRecord = stripUndefinedDeep({
           id: correctionId,
           restaurantId,
           issueSessionId: sessUpd.session.id,
-          issueNumber: sessUpd.session.issueNumber,
+          issueNumber: sessUpd.issueNumber,
           isLegacyIssue: false,
           correctionType: 'PRICE_ONLY',
-          originalDepartmentId: sessUpd.session.departmentId,
-          originalDepartmentName: sessUpd.session.departmentName,
-          updatedDepartmentId: sessUpd.session.departmentId,
-          updatedDepartmentName: sessUpd.session.departmentName,
-          originalIssueDate: sessUpd.session.issueDate,
-          updatedIssueDate: sessUpd.session.issueDate,
+          originalDepartmentId: sessUpd.departmentId,
+          originalDepartmentName: sessUpd.departmentName,
+          updatedDepartmentId: sessUpd.departmentId,
+          updatedDepartmentName: sessUpd.departmentName,
+          originalIssueDate: sessUpd.issueDate,
+          updatedIssueDate: sessUpd.issueDate,
           originalNotes: sessUpd.session.notes || '',
           updatedNotes: sessUpd.session.notes || '',
-          originalItems: sessUpd.session.items,
-          updatedItems: sessUpd.updatedItems,
+          originalItems: cleanOrigItems,
+          updatedItems: cleanUpdatedItems,
           originalTotalValue: sessUpd.previousTotalValue,
           updatedTotalValue: sessUpd.newTotalValue,
-          itemDeltas: sessUpd.itemDeltas,
+          itemDeltas: cleanItemDeltas,
           stockAdjustments: [],
           stockAdjusted: false,
           stockTransactionIds: [],
@@ -239,10 +316,10 @@ export async function executeAllIssuedPricesSync(
           correctionReason,
           editedByUid: input.actorUid,
           editedByName: safeActorName,
-          editedByRole: input.actorRole,
+          editedByRole: safeActorRole,
           idempotencyKey,
           createdAt: nowIso,
-        };
+        });
         batch.set(correctionRef, correctionRecord);
       },
     });
@@ -257,28 +334,39 @@ export async function executeAllIssuedPricesSync(
     const issueRef = doc(db, 'restaurants', restaurantId, 'issues', legUpd.issue.id);
     const correctionRef = doc(db, 'restaurants', restaurantId, 'issueCorrections', correctionId);
 
+    const cleanBefore = stripUndefinedDeep(legUpd.sessionItemBefore);
+    const cleanAfter = stripUndefinedDeep(legUpd.sessionItemAfter);
+    const cleanDelta = stripUndefinedDeep(legUpd.itemDelta);
+
     groups.push({
+      recordId: legUpd.issue.id,
+      issueNumber: legUpd.issueNumber,
+      isLegacy: true,
+      changedLineCount: 1,
+      previousTotalValue: legUpd.previousValue,
+      updatedTotalValue: legUpd.newValue,
+      targetPath: `restaurants/${restaurantId}/issues/${legUpd.issue.id} (+ issueCorrections/${correctionId})`,
       opsCount: 2,
       apply: (batch) => {
         const legacyPayload: Record<string, unknown> = {
           rate: legUpd.newRate,
           value: legUpd.newValue,
-          editCount: Number(legUpd.issue.editCount || 0) + 1,
+          editCount: legUpd.previousEditCount + 1,
           lastEditedAt: nowIso,
           lastEditedByUid: input.actorUid,
           lastEditedByName: safeActorName,
           lastEditReason: correctionReason,
           updatedAt: nowIso,
         };
-        if (typeof legUpd.issue.originalRate !== 'number') {
+        if (!legUpd.hasOriginalRate) {
           legacyPayload.originalRate = legUpd.originalBaselineRate;
         }
-        if (typeof legUpd.issue.originalValue !== 'number') {
+        if (!legUpd.hasOriginalValue) {
           legacyPayload.originalValue = legUpd.originalBaselineValue;
         }
         batch.update(issueRef, legacyPayload);
 
-        const correctionRecord: IssueCorrectionRecord = {
+        const correctionRecord: IssueCorrectionRecord = stripUndefinedDeep({
           id: correctionId,
           restaurantId,
           issueSessionId: legacySessionId,
@@ -286,19 +374,19 @@ export async function executeAllIssuedPricesSync(
           isLegacyIssue: true,
           legacyIssueId: legUpd.issue.id,
           correctionType: 'PRICE_ONLY',
-          originalDepartmentId: legUpd.issue.departmentId,
-          originalDepartmentName: legUpd.issue.departmentName,
-          updatedDepartmentId: legUpd.issue.departmentId,
-          updatedDepartmentName: legUpd.issue.departmentName,
+          originalDepartmentId: legUpd.departmentId,
+          originalDepartmentName: legUpd.departmentName,
+          updatedDepartmentId: legUpd.departmentId,
+          updatedDepartmentName: legUpd.departmentName,
           originalIssueDate: legUpd.issueDate,
           updatedIssueDate: legUpd.issueDate,
           originalNotes: legUpd.issue.notes || '',
           updatedNotes: legUpd.issue.notes || '',
-          originalItems: [legUpd.sessionItemBefore],
-          updatedItems: [legUpd.sessionItemAfter],
+          originalItems: [cleanBefore],
+          updatedItems: [cleanAfter],
           originalTotalValue: legUpd.previousValue,
           updatedTotalValue: legUpd.newValue,
-          itemDeltas: [legUpd.itemDelta],
+          itemDeltas: [cleanDelta],
           stockAdjustments: [],
           stockAdjusted: false,
           stockTransactionIds: [],
@@ -307,76 +395,131 @@ export async function executeAllIssuedPricesSync(
           correctionReason,
           editedByUid: input.actorUid,
           editedByName: safeActorName,
-          editedByRole: input.actorRole,
+          editedByRole: safeActorRole,
           idempotencyKey,
           createdAt: nowIso,
-        };
+        });
         batch.set(correctionRef, correctionRecord);
       },
     });
   }
 
-  // 3. Single summary AuditLog entry appended to final batch
-  const auditRef = doc(collection(db, 'restaurants', restaurantId, 'auditLogs'));
-  const auditRecord: AuditLog = {
-    id: auditRef.id,
-    actorUid: input.actorUid,
-    actorName: safeActorName,
-    actorRole: input.actorRole,
-    action: 'BULK_ISSUE_PRICE_SYNC_CURRENT_RATE',
-    entity: 'IssueCorrection',
-    entityId: runId,
-    details: `Bulk updated ${plan.summary.totalUpdatedItemLines} issued item lines across ${totalRecords} issue records (${plan.summary.affectedDepartmentsCount} departments) to ${modeLabel}. Total value: ${plan.summary.previousTotalValue.toFixed(2)} -> ${plan.summary.updatedTotalValue.toFixed(2)}. Skipped ${plan.summary.skippedLinesCount} lines (${plan.summary.uniqueSkippedItemsCount} items missing rate/match). No stock or quantity changes.`,
-    restaurantId,
-    createdAt: nowIso,
-  };
+  // Group records into small safe batches
+  const chunks: WriteGroup[][] = [];
+  let currentChunk: WriteGroup[] = [];
+  let currentOps = 0;
 
-  try {
-    let completed = 0;
-    let currentBatch = writeBatch(db);
-    let currentOps = 0;
-    let pendingRecordsInBatch = 0;
-
-    for (const grp of groups) {
-      if (currentOps > 0 && currentOps + grp.opsCount > MAX_OPS_PER_BATCH) {
-        await currentBatch.commit();
-        completed += pendingRecordsInBatch;
-        input.onProgress?.(completed, totalRecords);
-        currentBatch = writeBatch(db);
-        currentOps = 0;
-        pendingRecordsInBatch = 0;
-      }
-      grp.apply(currentBatch);
-      currentOps += grp.opsCount;
-      pendingRecordsInBatch += 1;
-    }
-
-    if (currentOps + 1 > MAX_OPS_PER_BATCH) {
-      await currentBatch.commit();
-      completed += pendingRecordsInBatch;
-      input.onProgress?.(completed, totalRecords);
-      currentBatch = writeBatch(db);
+  for (const grp of groups) {
+    if (currentChunk.length > 0 && currentOps + grp.opsCount > MAX_OPS_PER_BATCH) {
+      chunks.push(currentChunk);
+      currentChunk = [];
       currentOps = 0;
-      pendingRecordsInBatch = 0;
     }
-
-    currentBatch.set(auditRef, auditRecord);
-    await currentBatch.commit();
-    completed += pendingRecordsInBatch;
-    input.onProgress?.(completed, totalRecords);
-
-    return {
-      runId,
-      recordsUpdated: totalRecords,
-      itemLinesUpdated: plan.summary.totalUpdatedItemLines,
-      skippedLinesCount: plan.summary.skippedLinesCount,
-      uniqueSkippedItemsCount: plan.summary.uniqueSkippedItemsCount,
-      previousTotalValue: plan.summary.previousTotalValue,
-      updatedTotalValue: plan.summary.updatedTotalValue,
-      totalValueDelta: plan.summary.totalValueDelta,
-      completedAt: nowIso,
-    };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `restaurants/${restaurantId}/issueCorrections`);
+    currentChunk.push(grp);
+    currentOps += grp.opsCount;
   }
+  if (currentChunk.length > 0) {
+    chunks.push(currentChunk);
+  }
+
+  let committedRecords = 0;
+  let committedLines = 0;
+  let committedPrevTotal = 0;
+  let committedNewTotal = 0;
+  let processedRecords = 0;
+  const failedRecords: BulkSyncFailedRecordDetail[] = [];
+
+  for (const chunk of chunks) {
+    try {
+      const batch = writeBatch(db);
+      for (const grp of chunk) {
+        grp.apply(batch);
+      }
+      await batch.commit();
+      for (const grp of chunk) {
+        committedRecords += 1;
+        committedLines += grp.changedLineCount;
+        committedPrevTotal += grp.previousTotalValue;
+        committedNewTotal += grp.updatedTotalValue;
+      }
+      processedRecords += chunk.length;
+      input.onProgress?.(processedRecords, totalRecords);
+    } catch {
+      // Fallback: isolate the exact failing record(s) in this chunk so healthy records still succeed
+      for (const grp of chunk) {
+        try {
+          const singleBatch = writeBatch(db);
+          grp.apply(singleBatch);
+          await singleBatch.commit();
+          committedRecords += 1;
+          committedLines += grp.changedLineCount;
+          committedPrevTotal += grp.previousTotalValue;
+          committedNewTotal += grp.updatedTotalValue;
+        } catch (singleErr) {
+          failedRecords.push({
+            recordId: grp.recordId,
+            issueNumber: grp.issueNumber,
+            isLegacy: grp.isLegacy,
+            path: grp.targetPath,
+            error: getReadableErrorMessage(singleErr),
+          });
+        } finally {
+          processedRecords += 1;
+          input.onProgress?.(processedRecords, totalRecords);
+        }
+      }
+    }
+  }
+
+  // If zero records succeeded, surface the exact failing document path & real Firestore error
+  if (committedRecords === 0 && failedRecords.length > 0) {
+    const first = failedRecords[0];
+    handleFirestoreError(
+      new Error(
+        `Bulk price update failed for ${failedRecords.length} record(s). First failure on #${first.issueNumber}: ${first.error}`
+      ),
+      OperationType.WRITE,
+      first.path
+    );
+  }
+
+  // Write summary AuditLog for committed updates (best-effort so committed records are never misrepresented as failed)
+  try {
+    const auditRef = doc(collection(db, 'restaurants', restaurantId, 'auditLogs'));
+    const auditRecord: AuditLog = {
+      id: auditRef.id,
+      actorUid: input.actorUid,
+      actorName: safeActorName,
+      actorRole: safeActorRole,
+      action: 'BULK_ISSUE_PRICE_SYNC_CURRENT_RATE',
+      entity: 'IssueCorrection',
+      entityId: runId,
+      details: `Bulk updated ${committedLines} issued item lines across ${committedRecords} issue records (${plan.summary.affectedDepartmentsCount} departments) to ${modeLabel}. Total value: ${committedPrevTotal.toFixed(2)} -> ${committedNewTotal.toFixed(2)}. Skipped ${plan.summary.skippedLinesCount} lines (${plan.summary.uniqueSkippedItemsCount} items missing rate/match).${failedRecords.length > 0 ? ` Failed: ${failedRecords.length} record(s).` : ''} No stock or quantity changes.`,
+      restaurantId,
+      createdAt: nowIso,
+    };
+    const auditBatch = writeBatch(db);
+    auditBatch.set(auditRef, auditRecord);
+    await auditBatch.commit();
+  } catch (auditErr) {
+    console.warn('Bulk price sync committed, but summary auditLog write failed:', auditErr);
+  }
+
+  const roundedPrev = Math.round(committedPrevTotal * 100) / 100;
+  const roundedNext = Math.round(committedNewTotal * 100) / 100;
+
+  return {
+    runId,
+    recordsUpdated: committedRecords,
+    itemLinesUpdated: committedLines,
+    skippedLinesCount: plan.summary.skippedLinesCount,
+    uniqueSkippedItemsCount: plan.summary.uniqueSkippedItemsCount,
+    previousTotalValue: roundedPrev,
+    updatedTotalValue: roundedNext,
+    totalValueDelta: Math.round((roundedNext - roundedPrev) * 100) / 100,
+    failedRecordsCount: failedRecords.length,
+    failedRecords,
+    partialFailure: failedRecords.length > 0,
+    completedAt: nowIso,
+  };
 }

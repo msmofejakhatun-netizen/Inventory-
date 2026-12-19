@@ -305,18 +305,24 @@ service cloud.firestore {
              );
     }
 
+    function getSafeEditCount(data) {
+      return ('editCount' in data && data.editCount is int && data.editCount >= 0) ? data.editCount : 0;
+    }
+
+    function isValidDateStringFormat(val, minYear) {
+      return val is string &&
+             val.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+             int(val[0:4]) >= minYear &&
+             int(val[0:4]) <= 2100 &&
+             int(val[5:7]) >= 1 &&
+             int(val[5:7]) <= 12 &&
+             int(val[8:10]) >= 1 &&
+             int(val[8:10]) <= 31;
+    }
+
     function isValidIssueDateNotFuture(issueDate) {
-      let parts = issueDate.split('-');
-      return issueDate is string &&
-             issueDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
-             parts.size() == 3 &&
-             int(parts[0]) >= 2000 &&
-             int(parts[0]) <= 2100 &&
-             int(parts[1]) >= 1 &&
-             int(parts[1]) <= 12 &&
-             int(parts[2]) >= 1 &&
-             int(parts[2]) <= 31 &&
-             timestamp.date(int(parts[0]), int(parts[1]), int(parts[2])) <= request.time + duration.value(14, 'h');
+      return isValidDateStringFormat(issueDate, 2000) &&
+             timestamp.date(int(issueDate[0:4]), int(issueDate[5:7]), int(issueDate[8:10])) <= request.time + duration.value(14, 'h');
     }
 
     function isCreatingRestaurantWithValidTrial(restaurantId) {
@@ -462,6 +468,10 @@ service cloud.firestore {
     }
 
     function isValidIssueCorrection(data, restaurantId, correctionId) {
+      let isPriceOnly = data.get('correctionType', '') == 'PRICE_ONLY' &&
+                        data.get('stockAdjusted', true) == false &&
+                        data.stockAdjustments.size() == 0 &&
+                        data.stockTransactionIds.size() == 0;
       return data.id == correctionId &&
              data.restaurantId == restaurantId &&
              data.issueSessionId is string &&
@@ -476,7 +486,12 @@ service cloud.firestore {
              data.updatedDepartmentId is string &&
              data.updatedDepartmentId.size() > 0 &&
              data.originalIssueDate is string &&
-             isValidIssueDateNotFuture(data.updatedIssueDate) &&
+             (
+               isValidIssueDateNotFuture(data.updatedIssueDate) ||
+               (isPriceOnly &&
+                data.originalIssueDate == data.updatedIssueDate &&
+                isValidDateStringFormat(data.updatedIssueDate, 1970))
+             ) &&
              (data.originalIssueDate == data.updatedIssueDate || isRestaurantManager(restaurantId)) &&
              data.originalItems is list &&
              data.originalItems.size() >= 1 &&
@@ -554,30 +569,37 @@ service cloud.firestore {
              request.resource.data.updatedAt is string;
     }
 
+    function canPerformIssuePriceEdit(restaurantId) {
+      return isRestaurantOwner(restaurantId) ||
+             hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') ||
+             isPlatformAdmin();
+    }
+
     function isValidIssueSessionPriceEditUpdate(restaurantId) {
-      return hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') &&
+      return canPerformIssuePriceEdit(restaurantId) &&
              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
                'items', 'totalValue', 'originalSnapshot',
                'editCount', 'lastEditedAt', 'lastEditedByUid', 'lastEditedByName',
                'lastEditReason', 'updatedAt'
              ]) &&
              request.resource.data.restaurantId == resource.data.restaurantId &&
-             request.resource.data.issueNumber == resource.data.issueNumber &&
-             request.resource.data.issuedByUid == resource.data.issuedByUid &&
-             request.resource.data.createdAt == resource.data.createdAt &&
-             request.resource.data.departmentId == resource.data.departmentId &&
-             request.resource.data.departmentName == resource.data.departmentName &&
-             request.resource.data.issueDate == resource.data.issueDate &&
-             request.resource.data.managerSignature == resource.data.managerSignature &&
-             request.resource.data.receiverSignature == resource.data.receiverSignature &&
-             request.resource.data.totalItems == resource.data.totalItems &&
+             (!('issueNumber' in resource.data) || request.resource.data.issueNumber == resource.data.issueNumber) &&
+             (!('issuedByUid' in resource.data) || request.resource.data.issuedByUid == resource.data.issuedByUid) &&
+             (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
+             (!('departmentId' in resource.data) || request.resource.data.departmentId == resource.data.departmentId) &&
+             (!('departmentName' in resource.data) || request.resource.data.departmentName == resource.data.departmentName) &&
+             (!('issueDate' in resource.data) || request.resource.data.issueDate == resource.data.issueDate) &&
+             (!('managerSignature' in resource.data) || request.resource.data.managerSignature == resource.data.managerSignature) &&
+             (!('receiverSignature' in resource.data) || request.resource.data.receiverSignature == resource.data.receiverSignature) &&
+             (!('totalItems' in resource.data) || request.resource.data.totalItems == resource.data.totalItems) &&
              request.resource.data.items is list &&
+             resource.data.items is list &&
              request.resource.data.items.size() == resource.data.items.size() &&
              request.resource.data.totalValue is number &&
              request.resource.data.totalValue >= 0 &&
-             (!('originalSnapshot' in resource.data) || request.resource.data.originalSnapshot == resource.data.originalSnapshot) &&
+             (!('originalSnapshot' in resource.data) || !(resource.data.originalSnapshot is map) || request.resource.data.originalSnapshot == resource.data.originalSnapshot) &&
              request.resource.data.editCount is int &&
-             request.resource.data.editCount == resource.data.get('editCount', 0) + 1 &&
+             request.resource.data.editCount == getSafeEditCount(resource.data) + 1 &&
              request.resource.data.lastEditedByUid == request.auth.uid &&
              request.resource.data.lastEditedByName is string &&
              request.resource.data.lastEditedByName.trim().size() > 0 &&
@@ -1331,10 +1353,11 @@ service cloud.firestore {
         allow create: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') &&
                       hasActiveEntitlement(restaurantId) &&
                       (!('issueDate' in request.resource.data) || isValidIssueDateNotFuture(request.resource.data.issueDate));
-        allow update: if hasActiveEntitlement(restaurantId) &&
+        allow update: if (hasActiveEntitlement(restaurantId) || isPlatformAdmin()) &&
                       request.resource.data.restaurantId == resource.data.restaurantId &&
-                      request.resource.data.createdAt == resource.data.createdAt && (
+                      (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) && (
                         (
+                          hasActiveEntitlement(restaurantId) &&
                           hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') &&
                           !isDepartmentStaffRestrictedToOtherDept(restaurantId, resource.data.departmentId) &&
                           !isDepartmentStaffRestrictedToOtherDept(restaurantId, request.resource.data.departmentId) &&
@@ -1346,7 +1369,7 @@ service cloud.firestore {
                           )
                         ) || (
                           // Authorized price-only edit on existing or legacy issue records (zero qty/stock change)
-                          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') &&
+                          canPerformIssuePriceEdit(restaurantId) &&
                           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
                             'rate', 'value', 'originalRate', 'originalValue',
                             'editCount', 'lastEditedAt', 'lastEditedByUid', 'lastEditedByName',
@@ -1356,10 +1379,10 @@ service cloud.firestore {
                           request.resource.data.rate >= 0 &&
                           request.resource.data.value is number &&
                           request.resource.data.value >= 0 &&
-                          (!('originalRate' in resource.data) || request.resource.data.originalRate == resource.data.originalRate) &&
-                          (!('originalValue' in resource.data) || request.resource.data.originalValue == resource.data.originalValue) &&
+                          (!('originalRate' in resource.data) || !(resource.data.originalRate is number) || request.resource.data.originalRate == resource.data.originalRate) &&
+                          (!('originalValue' in resource.data) || !(resource.data.originalValue is number) || request.resource.data.originalValue == resource.data.originalValue) &&
                           request.resource.data.editCount is int &&
-                          request.resource.data.editCount == resource.data.get('editCount', 0) + 1 &&
+                          request.resource.data.editCount == getSafeEditCount(resource.data) + 1 &&
                           request.resource.data.lastEditedByUid == request.auth.uid &&
                           request.resource.data.lastEditedByName is string &&
                           request.resource.data.lastEditedByName.trim().size() > 0 &&
@@ -1393,37 +1416,40 @@ service cloud.firestore {
         allow create: if hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') &&
                       hasActiveEntitlement(restaurantId) &&
                       isValidIssueSessionCreate(request.resource.data, restaurantId);
-        allow update: if isActiveMemberOfRestaurant(restaurantId) && hasActiveEntitlement(restaurantId) && (
-          // Manager / Owner capturing Manager Signature (separate approval from Receiver)
-          (
-            isRestaurantManager(restaurantId) &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['managerSignature', 'updatedAt']) &&
-            resource.data.managerSignature.status == 'PENDING' &&
-            request.resource.data.managerSignature.status == 'SIGNED' &&
-            isValidIssueSignature(request.resource.data.managerSignature) &&
-            resource.data.receiverSignature.get('signerUid', '') != request.auth.uid
-          ) ||
-          // Authorized Chef / Department Staff (or explicitly named receiver) capturing Receiving Signature
-          (
-            hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'], 'sign_issue_receipt') &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['receiverSignature', 'updatedAt']) &&
-            resource.data.receiverSignature.status == 'PENDING' &&
-            request.resource.data.receiverSignature.status == 'SIGNED' &&
-            isValidIssueSignature(request.resource.data.receiverSignature) &&
-            resource.data.managerSignature.get('signerUid', '') != request.auth.uid &&
+        allow update: if (
+          (isActiveMemberOfRestaurant(restaurantId) && hasActiveEntitlement(restaurantId) && (
+            // Manager / Owner capturing Manager Signature (separate approval from Receiver)
             (
-              resource.data.get('receivedByUid', '') == request.auth.uid || (
-                (resource.data.get('receivedByUid', null) == null || resource.data.get('receivedByUid', '') == '') &&
-                exists(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) &&
-                getRestaurantUser(restaurantId).role == 'DEPARTMENT_STAFF' &&
-                !isDepartmentStaffRestrictedToOtherDept(restaurantId, resource.data.departmentId)
+              isRestaurantManager(restaurantId) &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['managerSignature', 'updatedAt']) &&
+              resource.data.managerSignature.status == 'PENDING' &&
+              request.resource.data.managerSignature.status == 'SIGNED' &&
+              isValidIssueSignature(request.resource.data.managerSignature) &&
+              resource.data.receiverSignature.get('signerUid', '') != request.auth.uid
+            ) ||
+            // Authorized Chef / Department Staff (or explicitly named receiver) capturing Receiving Signature
+            (
+              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'], 'sign_issue_receipt') &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['receiverSignature', 'updatedAt']) &&
+              resource.data.receiverSignature.status == 'PENDING' &&
+              request.resource.data.receiverSignature.status == 'SIGNED' &&
+              isValidIssueSignature(request.resource.data.receiverSignature) &&
+              resource.data.managerSignature.get('signerUid', '') != request.auth.uid &&
+              (
+                resource.data.get('receivedByUid', '') == request.auth.uid || (
+                  (resource.data.get('receivedByUid', null) == null || resource.data.get('receivedByUid', '') == '') &&
+                  exists(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) &&
+                  getRestaurantUser(restaurantId).role == 'DEPARTMENT_STAFF' &&
+                  !isDepartmentStaffRestrictedToOtherDept(restaurantId, resource.data.departmentId)
+                )
               )
-            )
-          ) ||
-          // Authorized Department Issued edit / correction (strict field whitelist, immutable history preserved)
-          isValidIssueSessionEditUpdate(restaurantId) ||
-          // Authorized price-only correction (any session including signed/historical; zero qty/stock impact)
-          isValidIssueSessionPriceEditUpdate(restaurantId)
+            ) ||
+            // Authorized Department Issued edit / correction (strict field whitelist, immutable history preserved)
+            isValidIssueSessionEditUpdate(restaurantId) ||
+            // Authorized price-only correction (any session including signed/historical; zero qty/stock impact)
+            isValidIssueSessionPriceEditUpdate(restaurantId)
+          )) ||
+          (isPlatformAdmin() && isValidIssueSessionPriceEditUpdate(restaurantId))
         );
         allow delete: if isPlatformAdmin() && isRestaurantDeletedAndRetentionReady(restaurantId);
       }
@@ -1431,15 +1457,19 @@ service cloud.firestore {
       // Immutable Department Issue Correction Audit History (append-only)
       match /issueCorrections/{correctionId} {
         allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
-        allow create: if hasActiveEntitlement(restaurantId) &&
+        allow create: if isSignedIn() &&
+                      isRestaurantNotDeleted(restaurantId) &&
+                      (hasActiveEntitlement(restaurantId) || isPlatformAdmin()) &&
                       isValidIssueCorrection(request.resource.data, restaurantId, correctionId) && (
-                        hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') ||
                         (
+                          hasActiveEntitlement(restaurantId) &&
+                          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock')
+                        ) || (
                           request.resource.data.get('correctionType', '') == 'PRICE_ONLY' &&
                           request.resource.data.stockAdjusted == false &&
                           request.resource.data.stockAdjustments.size() == 0 &&
                           request.resource.data.stockTransactionIds.size() == 0 &&
-                          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory')
+                          canPerformIssuePriceEdit(restaurantId)
                         )
                       );
         allow update, delete: if false;

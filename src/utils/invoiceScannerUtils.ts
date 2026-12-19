@@ -332,7 +332,7 @@ export function normalizeRawAiInvoicePayload(raw: any): AiScannedInvoice {
     }
 
     gstPercent = Math.min(100, round2(gstPercent));
-    const gstEnabled = Boolean(it?.gstEnabled ?? gstPercent > 0);
+    const gstEnabled = gstPercent > 0;
     const finalGstPct = gstEnabled ? gstPercent : 0;
 
     let cgstPercent = 0;

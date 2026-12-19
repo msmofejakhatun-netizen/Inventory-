@@ -26,7 +26,10 @@ import {
   type BulkIssuePriceSyncPlan,
   type BulkPriceRateMode,
   type BulkSyncSkippedItemSummary,
+  type ManualSkippedItemMapping,
 } from '../../utils/bulkIssuePriceSync';
+import { resolveCurrentIssueRate } from '../../utils/issueManagement';
+import { getAuthoritativeAverageRate } from '../../services/calculations';
 import {
   formatDateKeyReadable,
   formatDateTimeInTimeZone,
@@ -82,14 +85,36 @@ export const BulkUpdateIssuePricesModal: React.FC<BulkUpdateIssuePricesModalProp
   });
   const [lastResult, setLastResult] = useState<ExecuteBulkIssuePriceSyncResult | null>(null);
   const [lastSkippedSnapshot, setLastSkippedSnapshot] = useState<BulkSyncSkippedItemSummary[]>([]);
+  const [manualMappings, setManualMappings] = useState<Record<string, ManualSkippedItemMapping>>({});
+  const [draftRates, setDraftRates] = useState<Record<string, string>>({});
+  const [showOnlyMappedNotice, setShowOnlyMappedNotice] = useState<string | null>(null);
+
+  const formatReadableError = (err: unknown): string => {
+    const raw = err instanceof Error ? err.message : String(err || 'Bulk price update failed.');
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.error === 'string') {
+        const pathNote = parsed.path ? ` (Path: ${parsed.path})` : '';
+        return `${parsed.error}${pathNote}`;
+      }
+    } catch {
+      // plain text error
+    }
+    return raw;
+  };
 
   const loadPreview = useCallback(
-    async (mode: BulkPriceRateMode = 'CURRENT_RATE') => {
+    async (mode: BulkPriceRateMode = 'CURRENT_RATE', preserveMappings = false) => {
       if (!restaurantId) return;
       setStage('LOADING');
       setErrorMsg(null);
+      setShowOnlyMappedNotice(null);
       setConfirmChecked(false);
       setLastResult(null);
+      if (!preserveMappings) {
+        setManualMappings({});
+        setDraftRates({});
+      }
       try {
         const res = await previewAllIssuedPricesSync(restaurantId, mode);
         setLoadedData({
@@ -100,11 +125,7 @@ export const BulkUpdateIssuePricesModal: React.FC<BulkUpdateIssuePricesModalProp
         });
         setStage('READY');
       } catch (err) {
-        setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : 'Failed to scan issued records. Please try again.'
-        );
+        setErrorMsg(formatReadableError(err));
         setStage('ERROR');
       }
     },
@@ -119,12 +140,29 @@ export const BulkUpdateIssuePricesModal: React.FC<BulkUpdateIssuePricesModalProp
     } else {
       setLoadedData(null);
       setErrorMsg(null);
+      setShowOnlyMappedNotice(null);
       setConfirmChecked(false);
       setLastResult(null);
       setLastSkippedSnapshot([]);
+      setManualMappings({});
+      setDraftRates({});
       setProgress({ completed: 0, total: 0 });
     }
   }, [isOpen, loadPreview]);
+
+  const mappableStockItems = useMemo(() => {
+    if (!loadedData) return [];
+    return loadedData.items
+      .map((it) => {
+        const rate =
+          rateMode === 'WAC'
+            ? Number(getAuthoritativeAverageRate(it) || 0)
+            : Number(resolveCurrentIssueRate(it).rate || 0);
+        return { item: it, rate };
+      })
+      .filter((entry) => entry.rate > 0)
+      .sort((a, b) => (a.item.name || '').localeCompare(b.item.name || ''));
+  }, [loadedData, rateMode]);
 
   const plan: BulkIssuePriceSyncPlan | null = useMemo(() => {
     if (!loadedData) return null;
@@ -133,8 +171,18 @@ export const BulkUpdateIssuePricesModal: React.FC<BulkUpdateIssuePricesModalProp
       sessions: loadedData.sessions,
       issues: loadedData.issues,
       rateMode,
+      restaurantId,
+      manualMappings,
     });
-  }, [loadedData, rateMode]);
+  }, [loadedData, rateMode, restaurantId, manualMappings]);
+
+  const activeMappedCount = useMemo(() => {
+    return (Object.values(manualMappings) as ManualSkippedItemMapping[]).filter(
+      (m) =>
+        Boolean(m.targetItemId) ||
+        (typeof m.manualRate === 'number' && Number.isFinite(m.manualRate) && m.manualRate > 0)
+    ).length;
+  }, [manualMappings]);
 
   const bulkRunHistory = useMemo(
     () => groupBulkPriceCorrectionRuns(allCorrections),
@@ -180,6 +228,116 @@ export const BulkUpdateIssuePricesModal: React.FC<BulkUpdateIssuePricesModalProp
     exportToCsv(`skipped_issued_items_for_manual_rate_${restaurantName || 'stoqo'}`, headers, rows);
   };
 
+  const handleSetManualTargetItem = (skippedKey: string, targetItemId: string) => {
+    setManualMappings((prev) => {
+      const next = { ...prev };
+      if (!targetItemId) {
+        const existing = next[skippedKey];
+        if (existing?.manualRate && existing.manualRate > 0) {
+          next[skippedKey] = { manualRate: existing.manualRate };
+        } else {
+          delete next[skippedKey];
+        }
+      } else {
+        next[skippedKey] = { targetItemId };
+        setDraftRates((rPrev) => {
+          const rNext = { ...rPrev };
+          delete rNext[skippedKey];
+          return rNext;
+        });
+      }
+      return next;
+    });
+    setConfirmChecked(false);
+  };
+
+  const handleSetManualRateDraft = (skippedKey: string, rawVal: string) => {
+    setDraftRates((prev) => ({ ...prev, [skippedKey]: rawVal }));
+    const parsed = Number(rawVal);
+    setManualMappings((prev) => {
+      const next = { ...prev };
+      if (!rawVal.trim() || !Number.isFinite(parsed) || parsed <= 0) {
+        const existing = next[skippedKey];
+        if (existing?.targetItemId) {
+          next[skippedKey] = { targetItemId: existing.targetItemId };
+        } else {
+          delete next[skippedKey];
+        }
+      } else {
+        next[skippedKey] = { manualRate: parsed };
+      }
+      return next;
+    });
+    setConfirmChecked(false);
+  };
+
+  const handleRetrySkippedItems = async () => {
+    if (!loadedData) {
+      await loadPreview(rateMode, true);
+      return;
+    }
+    const mappedKeys = (Object.entries(manualMappings) as [string, ManualSkippedItemMapping][])
+      .filter(
+        ([, m]) =>
+          Boolean(m.targetItemId) ||
+          (typeof m.manualRate === 'number' && Number.isFinite(m.manualRate) && m.manualRate > 0)
+      )
+      .map(([k]) => k);
+
+    if (mappedKeys.length === 0) {
+      // No inline mappings entered — re-fetch fresh Firestore rates (user may have updated rates in Current Stock)
+      await loadPreview(rateMode, false);
+      return;
+    }
+
+    const retryPlan = buildBulkIssuePriceSyncPlan({
+      items: loadedData.items,
+      sessions: loadedData.sessions,
+      issues: loadedData.issues,
+      rateMode,
+      restaurantId,
+      manualMappings,
+      onlyMappedKeys: mappedKeys,
+    });
+
+    if (retryPlan.summary.totalAffectedRecords === 0) {
+      setShowOnlyMappedNotice(
+        'Mapped items were already matched to their current issued rate, or no changes are required.'
+      );
+      return;
+    }
+
+    if (!actorUid || !actorRole) {
+      setErrorMsg('Authentication session is missing. Please sign in again.');
+      return;
+    }
+
+    setStage('SAVING');
+    setErrorMsg(null);
+    setShowOnlyMappedNotice(null);
+    setProgress({ completed: 0, total: retryPlan.summary.totalAffectedRecords });
+
+    try {
+      const result = await executeAllIssuedPricesSync(restaurantId, {
+        plan: retryPlan,
+        actorUid,
+        actorName: actorName || 'Authorized User',
+        actorRole,
+        hasManageInventoryPermission,
+        onProgress: (completed, total) => setProgress({ completed, total }),
+      });
+      setLastResult(result);
+      setLastSkippedSnapshot(retryPlan.skippedItems);
+      setManualMappings({});
+      setDraftRates({});
+      setStage('DONE');
+      onCompleted(result);
+    } catch (err) {
+      setErrorMsg(formatReadableError(err));
+      setStage('READY');
+    }
+  };
+
   const handleRunUpdate = async () => {
     if (!plan || stage === 'SAVING') return;
     if (!actorUid || !actorRole) {
@@ -193,6 +351,7 @@ export const BulkUpdateIssuePricesModal: React.FC<BulkUpdateIssuePricesModalProp
 
     setStage('SAVING');
     setErrorMsg(null);
+    setShowOnlyMappedNotice(null);
     setProgress({ completed: 0, total: plan.summary.totalAffectedRecords });
     setLastSkippedSnapshot(plan.skippedItems);
 
@@ -206,20 +365,30 @@ export const BulkUpdateIssuePricesModal: React.FC<BulkUpdateIssuePricesModalProp
         onProgress: (completed, total) => setProgress({ completed, total }),
       });
       setLastResult(result);
+      setManualMappings({});
+      setDraftRates({});
       setStage('DONE');
       onCompleted(result);
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Bulk price update failed. Please try again.'
-      );
+      setErrorMsg(formatReadableError(err));
       setStage('READY');
     }
   };
 
-  const renderSkippedSection = (skippedList: BulkSyncSkippedItemSummary[]) => {
+  const renderSkippedSection = (
+    skippedList: BulkSyncSkippedItemSummary[],
+    allowMapping = false
+  ) => {
     if (skippedList.length === 0) return null;
+    const mappedInList = skippedList.filter((it) => {
+      const m = manualMappings[it.key];
+      return (
+        m &&
+        (Boolean(m.targetItemId) ||
+          (typeof m.manualRate === 'number' && Number.isFinite(m.manualRate) && m.manualRate > 0))
+      );
+    }).length;
+
     return (
       <div className="rounded-xl border border-amber-300 bg-amber-50/70 p-3.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -230,47 +399,127 @@ export const BulkUpdateIssuePricesModal: React.FC<BulkUpdateIssuePricesModalProp
               {skippedList.length === 1 ? 'Item' : 'Items'})
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => handleExportSkippedCsv(skippedList)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-amber-300 hover:bg-amber-100 text-amber-900 text-[10px] font-bold"
-          >
-            <Download className="w-3 h-3" />
-            <span>Export CSV</span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            {allowMapping && (
+              <button
+                type="button"
+                onClick={() => void handleRetrySkippedItems()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0D2149] hover:bg-[#153168] text-white text-[10px] font-bold"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>
+                  {mappedInList > 0
+                    ? `Apply Mapped (${mappedInList})`
+                    : 'Retry Skipped Items'}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => handleExportSkippedCsv(skippedList)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-amber-300 hover:bg-amber-100 text-amber-900 text-[10px] font-bold"
+            >
+              <Download className="w-3 h-3" />
+              <span>Export CSV</span>
+            </button>
+          </div>
         </div>
         <p className="text-[11px] text-amber-900 leading-relaxed">
-          These items were skipped because they have no matching inventory item or no Current Rate
-          configured. Their existing issued prices were kept unchanged—update their rates in Current
-          Stock or use <strong>Edit Price</strong> manually.
+          These items were skipped because they have no matching inventory item or no{' '}
+          {rateMode === 'WAC' ? 'WAC' : 'Current Rate'} configured. Map them manually to an
+          existing Current Stock item or enter a rate below, then click{' '}
+          <strong>Retry Skipped Items</strong>.
         </p>
-        <div className="rounded-lg border border-amber-200 bg-white max-h-44 overflow-auto">
+        {showOnlyMappedNotice && (
+          <div className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-[11px] text-amber-900 font-medium">
+            {showOnlyMappedNotice}
+          </div>
+        )}
+        <div className="rounded-lg border border-amber-200 bg-white max-h-56 overflow-auto">
           <table className="w-full text-left border-collapse text-[11px]">
             <thead className="bg-amber-100/70 text-amber-950 text-[10px] font-bold uppercase sticky top-0">
               <tr>
                 <th className="py-1.5 px-2.5">Item</th>
                 <th className="py-1.5 px-2.5">Reason</th>
                 <th className="py-1.5 px-2.5 text-right">Lines / Qty</th>
-                <th className="py-1.5 px-2.5">Departments</th>
+                {allowMapping ? (
+                  <th className="py-1.5 px-2.5">Manual Map / Rate ({currencySymbol})</th>
+                ) : (
+                  <th className="py-1.5 px-2.5">Departments</th>
+                )}
               </tr>
             </thead>
             <tbody className="divide-y divide-amber-100">
-              {skippedList.map((item) => (
-                <tr key={item.key}>
-                  <td className="py-1.5 px-2.5 font-bold text-stone-900">{item.itemName}</td>
-                  <td className="py-1.5 px-2.5 text-amber-900">
-                    {item.reason === 'NOT_FOUND_IN_INVENTORY'
-                      ? 'Not in Current Stock'
-                      : 'Missing / Zero Rate'}
-                  </td>
-                  <td className="py-1.5 px-2.5 text-right font-mono text-stone-700 whitespace-nowrap">
-                    {item.affectedLinesCount} ({formatQty(item.totalIssuedQty)} {item.unit})
-                  </td>
-                  <td className="py-1.5 px-2.5 text-stone-600 truncate max-w-[160px]">
-                    {item.departments.join(', ') || '—'}
-                  </td>
-                </tr>
-              ))}
+              {skippedList.map((item) => {
+                const isMetadataIssue = item.reason === 'INVALID_RECORD_METADATA';
+                const currentMapping = manualMappings[item.key];
+                return (
+                  <tr key={item.key}>
+                    <td className="py-1.5 px-2.5 align-top">
+                      <span className="font-bold text-stone-900 block">{item.itemName}</span>
+                      {allowMapping && item.departments.length > 0 && (
+                        <span className="text-[10px] text-stone-500 block truncate max-w-[160px]">
+                          {item.departments.join(', ')}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-1.5 px-2.5 text-amber-900 align-top">
+                      {item.reason === 'NOT_FOUND_IN_INVENTORY'
+                        ? 'Not in Current Stock'
+                        : item.reason === 'MISSING_CURRENT_RATE'
+                        ? 'Missing / Zero Rate'
+                        : item.reasonLabel}
+                    </td>
+                    <td className="py-1.5 px-2.5 text-right font-mono text-stone-700 whitespace-nowrap align-top">
+                      {item.affectedLinesCount} ({formatQty(item.totalIssuedQty)} {item.unit})
+                    </td>
+                    {allowMapping ? (
+                      <td className="py-1.5 px-2.5 align-top">
+                        {isMetadataIssue ? (
+                          <span className="text-[10px] text-stone-500">
+                            Repair record manually in Issue History
+                          </span>
+                        ) : (
+                          <div className="flex flex-col sm:flex-row gap-1.5">
+                            <select
+                              aria-label={`Map ${item.itemName} to Current Stock item`}
+                              value={currentMapping?.targetItemId || ''}
+                              onChange={(e) =>
+                                handleSetManualTargetItem(item.key, e.target.value)
+                              }
+                              className="flex-1 min-w-[150px] rounded-md border border-stone-300 bg-white px-2 py-1 text-[10px] font-medium text-stone-800 focus:outline-none focus:ring-1 focus:ring-[#FF5A1F]"
+                            >
+                              <option value="">Map to Current Stock item…</option>
+                              {mappableStockItems.map((entry) => (
+                                <option key={entry.item.id} value={entry.item.id}>
+                                  {entry.item.name} ({currencySymbol}
+                                  {entry.rate.toFixed(2)}/{entry.item.unit})
+                                </option>
+                              ))}
+                            </select>
+                            <input
+                              type="number"
+                              min="0.01"
+                              step="0.01"
+                              aria-label={`Manual rate for ${item.itemName}`}
+                              placeholder={`Or ${currencySymbol} rate`}
+                              value={draftRates[item.key] || ''}
+                              onChange={(e) =>
+                                handleSetManualRateDraft(item.key, e.target.value)
+                              }
+                              className="w-24 rounded-md border border-stone-300 bg-white px-2 py-1 text-[10px] font-mono text-stone-800 focus:outline-none focus:ring-1 focus:ring-[#FF5A1F]"
+                            />
+                          </div>
+                        )}
+                      </td>
+                    ) : (
+                      <td className="py-1.5 px-2.5 text-stone-600 truncate max-w-[160px] align-top">
+                        {item.departments.join(', ') || '—'}
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -454,16 +703,37 @@ export const BulkUpdateIssuePricesModal: React.FC<BulkUpdateIssuePricesModalProp
           </div>
         ) : stage === 'DONE' && lastResult ? (
           <div className="space-y-4">
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 flex items-start gap-3 text-emerald-950">
-              <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0 mt-0.5" />
+            <div
+              className={`rounded-xl border p-4 flex items-start gap-3 ${
+                lastResult.partialFailure
+                  ? 'border-amber-300 bg-amber-50 text-amber-950'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-950'
+              }`}
+            >
+              {lastResult.partialFailure ? (
+                <AlertTriangle className="w-6 h-6 text-amber-600 shrink-0 mt-0.5" />
+              ) : (
+                <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0 mt-0.5" />
+              )}
               <div className="space-y-1">
-                <p className="font-extrabold text-sm text-emerald-900">
-                  Successfully updated {lastResult.itemLinesUpdated} issued{' '}
-                  {lastResult.itemLinesUpdated === 1 ? 'item' : 'items'} across{' '}
-                  {lastResult.recordsUpdated}{' '}
-                  {lastResult.recordsUpdated === 1 ? 'record' : 'records'}!
+                <p
+                  className={`font-extrabold text-sm ${
+                    lastResult.partialFailure ? 'text-amber-900' : 'text-emerald-900'
+                  }`}
+                >
+                  {lastResult.partialFailure
+                    ? `Updated ${lastResult.recordsUpdated} records (${lastResult.failedRecordsCount} failed)`
+                    : `Successfully updated ${lastResult.itemLinesUpdated} issued ${
+                        lastResult.itemLinesUpdated === 1 ? 'item' : 'items'
+                      } across ${lastResult.recordsUpdated} ${
+                        lastResult.recordsUpdated === 1 ? 'record' : 'records'
+                      }!`}
                 </p>
-                <p className="text-[11px] text-emerald-800 leading-relaxed">
+                <p
+                  className={`text-[11px] leading-relaxed ${
+                    lastResult.partialFailure ? 'text-amber-900' : 'text-emerald-800'
+                  }`}
+                >
                   Total value recalculated from{' '}
                   <span className="font-mono font-bold">
                     {formatMoney(lastResult.previousTotalValue)}
@@ -473,13 +743,28 @@ export const BulkUpdateIssuePricesModal: React.FC<BulkUpdateIssuePricesModalProp
                     {formatMoney(lastResult.updatedTotalValue)}
                   </span>{' '}
                   ({formatSignedMoney(lastResult.totalValueDelta)}). All issued quantities, stock
-                  balances, and stock transaction history remain unchanged. Reports have been
-                  refreshed automatically.
+                  balances, and stock transaction history remain unchanged.
                 </p>
               </div>
             </div>
 
-            {renderSkippedSection(lastSkippedSnapshot)}
+            {lastResult.failedRecords.length > 0 && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 p-3.5 space-y-2">
+                <p className="text-[11px] font-extrabold text-rose-900 uppercase tracking-wider">
+                  Failed Records ({lastResult.failedRecords.length})
+                </p>
+                <div className="max-h-36 overflow-auto rounded-lg border border-rose-200 bg-white divide-y divide-rose-100">
+                  {lastResult.failedRecords.map((f) => (
+                    <div key={f.recordId} className="px-2.5 py-1.5 text-[11px]">
+                      <span className="font-mono font-bold text-rose-900">#{f.issueNumber}</span>
+                      <span className="text-rose-700 ml-2">{f.error}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {renderSkippedSection(lastSkippedSnapshot, true)}
 
             <div className="pt-2 border-t border-stone-100 flex flex-wrap items-center justify-between gap-2">
               <button
@@ -682,8 +967,27 @@ export const BulkUpdateIssuePricesModal: React.FC<BulkUpdateIssuePricesModalProp
                 </div>
               )}
 
-              {/* Separate Skipped Items List */}
-              {renderSkippedSection(plan.skippedItems)}
+              {/* Separate Skipped Items List (with manual mapping & retry) */}
+              {activeMappedCount > 0 && (
+                <div className="rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-[11px] text-sky-900 flex items-center justify-between gap-2">
+                  <span>
+                    <strong>{activeMappedCount}</strong> skipped item(s) manually mapped — included
+                    in the preview below.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualMappings({});
+                      setDraftRates({});
+                      setConfirmChecked(false);
+                    }}
+                    className="text-[10px] font-bold underline text-sky-800"
+                  >
+                    Clear mappings
+                  </button>
+                </div>
+              )}
+              {renderSkippedSection(plan.skippedItems, true)}
 
               {/* Preview of Item Lines to Be Updated */}
               {plan.previewLines.length > 0 && (
@@ -725,6 +1029,16 @@ export const BulkUpdateIssuePricesModal: React.FC<BulkUpdateIssuePricesModalProp
                             </td>
                             <td className="py-1.5 px-2.5">
                               <span className="font-bold text-stone-900">{line.itemName}</span>
+                              {line.matchedBy === 'MANUAL_MAP' && line.mappedItemName && (
+                                <span className="ml-1.5 text-[9px] font-bold uppercase text-sky-700 bg-sky-50 border border-sky-200 px-1 py-0.5 rounded">
+                                  Mapped: {line.mappedItemName}
+                                </span>
+                              )}
+                              {line.matchedBy === 'MANUAL_RATE' && (
+                                <span className="ml-1.5 text-[9px] font-bold uppercase text-amber-800 bg-amber-50 border border-amber-200 px-1 py-0.5 rounded">
+                                  Manual Rate
+                                </span>
+                              )}
                               <span className="block text-[10px] text-stone-500 font-mono">
                                 Qty: {formatQty(line.quantity)} {line.unit}
                               </span>

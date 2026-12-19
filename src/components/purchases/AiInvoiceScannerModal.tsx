@@ -181,6 +181,8 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
   const scanAbortRef = useRef<AbortController | null>(null);
 
   const [step, setStep] = useState<ModalStep>('PICK_SOURCE');
+  const [lastSelectedFile, setLastSelectedFile] = useState<File | null>(null);
+  const [lastSelectedPreviewUrl, setLastSelectedPreviewUrl] = useState<string | null>(null);
   const [preparedFile, setPreparedFile] = useState<PreparedInvoiceFile | null>(null);
   const [scanProgress, setScanProgress] = useState<InvoiceScanProgress | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -232,6 +234,8 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
     }
     stopLiveCamera();
     setStep('PICK_SOURCE');
+    setLastSelectedFile(null);
+    setLastSelectedPreviewUrl(null);
     setPreparedFile(null);
     setScanProgress(null);
     setScanError(null);
@@ -250,6 +254,18 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
     setPoCategoryFilter('ALL');
     setUnbilledPoItems([]);
   }, [stopLiveCamera, purchaseOrder?.vendorId, vendors, defaultDateKey]);
+
+  const startRescanPickSource = useCallback(() => {
+    if (scanAbortRef.current) {
+      scanAbortRef.current.abort();
+      scanAbortRef.current = null;
+    }
+    stopLiveCamera();
+    setScanProgress(null);
+    setScanError(null);
+    setScanErrorCode(null);
+    setStep('PICK_SOURCE');
+  }, [stopLiveCamera]);
 
   useEffect(() => {
     if (isOpen) {
@@ -388,7 +404,13 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
       stopLiveCamera();
       setScanError(null);
       setScanErrorCode(null);
-      setPreparedFile(null);
+      setLastSelectedFile(file);
+      if (preparedFile?.originalFile !== file) {
+        setPreparedFile(null);
+        const rawPreviewUrl = URL.createObjectURL(file);
+        previewUrlsRef.current.push(rawPreviewUrl);
+        setLastSelectedPreviewUrl(rawPreviewUrl);
+      }
       setScanProgress({
         phase: 'PREPARING',
         percent: 8,
@@ -398,12 +420,17 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
       setStep('SCANNING');
 
       try {
-        const prepared = await prepareInvoiceFileForAiScan(file, (prog) => {
-          if (!controller.signal.aborted) setScanProgress(prog);
-        });
+        const prepared =
+          preparedFile && preparedFile.originalFile === file
+            ? preparedFile
+            : await prepareInvoiceFileForAiScan(file, (prog) => {
+                if (!controller.signal.aborted) setScanProgress(prog);
+              });
         if (controller.signal.aborted) return;
 
-        previewUrlsRef.current.push(prepared.previewUrl);
+        if (!previewUrlsRef.current.includes(prepared.previewUrl)) {
+          previewUrlsRef.current.push(prepared.previewUrl);
+        }
         setPreparedFile(prepared);
 
         const result = await scanPurchaseInvoiceWithAi({
@@ -437,7 +464,7 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
         setStep('ERROR');
       }
     },
-    [stopLiveCamera, restaurantId, mode, purchaseOrder, populateEditableReview]
+    [stopLiveCamera, preparedFile, restaurantId, mode, purchaseOrder, populateEditableReview]
   );
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -726,7 +753,7 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
       <input
         ref={galleryInputRef}
         type="file"
-        accept="image/jpeg,image/png,image/webp,image/*"
+        accept="image/jpeg,image/png,image/webp,image/heic,image/heif,image/*"
         onChange={handleFileInputChange}
         className="hidden"
       />
@@ -742,6 +769,21 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
       {/* STEP 1: PICK SOURCE */}
       {step === 'PICK_SOURCE' && (
         <div className="space-y-4">
+          {rawScanned && draftRows.length > 0 && (
+            <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                You already have <strong>{draftRows.length}</strong> extracted item(s) ready in review. Select a new bill to replace them, or return to review.
+              </span>
+              <button
+                type="button"
+                onClick={() => setStep('REVIEW')}
+                className="px-3 py-1 rounded-lg bg-[#0D2149] text-white font-semibold hover:bg-[#16336e]"
+              >
+                Back to Extracted Review
+              </button>
+            </div>
+          )}
+
           {liveCameraError && (
             <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
@@ -923,10 +965,10 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
             )}
           </div>
 
-          <div className="pt-1">
+          <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
             <button
               type="button"
-              onClick={resetModalState}
+              onClick={startRescanPickSource}
               className="px-4 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 rounded-lg border border-stone-200"
             >
               Cancel &amp; Choose Different File
@@ -954,16 +996,27 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
                   ? 'Invoice Extraction Timed Out'
                   : scanErrorCode === 'FILE_TOO_LARGE'
                   ? 'Invoice File Exceeds Upload Limit'
+                  : scanErrorCode === 'INVALID_INVOICE_FILE' || scanErrorCode === 'AI_INVALID_REQUEST'
+                  ? 'Invoice Document Could Not Be Read'
                   : 'Automatic Invoice Extraction Failed'}
               </p>
               <p className="text-xs text-rose-800">{scanError}</p>
+              {(preparedFile || lastSelectedFile) && (
+                <p className="text-[11px] text-rose-700 font-medium pt-0.5">
+                  Attached file preserved:{' '}
+                  <span className="font-mono">
+                    {preparedFile?.fileName || lastSelectedFile?.name || 'invoice'}
+                  </span>{' '}
+                  ({formatFileSizeHuman(preparedFile?.optimizedSizeBytes || lastSelectedFile?.size || 0)})
+                </p>
+              )}
             </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
             <button
               type="button"
-              onClick={resetModalState}
+              onClick={startRescanPickSource}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
             >
               <Upload className="w-3.5 h-3.5" />
@@ -971,21 +1024,37 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
             </button>
 
             <div className="flex flex-wrap items-center gap-2">
-              {preparedFile && (
+              {rawScanned && draftRows.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => handleProcessSelectedFile(preparedFile.originalFile)}
+                  onClick={() => setStep('REVIEW')}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-lg"
+                >
+                  Back to Previous Review
+                </button>
+              )}
+              {(preparedFile?.originalFile || lastSelectedFile) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleProcessSelectedFile((preparedFile?.originalFile || lastSelectedFile)!)
+                  }
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-300 hover:bg-amber-100 rounded-lg"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   Retry Scan
                 </button>
               )}
-              {preparedFile && onAttachFileOnly && (
+              {(preparedFile || lastSelectedFile) && onAttachFileOnly && (
                 <button
                   type="button"
                   onClick={() => {
-                    onAttachFileOnly(preparedFile.uploadFile, preparedFile.previewUrl);
+                    const fileToAttach = preparedFile?.uploadFile || lastSelectedFile!;
+                    const previewToAttach =
+                      preparedFile?.previewUrl ||
+                      lastSelectedPreviewUrl ||
+                      URL.createObjectURL(fileToAttach);
+                    onAttachFileOnly(fileToAttach, previewToAttach);
                     onClose();
                   }}
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#0D2149] hover:bg-[#16336e] rounded-lg"
@@ -1033,7 +1102,7 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
               )}
               <button
                 type="button"
-                onClick={resetModalState}
+                onClick={startRescanPickSource}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-100 text-xs font-semibold text-stone-700"
               >
                 <RefreshCw className="w-3.5 h-3.5" /> Rescan

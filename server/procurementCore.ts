@@ -2020,19 +2020,37 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
 
     const chunks: Buffer[] = [];
     let totalBytes = 0;
-    for await (const chunk of req) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      totalBytes += buf.length;
-      if (totalBytes > maxBytes) {
-        throw new UploadPayloadError(
-          413,
-          'FILE_TOO_LARGE',
-          `Uploaded file exceeds the ${(maxBytes / (1024 * 1024)).toFixed(0)} MB limit.`
-        );
+    try {
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > maxBytes) {
+          throw new UploadPayloadError(
+            413,
+            'FILE_TOO_LARGE',
+            `Uploaded file exceeds the ${(maxBytes / (1024 * 1024)).toFixed(0)} MB limit.`
+          );
+        }
+        chunks.push(buf);
       }
-      chunks.push(buf);
+    } catch (streamErr: any) {
+      if (streamErr instanceof UploadPayloadError) throw streamErr;
+      throw new UploadPayloadError(
+        400,
+        'UPLOAD_STREAM_ERROR',
+        streamErr?.message || 'Upload connection was interrupted while sending the invoice file. Please retry.'
+      );
     }
     return Buffer.concat(chunks);
+  }
+
+  function decodeRfc5987Value(rawVal: string): string {
+    const stripped = rawVal.replace(/^UTF-8''/i, '').replace(/^utf-8''/i, '');
+    try {
+      return decodeURIComponent(stripped);
+    } catch {
+      return stripped;
+    }
   }
 
   function parseMultipartFormData(
@@ -2052,6 +2070,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
 
     const boundaryMarker = Buffer.from(`--${boundary}`, 'latin1');
     const crlfCrlf = Buffer.from('\r\n\r\n', 'latin1');
+    const lfLf = Buffer.from('\n\n', 'latin1');
     const fields: Record<string, string> = {};
     let fileBuffer: Buffer | null = null;
     let fileName = '';
@@ -2063,11 +2082,24 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       // Closing boundary `--`
       if (rawBuf[pos] === 0x2d && rawBuf[pos + 1] === 0x2d) break;
       if (rawBuf[pos] === 0x0d && rawBuf[pos + 1] === 0x0a) pos += 2;
+      else if (rawBuf[pos] === 0x0a) pos += 1;
 
       const nextBoundaryPos = rawBuf.indexOf(boundaryMarker, pos);
       if (nextBoundaryPos < 0) break;
 
-      const headerEnd = rawBuf.indexOf(crlfCrlf, pos);
+      const crlfHeaderEnd = rawBuf.indexOf(crlfCrlf, pos);
+      const lfHeaderEnd = rawBuf.indexOf(lfLf, pos);
+      let headerEnd = -1;
+      let separatorLen = 4;
+
+      if (crlfHeaderEnd >= 0 && (lfHeaderEnd < 0 || crlfHeaderEnd <= lfHeaderEnd)) {
+        headerEnd = crlfHeaderEnd;
+        separatorLen = 4;
+      } else if (lfHeaderEnd >= 0) {
+        headerEnd = lfHeaderEnd;
+        separatorLen = 2;
+      }
+
       if (headerEnd < 0 || headerEnd > nextBoundaryPos) {
         pos = nextBoundaryPos;
         continue;
@@ -2075,22 +2107,33 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
 
       const headerText = rawBuf.subarray(pos, headerEnd).toString('utf8');
       let bodyEnd = nextBoundaryPos;
-      if (rawBuf[bodyEnd - 2] === 0x0d && rawBuf[bodyEnd - 1] === 0x0a) {
+      if (bodyEnd >= 2 && rawBuf[bodyEnd - 2] === 0x0d && rawBuf[bodyEnd - 1] === 0x0a) {
         bodyEnd -= 2;
+      } else if (bodyEnd >= 1 && rawBuf[bodyEnd - 1] === 0x0a) {
+        bodyEnd -= 1;
       }
-      const partBody = rawBuf.subarray(headerEnd + 4, bodyEnd);
+      const partBody = rawBuf.subarray(headerEnd + separatorLen, Math.max(headerEnd + separatorLen, bodyEnd));
 
       const dispMatch = headerText.match(/content-disposition:\s*form-data;([^\r\n]+)/i);
       const dispAttrs = dispMatch?.[1] || '';
-      const nameMatch = dispAttrs.match(/\bname="([^"]+)"/i);
-      const fieldName = nameMatch?.[1] || '';
-      const fileNameMatch = dispAttrs.match(/\bfilename="([^"]*)"/i);
+      const nameMatch = dispAttrs.match(/\bname=(?:"([^"]+)"|'([^']+)'|([^;\s]+))/i);
+      const fieldName = nameMatch?.[1] || nameMatch?.[2] || nameMatch?.[3] || '';
+      const fileNameMatch = dispAttrs.match(/\bfilename=(?:"([^"]*)"|'([^']*)'|([^;\s]+))/i);
+      const fileNameExtMatch = dispAttrs.match(/\bfilename\*=([^;\r\n]+)/i);
       const partMimeMatch = headerText.match(/content-type:\s*([^\r\n;]+)/i);
 
-      if (fileNameMatch) {
+      if (fileNameMatch || fileNameExtMatch) {
         if (!fileBuffer || fieldName === 'file') {
           fileBuffer = partBody;
-          fileName = fileNameMatch[1] || 'invoice';
+          const decodedExtName = fileNameExtMatch?.[1]
+            ? decodeRfc5987Value(fileNameExtMatch[1].trim().replace(/^["']|["']$/g, ''))
+            : '';
+          fileName =
+            decodedExtName ||
+            fileNameMatch?.[1] ||
+            fileNameMatch?.[2] ||
+            fileNameMatch?.[3] ||
+            'invoice';
           mimeType = (partMimeMatch?.[1] || '').trim().toLowerCase();
         }
       } else if (fieldName) {
@@ -2205,9 +2248,27 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
   }
 
   function extractTextFromInteraction(interaction: any): string {
+    if (interaction?.status === 'failed') {
+      const firstErr = Array.isArray(interaction?.errors) ? interaction.errors[0] : null;
+      const errMsg = String(firstErr?.message || interaction?.error?.message || 'Gemini interaction failed.').trim();
+      const errStatus = Number(firstErr?.code || 503);
+      const err: any = new Error(errMsg);
+      if (errStatus >= 400 && errStatus < 600) err.status = errStatus;
+      throw err;
+    }
+
     if (typeof interaction?.output_text === 'string' && interaction.output_text.trim()) {
       return interaction.output_text.trim();
     }
+
+    const outputs = Array.isArray(interaction?.outputs) ? interaction.outputs : [];
+    const outputJoined = outputs
+      .filter((o: any) => o?.type === 'text' && typeof o?.text === 'string')
+      .map((o: any) => o.text)
+      .join('')
+      .trim();
+    if (outputJoined) return outputJoined;
+
     const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
     for (let i = steps.length - 1; i >= 0; i -= 1) {
       const step = steps[i];
@@ -2221,6 +2282,91 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       if (joined) return joined;
     }
     return '';
+  }
+
+  function stripJsonCodeFences(raw: string): string {
+    const trimmed = raw.trim();
+    const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+    if (fenced?.[1]) return fenced[1].trim();
+    return trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  }
+
+  function recoverTruncatedInvoiceJson(rawText: string): any | null {
+    const itemsKeyIdx = rawText.search(/"items"\s*:\s*\[/);
+    if (itemsKeyIdx < 0) return null;
+    const arrayStart = rawText.indexOf('[', itemsKeyIdx);
+    if (arrayStart < 0) return null;
+
+    let inStr = false;
+    let escaped = false;
+    let objDepth = 0;
+    let lastCompleteObjEnd = -1;
+
+    for (let i = arrayStart + 1; i < rawText.length; i += 1) {
+      const ch = rawText[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        if (inStr) escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = !inStr;
+        continue;
+      }
+      if (inStr) continue;
+      if (ch === '{') {
+        objDepth += 1;
+      } else if (ch === '}') {
+        objDepth -= 1;
+        if (objDepth === 0) {
+          lastCompleteObjEnd = i;
+        }
+      }
+    }
+
+    if (lastCompleteObjEnd <= arrayStart) return null;
+    const salvaged = `${rawText.slice(0, lastCompleteObjEnd + 1)}]}`;
+    try {
+      const parsed = JSON.parse(salvaged);
+      if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) {
+        parsed.warnings = Array.isArray(parsed.warnings) ? parsed.warnings : [];
+        parsed.warnings.push(
+          'Invoice was very large and reached output length limits; please verify the last few rows and totals.'
+        );
+        return parsed;
+      }
+    } catch {
+      // ignore if salvage failed
+    }
+    return null;
+  }
+
+  function parseExtractedInvoiceJson(rawOutput: string): any {
+    const cleaned = stripJsonCodeFences(rawOutput);
+    try {
+      return JSON.parse(cleaned);
+    } catch {
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        try {
+          return JSON.parse(jsonMatch[0]);
+        } catch {
+          // continue to truncation salvage
+        }
+      }
+      const recovered = recoverTruncatedInvoiceJson(cleaned);
+      if (recovered) {
+        return recovered;
+      }
+      throw new UploadPayloadError(
+        422,
+        'AI_PARSE_FAILED',
+        'Invoice formatting could not be structured automatically. You can retry or enter details manually while keeping the bill attached.'
+      );
+    }
   }
 
   function classifyGeminiExtractionError(err: any): {
@@ -2248,7 +2394,8 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       rawStatus === 402 ||
       lowerMsg.includes('prepayment credits are depleted') ||
       lowerMsg.includes('credits are depleted') ||
-      lowerMsg.includes('billing') && lowerMsg.includes('depleted')
+      (lowerMsg.includes('billing') && lowerMsg.includes('depleted')) ||
+      lowerMsg.includes('payment_required')
     ) {
       return {
         status: 402,
@@ -2266,6 +2413,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       lowerMsg.includes('api_key_invalid') ||
       lowerMsg.includes('api key not valid') ||
       lowerMsg.includes('permission_denied') ||
+      lowerMsg.includes('permission denied') ||
       lowerMsg.includes('unauthorized')
     ) {
       return {
@@ -2278,11 +2426,41 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       };
     }
 
+    if (
+      lowerMsg.includes('password') ||
+      lowerMsg.includes('encrypted pdf') ||
+      lowerMsg.includes('unable to process input image') ||
+      lowerMsg.includes('invalid image') ||
+      lowerMsg.includes('corrupt') ||
+      lowerMsg.includes('no pages')
+    ) {
+      return {
+        status: 422,
+        code: 'INVALID_INVOICE_FILE',
+        message:
+          'This invoice file could not be decoded (it may be password-protected, corrupted, or in an unsupported encoding). Please upload a clear JPG, PNG, WEBP, or unlocked PDF.',
+        retryable: false,
+        tryFallbackModel: false,
+      };
+    }
+
     if (rawStatus === 404 || lowerMsg.includes('not found') || lowerMsg.includes('model not found')) {
       return {
         status: 404,
         code: 'AI_MODEL_NOT_FOUND',
-        message: 'Requested AI extraction model is unavailable right now. Please retry.',
+        message: 'Requested AI extraction model is unavailable right now. Switching fallback model or retrying.',
+        retryable: false,
+        tryFallbackModel: true,
+      };
+    }
+
+    if (rawStatus === 400 || lowerMsg.includes('invalid_argument')) {
+      return {
+        status: 422,
+        code: 'AI_INVALID_REQUEST',
+        message: rawMsg
+          ? `AI scanner rejected this document (${rawMsg.slice(0, 160)}). Please retry or try a clearer PDF/photo.`
+          : 'AI scanner could not process this document format. Please retry or try a clearer PDF/photo.',
         retryable: false,
         tryFallbackModel: true,
       };
@@ -2309,12 +2487,12 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       lowerMsg.includes('etimedout');
 
     if (isTimeoutOrNetwork || rawStatus === 500 || rawStatus === 502 || rawStatus === 503 || rawStatus === 504) {
+      const compactDetail = rawMsg ? ` (${rawMsg.replace(/\s+/g, ' ').slice(0, 120)})` : '';
       return {
         status: rawStatus >= 500 ? rawStatus : 503,
         code: isTimeoutOrNetwork ? 'AI_TIMEOUT' : 'AI_TEMPORARY_ERROR',
-        message:
-          'AI invoice extraction timed out or is temporarily busy. Your file is still attached — please tap Retry Scan.',
-        retryable: true,
+        message: `AI invoice extraction ${isTimeoutOrNetwork ? 'timed out' : 'encountered a temporary upstream error'}${compactDetail}. Your file is still attached — please tap Retry Scan.`,
+        retryable: !isTimeoutOrNetwork,
         tryFallbackModel: true,
       };
     }
@@ -2369,11 +2547,12 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       );
     }
 
+    const isLargeDocument = params.fileBuffer.length > 4.5 * 1024 * 1024;
     const ai = new GoogleGenAI({
       apiKey: geminiApiKey,
       httpOptions: {
         headers: { 'User-Agent': 'aistudio-build' },
-        timeout: 120_000,
+        timeout: isLargeDocument ? 135_000 : 95_000,
       },
     });
 
@@ -2452,76 +2631,45 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
                 description: 'Field names on this row that need user verification.',
               },
             },
-            required: [
-              'itemName',
-              'hsnSac',
-              'quantity',
-              'unit',
-              'rate',
-              'discountEnabled',
-              'discountType',
-              'discountValue',
-              'discountAmount',
-              'taxableAmount',
-              'gstEnabled',
-              'gstPercent',
-              'cgstPercent',
-              'sgstPercent',
-              'igstPercent',
-              'cgstAmount',
-              'sgstAmount',
-              'igstAmount',
-              'gstAmount',
-              'finalAmount',
-              'confidence',
-              'uncertainFields',
-            ],
+            required: ['itemName', 'quantity', 'unit', 'rate', 'gstPercent', 'finalAmount'],
           },
         },
       },
       required: [
         'vendorName',
-        'vendorGstin',
         'invoiceNumber',
         'invoiceDate',
         'supplyType',
-        'overallDiscountAmount',
-        'overallDiscountPercent',
         'taxableTotal',
-        'cgstTotal',
-        'sgstTotal',
-        'igstTotal',
         'totalGst',
-        'roundOff',
         'grandTotal',
         'pageCount',
         'overallConfidence',
-        'uncertainFields',
-        'warnings',
         'items',
       ],
     };
 
     const systemInstruction =
-      'You are a high-precision Indian GST Purchase Invoice & Supplier Bill OCR extraction engine for STOQO restaurant procurement. ' +
-      'Extract EVERY line item across ALL pages accurately. Never summarize, skip, or invent items. ' +
-      'CRITICAL GST RULES: ' +
+      'You are a high-precision Indian Purchase Invoice & Supplier Bill OCR extraction engine for STOQO restaurant procurement. ' +
+      'Extract EVERY line item across ALL pages accurately (even if the invoice spans 2-10 pages or contains 50-100+ items). Never summarize, truncate, skip, or invent items. ' +
+      'CRITICAL RULES: ' +
       '1. Detect GST percentage PER INDIVIDUAL LINE ITEM (e.g. fresh milk/vegetables 0%, tea/oil/spices 5%, butter/cheese/ghee 12%, packaging/cleaning/equipment 18%). NEVER force one GST rate across all items when items have mixed rates. ' +
-      '2. If the invoice prints CGST % + SGST %, sum them into gstPercent (e.g. 2.5% CGST + 2.5% SGST -> gstPercent: 5, supplyType: INTRA_STATE). If IGST is printed -> supplyType: INTER_STATE, gstPercent = igstPercent. ' +
-      '3. If a line prints GST amount or tax summary table by HSN/rate but omits line %, compute exact item gstPercent accurately and match the tax breakup. ' +
-      '4. Distinguish item-wise discounts from overall invoice-level discounts (overallDiscountAmount). Keep rate as unit price BEFORE tax and before discount whenever clear; if printed rates are tax-inclusive, back-calculate taxable unit rate cleanly and note it in warnings. ' +
-      '5. Convert dates to YYYY-MM-DD (prefer DD/MM/YYYY interpretation for Indian bills like 04/05/2026 -> 2026-05-04). ' +
-      '6. Mark confidence honestly as LOW or MEDIUM and list uncertainFields whenever handwriting, faded ink, cropped edges, or folded pages create ambiguity.';
+      '2. For non-GST / composition / exempt bills where no GST is charged, set gstPercent: 0, gstEnabled: false, totalGst: 0, cgstTotal: 0, sgstTotal: 0, igstTotal: 0. ' +
+      '3. If the invoice prints CGST % + SGST %, sum them into gstPercent (e.g. 2.5% CGST + 2.5% SGST -> gstPercent: 5, supplyType: INTRA_STATE). If IGST is printed -> supplyType: INTER_STATE, gstPercent = igstPercent. ' +
+      '4. If a line prints GST amount or tax summary table by HSN/rate but omits line %, compute exact item gstPercent accurately and match the tax breakup. ' +
+      '5. Distinguish item-wise discounts from overall invoice-level discounts (overallDiscountAmount) and extract roundOff faithfully. Keep rate as unit price BEFORE tax and before discount whenever clear; if printed rates are tax-inclusive, back-calculate taxable unit rate cleanly and note it in warnings. ' +
+      '6. Convert dates to YYYY-MM-DD (prefer DD/MM/YYYY interpretation for Indian bills like 04/05/2026 -> 2026-05-04). ' +
+      '7. Mark confidence honestly as LOW or MEDIUM and list uncertainFields whenever handwriting, faded ink, cropped edges, or folded pages create ambiguity.';
 
     const contextHint =
       params.mode === 'PO_RECEIVE' && (params.expectedVendorName || params.poNumber)
-        ? `Context: Matching against Purchase Order ${params.poNumber || ''} for vendor "${params.expectedVendorName || ''}". Still extract the ACTUAL values printed on the supplier invoice faithfully—never overwrite actual invoice values with PO expectations.`
+        ? `Context: Matching against Purchase Order ${params.poNumber || ''} for vendor "${params.expectedVendorName || ''}". Still extract the ACTUAL values printed on the supplier invoice faithfully (including extra or mismatched items)—never overwrite actual invoice values with PO expectations.`
         : `Context: Direct Purchase Inward invoice (${String(params.fileName || 'invoice')}).`;
 
     const contentKind: 'document' | 'image' =
       params.mimeType === 'application/pdf' ? 'document' : 'image';
 
-    // For large files (> 6 MB, e.g. large multi-page PDFs), prefer Gemini Files API
+    // For large files (> 4.5 MB, e.g. large multi-page PDFs), prefer Gemini Files API
     // to avoid inflating large payloads in memory; fall back to inline data if needed.
     let uploadedGeminiFileName: string | null = null;
     let mediaBlock: {
@@ -2531,7 +2679,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       data?: string;
     };
 
-    if (params.fileBuffer.length > 6 * 1024 * 1024) {
+    if (isLargeDocument) {
       try {
         const blob = new Blob([new Uint8Array(params.fileBuffer)], { type: params.mimeType });
         const uploaded = await ai.files.upload({
@@ -2590,12 +2738,13 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
                 mediaBlock as any,
                 {
                   type: 'text',
-                  text: `${contextHint}\nExtract all header fields, tax totals, discounts, and every line item into strict JSON matching the schema.`,
+                  text: `${contextHint}\nExtract all header fields, tax totals, discounts, round-off, and EVERY line item across all pages into strict JSON matching the schema.`,
                 },
               ],
               system_instruction: systemInstruction,
               generation_config: {
                 thinking_level: 'low',
+                max_output_tokens: 65536,
               },
               response_format: {
                 type: 'text',
@@ -2614,21 +2763,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
               );
             }
 
-            let parsedRaw: any;
-            try {
-              parsedRaw = JSON.parse(rawOutput);
-            } catch {
-              const jsonMatch = rawOutput.match(/\{[\s\S]*\}/);
-              if (!jsonMatch) {
-                throw new UploadPayloadError(
-                  422,
-                  'AI_PARSE_FAILED',
-                  'Invoice formatting could not be structured automatically. You can enter details manually while keeping the bill attached.'
-                );
-              }
-              parsedRaw = JSON.parse(jsonMatch[0]);
-            }
-
+            const parsedRaw = parseExtractedInvoiceJson(rawOutput);
             return {
               invoice: normalizeRawAiInvoicePayload(parsedRaw),
               model: modelName,
@@ -2676,24 +2811,32 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
 
   // Safe readiness check (never exposes API keys or secrets)
   router.get('/scan-invoice-status', async (req: Request, res: Response) => {
-    const auth = await authenticateRequest(req);
-    if (auth.ok === false) {
-      return res.status(auth.status).json({ code: auth.code, error: auth.error });
+    try {
+      const auth = await authenticateRequest(req);
+      if (auth.ok === false) {
+        return res.status(auth.status).json({ code: auth.code, error: auth.error });
+      }
+      const configured = Boolean(getConfiguredGeminiApiKey());
+      return res.json({
+        ok: true,
+        configured,
+        model: INVOICE_PRIMARY_MODEL,
+        fallbackModel: INVOICE_FALLBACK_MODEL,
+        maxUploadBytes: MAX_INVOICE_FILE_BYTES,
+        ...(configured
+          ? {}
+          : {
+              code: 'AI_KEY_MISSING',
+              error: 'GEMINI_API_KEY is not configured on this server.',
+            }),
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        ok: false,
+        code: 'STATUS_CHECK_FAILED',
+        error: err?.message || 'Unable to verify AI scanner readiness.',
+      });
     }
-    const configured = Boolean(getConfiguredGeminiApiKey());
-    return res.json({
-      ok: true,
-      configured,
-      model: INVOICE_PRIMARY_MODEL,
-      fallbackModel: INVOICE_FALLBACK_MODEL,
-      maxUploadBytes: MAX_INVOICE_FILE_BYTES,
-      ...(configured
-        ? {}
-        : {
-            code: 'AI_KEY_MISSING',
-            error: 'GEMINI_API_KEY is not configured on this server.',
-          }),
-    });
   });
 
   // Direct multipart/form-data, application/octet-stream, or legacy JSON scan route
@@ -3005,8 +3148,11 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
     }
   });
 
-  // Ensure any oversized body or parser error returns clean JSON instead of HTML 413
+  // Ensure any oversized body or parser error returns clean JSON instead of HTML errors
   router.use((err: any, _req: Request, res: Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      return next(err);
+    }
     if (err?.type === 'entity.too.large' || err?.status === 413 || err?.statusCode === 413) {
       return res.status(413).json({
         ok: false,
@@ -3014,7 +3160,13 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         error: 'Uploaded invoice exceeds the 20 MB maximum upload limit.',
       });
     }
-    return next(err);
+    const status = Number(err?.status || err?.statusCode || 500);
+    const safeStatus = status >= 400 && status < 600 ? status : 500;
+    return res.status(safeStatus).json({
+      ok: false,
+      code: err?.code || (safeStatus === 400 ? 'BAD_REQUEST' : 'PROCUREMENT_SERVER_ERROR'),
+      error: err?.message || 'Unexpected procurement server error. Please retry.',
+    });
   });
 
   return { procurementRouter: router };
@@ -3028,6 +3180,9 @@ export function createProcurementExpressApp(deps: ProcurementCoreDependencies = 
   app.use('/procurement', procurementRouter);
   app.use('/', procurementRouter);
   app.use((err: any, _req: Request, res: Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      return next(err);
+    }
     if (err?.type === 'entity.too.large' || err?.status === 413 || err?.statusCode === 413) {
       return res.status(413).json({
         ok: false,
@@ -3035,7 +3190,13 @@ export function createProcurementExpressApp(deps: ProcurementCoreDependencies = 
         error: 'Uploaded invoice exceeds the 20 MB maximum upload limit.',
       });
     }
-    return next(err);
+    const status = Number(err?.status || err?.statusCode || 500);
+    const safeStatus = status >= 400 && status < 600 ? status : 500;
+    return res.status(safeStatus).json({
+      ok: false,
+      code: err?.code || (safeStatus === 400 ? 'BAD_REQUEST' : 'PROCUREMENT_SERVER_ERROR'),
+      error: err?.message || 'Unexpected procurement server error. Please retry.',
+    });
   });
   return app;
 }

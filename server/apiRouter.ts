@@ -162,6 +162,9 @@ Executive Insight: [2 short sentences analyzing priorities for today based ONLY 
   });
 
   router.use((err: any, _req: Request, res: Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      return next(err);
+    }
     if (err?.type === 'entity.too.large' || err?.status === 413 || err?.statusCode === 413) {
       return res.status(413).json({
         ok: false,
@@ -169,7 +172,13 @@ Executive Insight: [2 short sentences analyzing priorities for today based ONLY 
         error: 'Uploaded invoice exceeds the maximum request limit (20 MB max).',
       });
     }
-    return next(err);
+    const status = Number(err?.status || err?.statusCode || 500);
+    const safeStatus = status >= 400 && status < 600 ? status : 500;
+    return res.status(safeStatus).json({
+      ok: false,
+      code: err?.code || (safeStatus === 400 ? 'BAD_REQUEST' : 'SERVER_ERROR'),
+      error: err?.message || 'Unexpected server error while processing API request.',
+    });
   });
 
   return router;

@@ -17,7 +17,15 @@ import {
 
 export type BulkPriceRateMode = 'CURRENT_RATE' | 'WAC';
 
-export type SkippedItemReason = 'NOT_FOUND_IN_INVENTORY' | 'MISSING_CURRENT_RATE';
+export type SkippedItemReason =
+  | 'NOT_FOUND_IN_INVENTORY'
+  | 'MISSING_CURRENT_RATE'
+  | 'INVALID_RECORD_METADATA';
+
+export interface ManualSkippedItemMapping {
+  targetItemId?: string;
+  manualRate?: number;
+}
 
 export interface BulkSyncSkippedItemSummary {
   key: string;
@@ -47,7 +55,8 @@ export interface BulkSyncPreviewLine {
   previousValue: number;
   newValue: number;
   valueDelta: number;
-  matchedBy: 'ID' | 'NAME';
+  matchedBy: 'ID' | 'NAME' | 'MANUAL_MAP' | 'MANUAL_RATE';
+  mappedItemName?: string;
 }
 
 export interface BulkSyncLinkedIssueUpdate {
@@ -63,6 +72,12 @@ export interface BulkSyncLinkedIssueUpdate {
 
 export interface BulkSyncSessionUpdate {
   session: IssueSession;
+  issueNumber: string;
+  issueDate: string;
+  departmentId: string;
+  departmentName: string;
+  previousEditCount: number;
+  hasOriginalSnapshot: boolean;
   updatedItems: IssueSessionItem[];
   previousTotalValue: number;
   newTotalValue: number;
@@ -76,6 +91,11 @@ export interface BulkSyncLegacyIssueUpdate {
   issue: Issue;
   issueNumber: string;
   issueDate: string;
+  departmentId: string;
+  departmentName: string;
+  previousEditCount: number;
+  hasOriginalRate: boolean;
+  hasOriginalValue: boolean;
   previousRate: number;
   newRate: number;
   previousValue: number;
@@ -125,6 +145,35 @@ export interface BulkPriceRunHistoryEntry {
   updatedTotalValue: number;
   totalValueDelta: number;
   reason: string;
+}
+
+export function getSafeEditCount(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0;
+}
+
+export function isValidIssueDateString(val: unknown, minYear = 1970): val is string {
+  if (typeof val !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(val)) return false;
+  const year = Number(val.slice(0, 4));
+  const month = Number(val.slice(5, 7));
+  const day = Number(val.slice(8, 10));
+  return year >= minYear && year <= 2100 && month >= 1 && month <= 12 && day >= 1 && day <= 31;
+}
+
+export function sanitizeIssueDate(rawDate: unknown, fallbackIso?: unknown): string {
+  if (isValidIssueDateString(rawDate, 2000)) return rawDate;
+  if (typeof fallbackIso === 'string') {
+    const candidate = fallbackIso.slice(0, 10);
+    if (isValidIssueDateString(candidate, 2000)) return candidate;
+  }
+  if (isValidIssueDateString(rawDate, 1970)) return rawDate;
+  return new Date().toISOString().slice(0, 10);
+}
+
+export function sanitizeIssueNumber(raw: unknown, fallbackId: string): string {
+  const clean = String(raw || '').trim();
+  if (clean.length > 0) return clean.slice(0, 40);
+  const safeSuffix = String(fallbackId || 'ITEM').replace(/[^a-zA-Z0-9-]/g, '').slice(-8).toUpperCase();
+  return `LEGACY-${safeSuffix || '0000'}`.slice(0, 40);
 }
 
 function normalizeNameKey(name: string | undefined | null): string {
@@ -218,22 +267,74 @@ export function buildBulkIssuePriceSyncPlan(input: {
   sessions: IssueSession[];
   issues: Issue[];
   rateMode?: BulkPriceRateMode;
+  restaurantId?: string;
+  manualMappings?: Record<string, ManualSkippedItemMapping>;
+  onlyMappedKeys?: string[];
 }): BulkIssuePriceSyncPlan {
   const rateMode: BulkPriceRateMode = input.rateMode === 'WAC' ? 'WAC' : 'CURRENT_RATE';
+  const manualMappings = input.manualMappings || {};
+  const onlyMappedKeySet =
+    input.onlyMappedKeys && input.onlyMappedKeys.length > 0
+      ? new Set(input.onlyMappedKeys)
+      : null;
+
   const lookup = buildItemLookup(input.items || []);
+  const itemsById = new Map<string, Item>();
+  for (const it of input.items || []) {
+    if (it && it.id) itemsById.set(it.id, it);
+  }
 
   const issuesById = new Map<string, Issue>();
   const sessionIds = new Set<string>();
   for (const iss of input.issues || []) {
-    if (iss && iss.id) {
-      issuesById.set(iss.id, iss);
+    if (!iss || !iss.id) continue;
+    if (input.restaurantId && iss.restaurantId && iss.restaurantId !== input.restaurantId) {
+      continue;
     }
+    issuesById.set(iss.id, iss);
   }
   for (const sess of input.sessions || []) {
-    if (sess && sess.id) {
-      sessionIds.add(sess.id);
+    if (!sess || !sess.id) continue;
+    if (input.restaurantId && sess.restaurantId && sess.restaurantId !== input.restaurantId) {
+      continue;
     }
+    sessionIds.add(sess.id);
   }
+
+  const resolveManualOverride = (
+    skippedKey: string
+  ): {
+    rate: number;
+    matchedBy: 'MANUAL_MAP' | 'MANUAL_RATE';
+    mappedItemName?: string;
+  } | null => {
+    const mapping = manualMappings[skippedKey];
+    if (!mapping) return null;
+    if (mapping.targetItemId) {
+      const target = itemsById.get(mapping.targetItemId);
+      if (target) {
+        const res = resolveRateForMode(target, rateMode);
+        if (!res.isMissing && res.rate > 0) {
+          return {
+            rate: res.rate,
+            matchedBy: 'MANUAL_MAP',
+            mappedItemName: target.name,
+          };
+        }
+      }
+    }
+    if (
+      typeof mapping.manualRate === 'number' &&
+      Number.isFinite(mapping.manualRate) &&
+      mapping.manualRate > 0
+    ) {
+      return {
+        rate: roundIssueCurrency(mapping.manualRate),
+        matchedBy: 'MANUAL_RATE',
+      };
+    }
+    return null;
+  };
 
   const sessionUpdates: BulkSyncSessionUpdate[] = [];
   const legacyIssueUpdates: BulkSyncLegacyIssueUpdate[] = [];
@@ -302,8 +403,41 @@ export function buildBulkIssuePriceSyncPlan(input: {
   // 1. Modern multi-item `issueSessions`
   for (const session of input.sessions || []) {
     if (!session || !session.id) continue;
+    if (input.restaurantId && session.restaurantId && session.restaurantId !== input.restaurantId) {
+      continue;
+    }
     const origItems = Array.isArray(session.items) ? session.items : [];
     if (origItems.length === 0) continue;
+
+    const safeSessionIssueNumber = sanitizeIssueNumber(session.issueNumber, session.id);
+    const safeSessionIssueDate = sanitizeIssueDate(session.issueDate, session.createdAt);
+    const safeDeptId = String(session.departmentId || '').trim();
+    const safeDeptName = String(session.departmentName || 'General').trim().slice(0, 120) || 'General';
+
+    // Track linked issue IDs even if session metadata needs repair so we don't double-process them
+    for (const line of origItems) {
+      if (line?.issueRecordId) {
+        linkedIssueIdsSeen.add(line.issueRecordId);
+      }
+    }
+
+    if (!safeDeptId || origItems.length > 50) {
+      skippedLinesCount += origItems.length;
+      const metaReason = !safeDeptId
+        ? 'Missing department ID on historical record'
+        : `Session has ${origItems.length} items (exceeds 50-item audit limit)`;
+      registerSkipped({
+        itemId: session.id,
+        itemName: `Record #${safeSessionIssueNumber}`,
+        unit: 'Record',
+        reason: 'INVALID_RECORD_METADATA',
+        reasonLabel: metaReason,
+        qty: origItems.length,
+        departmentName: safeDeptName,
+        issueNumber: safeSessionIssueNumber,
+      });
+      continue;
+    }
 
     const updatedItems: IssueSessionItem[] = [];
     const itemDeltas: IssueCorrectionItemDelta[] = [];
@@ -314,10 +448,6 @@ export function buildBulkIssuePriceSyncPlan(input: {
 
     for (let i = 0; i < origItems.length; i += 1) {
       const line = origItems[i];
-      if (line.issueRecordId) {
-        linkedIssueIdsSeen.add(line.issueRecordId);
-      }
-
       totalItemLinesScanned += 1;
       const qty = roundIssueQty(Number(line.quantity) || 0);
       const prevRate = roundIssueCurrency(Number(line.rate) || 0);
@@ -328,18 +458,67 @@ export function buildBulkIssuePriceSyncPlan(input: {
       prevSessionTotal += prevValue;
 
       const { item: master, matchedBy } = lookup.find(line.itemId, line.itemName);
+      const notFoundKey = `NOT_FOUND_IN_INVENTORY::${line.itemId || normalizeNameKey(line.itemName)}`;
+      const missingRateKey = master ? `MISSING_CURRENT_RATE::${master.id}` : '';
+
+      let newRate: number | null = null;
+      let effectiveMatch: 'ID' | 'NAME' | 'MANUAL_MAP' | 'MANUAL_RATE' | null = null;
+      let mappedItemName: string | undefined;
+      let activeKey: string | null = null;
+
       if (!master || !matchedBy) {
-        skippedLinesCount += 1;
-        registerSkipped({
-          itemId: line.itemId,
-          itemName: line.itemName,
-          unit: line.unit,
-          reason: 'NOT_FOUND_IN_INVENTORY',
-          reasonLabel: 'No matching item found in Current Stock',
-          qty,
-          departmentName: session.departmentName,
-          issueNumber: session.issueNumber,
-        });
+        activeKey = notFoundKey;
+        const override = resolveManualOverride(notFoundKey);
+        if (override) {
+          newRate = override.rate;
+          effectiveMatch = override.matchedBy;
+          mappedItemName = override.mappedItemName;
+        } else {
+          skippedLinesCount += 1;
+          registerSkipped({
+            itemId: line.itemId,
+            itemName: line.itemName,
+            unit: line.unit,
+            reason: 'NOT_FOUND_IN_INVENTORY',
+            reasonLabel: 'No matching item found in Current Stock',
+            qty,
+            departmentName: safeDeptName,
+            issueNumber: safeSessionIssueNumber,
+          });
+        }
+      } else {
+        const resolved = resolveRateForMode(master, rateMode);
+        if (resolved.isMissing) {
+          activeKey = missingRateKey;
+          const override = resolveManualOverride(missingRateKey);
+          if (override) {
+            newRate = override.rate;
+            effectiveMatch = override.matchedBy;
+            mappedItemName = override.mappedItemName;
+          } else {
+            skippedLinesCount += 1;
+            registerSkipped({
+              itemId: master.id,
+              itemName: line.itemName || master.name,
+              unit: line.unit || master.unit,
+              reason: 'MISSING_CURRENT_RATE',
+              reasonLabel: resolved.reasonLabel,
+              qty,
+              departmentName: safeDeptName,
+              issueNumber: safeSessionIssueNumber,
+            });
+          }
+        } else {
+          newRate = resolved.rate;
+          effectiveMatch = matchedBy;
+        }
+      }
+
+      if (
+        newRate === null ||
+        !effectiveMatch ||
+        (onlyMappedKeySet && (!activeKey || !onlyMappedKeySet.has(activeKey)))
+      ) {
         updatedItems.push({ ...line });
         nextSessionTotal += prevValue;
         itemDeltas.push({
@@ -363,43 +542,6 @@ export function buildBulkIssuePriceSyncPlan(input: {
         continue;
       }
 
-      const resolved = resolveRateForMode(master, rateMode);
-      if (resolved.isMissing) {
-        skippedLinesCount += 1;
-        registerSkipped({
-          itemId: master.id,
-          itemName: line.itemName || master.name,
-          unit: line.unit || master.unit,
-          reason: 'MISSING_CURRENT_RATE',
-          reasonLabel: resolved.reasonLabel,
-          qty,
-          departmentName: session.departmentName,
-          issueNumber: session.issueNumber,
-        });
-        updatedItems.push({ ...line });
-        nextSessionTotal += prevValue;
-        itemDeltas.push({
-          lineIndex: i,
-          originalItemId: line.itemId,
-          originalItemName: line.itemName,
-          originalUnit: line.unit,
-          originalQuantity: qty,
-          originalRate: prevRate,
-          originalValue: prevValue,
-          updatedItemId: line.itemId,
-          updatedItemName: line.itemName,
-          updatedUnit: line.unit,
-          updatedQuantity: qty,
-          updatedRate: prevRate,
-          updatedValue: prevValue,
-          itemChanged: false,
-          quantityDelta: 0,
-          ...(line.issueRecordId ? { issueRecordId: line.issueRecordId } : {}),
-        });
-        continue;
-      }
-
-      const newRate = resolved.rate;
       const newValue = roundIssueCurrency(qty * newRate);
 
       if (Math.abs(newRate - prevRate) <= 0.0001) {
@@ -462,9 +604,9 @@ export function buildBulkIssuePriceSyncPlan(input: {
 
       previewLines.push({
         recordId: session.id,
-        issueNumber: session.issueNumber,
-        issueDate: session.issueDate,
-        departmentName: session.departmentName,
+        issueNumber: safeSessionIssueNumber,
+        issueDate: safeSessionIssueDate,
+        departmentName: safeDeptName,
         isLegacy: false,
         itemId: line.itemId,
         itemName: line.itemName,
@@ -475,16 +617,17 @@ export function buildBulkIssuePriceSyncPlan(input: {
         previousValue: prevValue,
         newValue,
         valueDelta: roundIssueCurrency(newValue - prevValue),
-        matchedBy,
+        matchedBy: effectiveMatch,
+        ...(mappedItemName ? { mappedItemName } : {}),
       });
 
       if (line.issueRecordId && issuesById.has(line.issueRecordId)) {
         const linked = issuesById.get(line.issueRecordId)!;
         linkedIssueUpdates.push({
           issueId: linked.id,
-          previousEditCount: Number(linked.editCount || 0),
-          hasOriginalRate: typeof linked.originalRate === 'number',
-          hasOriginalValue: typeof linked.originalValue === 'number',
+          previousEditCount: getSafeEditCount(linked.editCount),
+          hasOriginalRate: typeof linked.originalRate === 'number' && Number.isFinite(linked.originalRate),
+          hasOriginalValue: typeof linked.originalValue === 'number' && Number.isFinite(linked.originalValue),
           originalBaselineRate: baseRate,
           originalBaselineValue: baseValue,
           newRate,
@@ -498,10 +641,17 @@ export function buildBulkIssuePriceSyncPlan(input: {
       const nextTot = roundIssueCurrency(nextSessionTotal);
       previousTotalValueAllAffected += prevTot;
       updatedTotalValueAllAffected += nextTot;
-      if (session.departmentName) affectedDepartmentsSet.add(session.departmentName);
+      affectedDepartmentsSet.add(safeDeptName);
 
       sessionUpdates.push({
         session,
+        issueNumber: safeSessionIssueNumber,
+        issueDate: safeSessionIssueDate,
+        departmentId: safeDeptId,
+        departmentName: safeDeptName,
+        previousEditCount: getSafeEditCount(session.editCount),
+        hasOriginalSnapshot:
+          Boolean(session.originalSnapshot) && typeof session.originalSnapshot === 'object',
         updatedItems,
         previousTotalValue: prevTot,
         newTotalValue: nextTot,
@@ -517,59 +667,112 @@ export function buildBulkIssuePriceSyncPlan(input: {
   let totalLegacyRecordsScanned = 0;
   for (const iss of input.issues || []) {
     if (!iss || !iss.id) continue;
+    if (input.restaurantId && iss.restaurantId && iss.restaurantId !== input.restaurantId) {
+      continue;
+    }
     if (iss.sessionId && sessionIds.has(iss.sessionId)) continue;
     if (linkedIssueIdsSeen.has(iss.id)) continue;
 
     totalLegacyRecordsScanned += 1;
     totalItemLinesScanned += 1;
 
-    const issueNumber = iss.issueNumber || `LEGACY-${iss.id.slice(-5).toUpperCase()}`;
-    const issueDate =
-      iss.issueDate && /^\d{4}-\d{2}-\d{2}$/.test(iss.issueDate)
-        ? iss.issueDate
-        : String(iss.createdAt || '').slice(0, 10) || '1970-01-01';
+    const issueNumber = sanitizeIssueNumber(iss.issueNumber, iss.id);
+    const issueDate = sanitizeIssueDate(iss.issueDate, iss.createdAt);
+    const safeDeptId = String(iss.departmentId || '').trim();
+    const safeDeptName = String(iss.departmentName || 'General').trim().slice(0, 120) || 'General';
     const qty = roundIssueQty(Number(iss.quantity) || 0);
+
+    if (!safeDeptId) {
+      skippedLinesCount += 1;
+      registerSkipped({
+        itemId: iss.id,
+        itemName: iss.itemName || `Legacy #${issueNumber}`,
+        unit: iss.unit || 'Unit',
+        reason: 'INVALID_RECORD_METADATA',
+        reasonLabel: 'Missing department ID on legacy issue record',
+        qty,
+        departmentName: safeDeptName,
+        issueNumber,
+      });
+      continue;
+    }
+
     const prevRate = roundIssueCurrency(Number(iss.rate) || 0);
     const prevValue = roundIssueCurrency(qty * prevRate);
-    const baseRate = typeof iss.originalRate === 'number' ? roundIssueCurrency(iss.originalRate) : prevRate;
-    const baseValue =
-      typeof iss.originalValue === 'number'
-        ? roundIssueCurrency(iss.originalValue)
-        : roundIssueCurrency(qty * baseRate);
+    const hasOriginalRate = typeof iss.originalRate === 'number' && Number.isFinite(iss.originalRate);
+    const hasOriginalValue = typeof iss.originalValue === 'number' && Number.isFinite(iss.originalValue);
+    const baseRate = hasOriginalRate ? roundIssueCurrency(iss.originalRate!) : prevRate;
+    const baseValue = hasOriginalValue
+      ? roundIssueCurrency(iss.originalValue!)
+      : roundIssueCurrency(qty * baseRate);
 
     const { item: master, matchedBy } = lookup.find(iss.itemId, iss.itemName);
+    const notFoundKey = `NOT_FOUND_IN_INVENTORY::${iss.itemId || normalizeNameKey(iss.itemName)}`;
+    const missingRateKey = master ? `MISSING_CURRENT_RATE::${master.id}` : '';
+
+    let newRate: number | null = null;
+    let effectiveMatch: 'ID' | 'NAME' | 'MANUAL_MAP' | 'MANUAL_RATE' | null = null;
+    let mappedItemName: string | undefined;
+    let activeKey: string | null = null;
+
     if (!master || !matchedBy) {
-      skippedLinesCount += 1;
-      registerSkipped({
-        itemId: iss.itemId,
-        itemName: iss.itemName,
-        unit: iss.unit,
-        reason: 'NOT_FOUND_IN_INVENTORY',
-        reasonLabel: 'No matching item found in Current Stock',
-        qty,
-        departmentName: iss.departmentName,
-        issueNumber,
-      });
+      activeKey = notFoundKey;
+      const override = resolveManualOverride(notFoundKey);
+      if (override) {
+        newRate = override.rate;
+        effectiveMatch = override.matchedBy;
+        mappedItemName = override.mappedItemName;
+      } else {
+        skippedLinesCount += 1;
+        registerSkipped({
+          itemId: iss.itemId,
+          itemName: iss.itemName,
+          unit: iss.unit,
+          reason: 'NOT_FOUND_IN_INVENTORY',
+          reasonLabel: 'No matching item found in Current Stock',
+          qty,
+          departmentName: safeDeptName,
+          issueNumber,
+        });
+        continue;
+      }
+    } else {
+      const resolved = resolveRateForMode(master, rateMode);
+      if (resolved.isMissing) {
+        activeKey = missingRateKey;
+        const override = resolveManualOverride(missingRateKey);
+        if (override) {
+          newRate = override.rate;
+          effectiveMatch = override.matchedBy;
+          mappedItemName = override.mappedItemName;
+        } else {
+          skippedLinesCount += 1;
+          registerSkipped({
+            itemId: master.id,
+            itemName: iss.itemName || master.name,
+            unit: iss.unit || master.unit,
+            reason: 'MISSING_CURRENT_RATE',
+            reasonLabel: resolved.reasonLabel,
+            qty,
+            departmentName: safeDeptName,
+            issueNumber,
+          });
+          continue;
+        }
+      } else {
+        newRate = resolved.rate;
+        effectiveMatch = matchedBy;
+      }
+    }
+
+    if (
+      newRate === null ||
+      !effectiveMatch ||
+      (onlyMappedKeySet && (!activeKey || !onlyMappedKeySet.has(activeKey)))
+    ) {
       continue;
     }
 
-    const resolved = resolveRateForMode(master, rateMode);
-    if (resolved.isMissing) {
-      skippedLinesCount += 1;
-      registerSkipped({
-        itemId: master.id,
-        itemName: iss.itemName || master.name,
-        unit: iss.unit || master.unit,
-        reason: 'MISSING_CURRENT_RATE',
-        reasonLabel: resolved.reasonLabel,
-        qty,
-        departmentName: iss.departmentName,
-        issueNumber,
-      });
-      continue;
-    }
-
-    const newRate = resolved.rate;
     const newValue = roundIssueCurrency(qty * newRate);
 
     if (Math.abs(newRate - prevRate) <= 0.0001) {
@@ -580,7 +783,7 @@ export function buildBulkIssuePriceSyncPlan(input: {
     totalUpdatedItemLines += 1;
     previousTotalValueAllAffected += prevValue;
     updatedTotalValueAllAffected += newValue;
-    if (iss.departmentName) affectedDepartmentsSet.add(iss.departmentName);
+    affectedDepartmentsSet.add(safeDeptName);
 
     const beforeItem: IssueSessionItem = {
       itemId: iss.itemId,
@@ -589,8 +792,8 @@ export function buildBulkIssuePriceSyncPlan(input: {
       quantity: qty,
       rate: prevRate,
       value: prevValue,
-      ...(typeof iss.originalRate === 'number' ? { originalRate: iss.originalRate } : {}),
-      ...(typeof iss.originalValue === 'number' ? { originalValue: iss.originalValue } : {}),
+      ...(hasOriginalRate ? { originalRate: iss.originalRate } : {}),
+      ...(hasOriginalValue ? { originalValue: iss.originalValue } : {}),
       issueRecordId: iss.id,
     };
     const afterItem: IssueSessionItem = {
@@ -605,6 +808,11 @@ export function buildBulkIssuePriceSyncPlan(input: {
       issue: iss,
       issueNumber,
       issueDate,
+      departmentId: safeDeptId,
+      departmentName: safeDeptName,
+      previousEditCount: getSafeEditCount(iss.editCount),
+      hasOriginalRate,
+      hasOriginalValue,
       previousRate: prevRate,
       newRate,
       previousValue: prevValue,
@@ -637,7 +845,7 @@ export function buildBulkIssuePriceSyncPlan(input: {
       recordId: `legacy_${iss.id}`,
       issueNumber,
       issueDate,
-      departmentName: iss.departmentName,
+      departmentName: safeDeptName,
       isLegacy: true,
       itemId: iss.itemId,
       itemName: iss.itemName,
@@ -648,7 +856,8 @@ export function buildBulkIssuePriceSyncPlan(input: {
       previousValue: prevValue,
       newValue,
       valueDelta: roundIssueCurrency(newValue - prevValue),
-      matchedBy,
+      matchedBy: effectiveMatch,
+      ...(mappedItemName ? { mappedItemName } : {}),
     });
   }
 

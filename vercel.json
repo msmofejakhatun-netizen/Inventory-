@@ -10,7 +10,8 @@
       "includeFiles": "firebase-applet-config.json"
     },
     "api/procurement/[action].ts": {
-      "includeFiles": "firebase-applet-config.json"
+      "includeFiles": "firebase-applet-config.json",
+      "maxDuration": 60
     },
     "api/team/[action].ts": {
       "includeFiles": "firebase-applet-config.json"
@@ -19,7 +20,8 @@
       "includeFiles": "firebase-applet-config.json"
     },
     "api/index.ts": {
-      "includeFiles": "firebase-applet-config.json"
+      "includeFiles": "firebase-applet-config.json",
+      "maxDuration": 60
     }
   },
   "rewrites": [

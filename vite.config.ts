@@ -15,8 +15,9 @@ dotenv.config();
 // a clean child shell. Hydrate missing runtime variables from the active dev server process
 // so `vite build` always receives `VITE_META_APP_ID` and `VITE_META_EMBEDDED_SIGNUP_CONFIG_ID`.
 try {
-  if (!process.env.META_APP_ID && !process.env.VITE_META_APP_ID) {
+  if (!process.env.META_APP_ID && !process.env.VITE_META_APP_ID || !process.env.GEMINI_API_KEY) {
     const allowedRuntimeKeys = [
+      'GEMINI_API_KEY',
       'META_APP_ID',
       'VITE_META_APP_ID',
       'META_EMBEDDED_SIGNUP_CONFIG_ID',
@@ -48,13 +49,15 @@ try {
           const idx = entry.indexOf('=');
           if (idx > 0) map[entry.slice(0, idx)] = entry.slice(idx + 1);
         }
-        if (map.META_APP_ID || map.VITE_META_APP_ID) {
+        if (map.GEMINI_API_KEY || map.META_APP_ID || map.VITE_META_APP_ID) {
           for (const k of allowedRuntimeKeys) {
             if (map[k] && !process.env[k]) {
               process.env[k] = map[k];
             }
           }
-          break;
+          if (process.env.GEMINI_API_KEY && (process.env.META_APP_ID || process.env.VITE_META_APP_ID)) {
+            break;
+          }
         }
       } catch {
         // ignore inaccessible proc entries
@@ -91,6 +94,9 @@ if (
 const expressApp = express();
 expressApp.use('/api', apiRouter);
 expressApp.use((err: any, _req: any, res: any, next: any) => {
+  if (res.headersSent) {
+    return next(err);
+  }
   if (err?.type === 'entity.too.large' || err?.status === 413 || err?.statusCode === 413) {
     return res.status(413).json({
       ok: false,
@@ -98,7 +104,13 @@ expressApp.use((err: any, _req: any, res: any, next: any) => {
       error: 'Uploaded invoice exceeds the maximum request limit. Please upload a file under 20 MB.',
     });
   }
-  return next(err);
+  const status = Number(err?.status || err?.statusCode || 500);
+  const safeStatus = status >= 400 && status < 600 ? status : 500;
+  return res.status(safeStatus).json({
+    ok: false,
+    code: err?.code || (safeStatus === 400 ? 'BAD_REQUEST' : 'SERVER_ERROR'),
+    error: err?.message || 'Unexpected server error while processing API request.',
+  });
 });
 
 export default defineConfig(() => {
