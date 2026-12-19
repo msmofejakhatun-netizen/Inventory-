@@ -394,57 +394,104 @@ async function uploadInvoiceViaMultipart(params: {
   formData.append('file', params.prepared.uploadFile, params.prepared.fileName);
 
   const totalBytes = params.prepared.optimizedSizeBytes;
-  params.onProgress?.({
-    phase: 'UPLOADING',
-    percent: 5,
-    uploadedBytes: 0,
-    totalBytes,
-    statusText: `Uploading invoice (${formatFileSizeHuman(totalBytes)})...`,
-  });
+  const maxAttempts = 2;
+  let lastErr: Error | null = null;
 
-  const { status, responseText } = await sendXhrRequest({
-    url: '/api/procurement/scan-invoice',
-    headers: {
-      Authorization: `Bearer ${params.token}`,
-    },
-    body: formData,
-    timeoutMs: 180_000,
-    signal: params.signal,
-    onUploadProgress: (loaded, total) => {
-      const ratio = total > 0 ? Math.min(1, loaded / total) : 0;
-      const pct = Math.max(5, Math.min(98, Math.round(ratio * 100)));
-      params.onProgress?.({
-        phase: 'UPLOADING',
-        percent: pct,
-        uploadedBytes: Math.min(totalBytes, loaded),
-        totalBytes,
-        statusText: `Uploading invoice (${pct}% · ${formatFileSizeHuman(Math.min(totalBytes, loaded))} / ${formatFileSizeHuman(totalBytes)})`,
-      });
-    },
-    onUploadComplete: () => {
-      params.onProgress?.({
-        phase: 'EXTRACTING',
-        percent: 100,
-        uploadedBytes: totalBytes,
-        totalBytes,
-        statusText: 'Upload complete — AI is reading line items, HSN codes & GST rates...',
-      });
-    },
-  });
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (params.signal?.aborted) {
+      throw createAbortError();
+    }
 
-  const parsed = parseServerResponseSafe(status, responseText);
-  if (parsed.errorMessage || !parsed.data?.invoice) {
-    const err = new Error(
-      parsed.errorMessage || 'Could not extract invoice data automatically.'
-    ) as Error & { code?: string };
-    err.code = parsed.code;
-    throw err;
+    params.onProgress?.({
+      phase: 'UPLOADING',
+      percent: 5,
+      uploadedBytes: 0,
+      totalBytes,
+      statusText:
+        attempt > 1
+          ? `Retrying invoice upload (attempt ${attempt} of ${maxAttempts})...`
+          : `Uploading invoice (${formatFileSizeHuman(totalBytes)})...`,
+    });
+
+    try {
+      const { status, responseText } = await sendXhrRequest({
+        url: '/api/procurement/scan-invoice',
+        headers: {
+          Authorization: `Bearer ${params.token}`,
+        },
+        body: formData,
+        timeoutMs: 180_000,
+        signal: params.signal,
+        onUploadProgress: (loaded, total) => {
+          const ratio = total > 0 ? Math.min(1, loaded / total) : 0;
+          const pct = Math.max(5, Math.min(98, Math.round(ratio * 100)));
+          params.onProgress?.({
+            phase: 'UPLOADING',
+            percent: pct,
+            uploadedBytes: Math.min(totalBytes, loaded),
+            totalBytes,
+            statusText: `Uploading invoice (${pct}% · ${formatFileSizeHuman(Math.min(totalBytes, loaded))} / ${formatFileSizeHuman(totalBytes)})`,
+          });
+        },
+        onUploadComplete: () => {
+          params.onProgress?.({
+            phase: 'EXTRACTING',
+            percent: 100,
+            uploadedBytes: totalBytes,
+            totalBytes,
+            statusText: 'Upload complete — AI is reading line items, HSN codes & GST rates...',
+          });
+        },
+      });
+
+      const parsed = parseServerResponseSafe(status, responseText);
+      if (parsed.errorMessage || !parsed.data?.invoice) {
+        const err = new Error(
+          parsed.errorMessage || 'Could not extract invoice data automatically.'
+        ) as Error & { code?: string; status?: number };
+        err.code = parsed.code;
+        err.status = status;
+
+        const isRetryableServer =
+          status === 502 || status === 503 || status === 504 || parsed.code === 'AI_TIMEOUT' || parsed.code === 'AI_TEMPORARY_ERROR';
+        if (isRetryableServer && parsed.code !== 'AI_KEY_MISSING' && attempt < maxAttempts) {
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 900 * attempt));
+          continue;
+        }
+        throw err;
+      }
+
+      return {
+        invoice: parsed.data.invoice as AiScannedInvoice,
+        model: String(parsed.data.model || 'gemini-4-hydrogen'),
+      };
+    } catch (err: any) {
+      if (
+        err?.name === 'AbortError' ||
+        params.signal?.aborted ||
+        err?.status === 400 ||
+        err?.status === 401 ||
+        err?.status === 402 ||
+        err?.status === 403 ||
+        err?.status === 413 ||
+        err?.status === 422 ||
+        err?.code === 'AI_KEY_MISSING' ||
+        err?.code === 'AI_CREDITS_DEPLETED' ||
+        err?.code === 'AI_KEY_INVALID'
+      ) {
+        throw err;
+      }
+      lastErr = err;
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 900 * attempt));
+        continue;
+      }
+      throw err;
+    }
   }
 
-  return {
-    invoice: parsed.data.invoice as AiScannedInvoice,
-    model: String(parsed.data.model || 'gemini-4-hydrogen'),
-  };
+  throw lastErr || new Error('Could not extract invoice data automatically.');
 }
 
 async function uploadInvoiceViaChunks(params: {
@@ -561,8 +608,9 @@ async function uploadInvoiceViaChunks(params: {
   if (parsed.errorMessage || !parsed.data?.invoice) {
     const err = new Error(
       parsed.errorMessage || 'Could not extract invoice data automatically.'
-    ) as Error & { code?: string };
+    ) as Error & { code?: string; status?: number };
     err.code = parsed.code;
+    err.status = completeRes.status;
     throw err;
   }
 

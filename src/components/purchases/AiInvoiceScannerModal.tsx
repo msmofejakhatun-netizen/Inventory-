@@ -184,6 +184,7 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
   const [preparedFile, setPreparedFile] = useState<PreparedInvoiceFile | null>(null);
   const [scanProgress, setScanProgress] = useState<InvoiceScanProgress | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [scanErrorCode, setScanErrorCode] = useState<string | null>(null);
   const [rawScanned, setRawScanned] = useState<AiScannedInvoice | null>(null);
   const [showDocPreview, setShowDocPreview] = useState<boolean>(false);
 
@@ -234,6 +235,7 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
     setPreparedFile(null);
     setScanProgress(null);
     setScanError(null);
+    setScanErrorCode(null);
     setRawScanned(null);
     setShowDocPreview(false);
     setSelectedVendorId(purchaseOrder?.vendorId || vendors[0]?.id || '');
@@ -385,6 +387,7 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
 
       stopLiveCamera();
       setScanError(null);
+      setScanErrorCode(null);
       setPreparedFile(null);
       setScanProgress({
         phase: 'PREPARING',
@@ -426,6 +429,7 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
         scanAbortRef.current = null;
         setScanProgress(null);
         console.error('AI invoice scan failed:', err);
+        setScanErrorCode(err?.code ? String(err.code) : null);
         setScanError(
           err?.message ||
             'Could not extract invoice details automatically. You can retry, pick a clearer file, or enter details manually.'
@@ -937,7 +941,21 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
           <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 flex items-start gap-3 text-rose-900">
             <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
             <div className="space-y-1">
-              <p className="text-sm font-bold">Automatic Invoice Extraction Unavailable</p>
+              <p className="text-sm font-bold">
+                {scanErrorCode === 'AI_CREDITS_DEPLETED'
+                  ? 'Gemini API Credits Depleted'
+                  : scanErrorCode === 'AI_KEY_MISSING'
+                  ? 'AI Scanner Key Not Configured'
+                  : scanErrorCode === 'AI_KEY_INVALID'
+                  ? 'Gemini API Key Invalid or Unauthorized'
+                  : scanErrorCode === 'AI_RATE_LIMITED'
+                  ? 'AI Rate Limit Reached'
+                  : scanErrorCode === 'AI_TIMEOUT'
+                  ? 'Invoice Extraction Timed Out'
+                  : scanErrorCode === 'FILE_TOO_LARGE'
+                  ? 'Invoice File Exceeds Upload Limit'
+                  : 'Automatic Invoice Extraction Failed'}
+              </p>
               <p className="text-xs text-rose-800">{scanError}</p>
             </div>
           </div>

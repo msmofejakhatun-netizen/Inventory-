@@ -2193,6 +2193,165 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
     return { ok: true as const, user: auth.user };
   }
 
+  const INVOICE_PRIMARY_MODEL = 'gemini-4-hydrogen';
+  const INVOICE_FALLBACK_MODEL = 'gemini-helium';
+
+  function getConfiguredGeminiApiKey(): string | null {
+    const raw = (process.env.GEMINI_API_KEY || '').trim();
+    if (!raw || raw === 'MY_GEMINI_API_KEY' || raw.startsWith('YOUR_') || raw.length < 15) {
+      return null;
+    }
+    return raw;
+  }
+
+  function extractTextFromInteraction(interaction: any): string {
+    if (typeof interaction?.output_text === 'string' && interaction.output_text.trim()) {
+      return interaction.output_text.trim();
+    }
+    const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
+    for (let i = steps.length - 1; i >= 0; i -= 1) {
+      const step = steps[i];
+      if (step?.type !== 'model_output') continue;
+      const content = Array.isArray(step?.content) ? step.content : [];
+      const joined = content
+        .filter((c: any) => c?.type === 'text' && typeof c?.text === 'string')
+        .map((c: any) => c.text)
+        .join('')
+        .trim();
+      if (joined) return joined;
+    }
+    return '';
+  }
+
+  function classifyGeminiExtractionError(err: any): {
+    status: number;
+    code: string;
+    message: string;
+    retryable: boolean;
+    tryFallbackModel: boolean;
+  } {
+    if (err instanceof UploadPayloadError) {
+      return {
+        status: err.status,
+        code: err.code,
+        message: err.message,
+        retryable: false,
+        tryFallbackModel: false,
+      };
+    }
+
+    const rawStatus = Number(err?.status || err?.statusCode || 0);
+    const rawMsg = String(err?.message || err || '').trim();
+    const lowerMsg = rawMsg.toLowerCase();
+
+    if (
+      rawStatus === 402 ||
+      lowerMsg.includes('prepayment credits are depleted') ||
+      lowerMsg.includes('credits are depleted') ||
+      lowerMsg.includes('billing') && lowerMsg.includes('depleted')
+    ) {
+      return {
+        status: 402,
+        code: 'AI_CREDITS_DEPLETED',
+        message:
+          'Gemini API prepayment credits are depleted for this project. Please add billing credits in AI Studio or select a funded API key in Settings > Secrets, then tap Retry Scan.',
+        retryable: false,
+        tryFallbackModel: false,
+      };
+    }
+
+    if (
+      rawStatus === 401 ||
+      rawStatus === 403 ||
+      lowerMsg.includes('api_key_invalid') ||
+      lowerMsg.includes('api key not valid') ||
+      lowerMsg.includes('permission_denied') ||
+      lowerMsg.includes('unauthorized')
+    ) {
+      return {
+        status: 403,
+        code: 'AI_KEY_INVALID',
+        message:
+          'The configured Gemini API key was rejected or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets.',
+        retryable: false,
+        tryFallbackModel: false,
+      };
+    }
+
+    if (rawStatus === 404 || lowerMsg.includes('not found') || lowerMsg.includes('model not found')) {
+      return {
+        status: 404,
+        code: 'AI_MODEL_NOT_FOUND',
+        message: 'Requested AI extraction model is unavailable right now. Please retry.',
+        retryable: false,
+        tryFallbackModel: true,
+      };
+    }
+
+    if (rawStatus === 429 || lowerMsg.includes('resource_exhausted') || lowerMsg.includes('rate limit') || lowerMsg.includes('quota')) {
+      return {
+        status: 429,
+        code: 'AI_RATE_LIMITED',
+        message:
+          'AI invoice scanner hit a temporary rate or quota limit. Please wait a moment and tap Retry Scan (or upgrade billing tier in Settings > Secrets).',
+        retryable: true,
+        tryFallbackModel: true,
+      };
+    }
+
+    const isTimeoutOrNetwork =
+      err?.name === 'AbortError' ||
+      lowerMsg.includes('timeout') ||
+      lowerMsg.includes('timed out') ||
+      lowerMsg.includes('fetch failed') ||
+      lowerMsg.includes('econnreset') ||
+      lowerMsg.includes('socket hang up') ||
+      lowerMsg.includes('etimedout');
+
+    if (isTimeoutOrNetwork || rawStatus === 500 || rawStatus === 502 || rawStatus === 503 || rawStatus === 504) {
+      return {
+        status: rawStatus >= 500 ? rawStatus : 503,
+        code: isTimeoutOrNetwork ? 'AI_TIMEOUT' : 'AI_TEMPORARY_ERROR',
+        message:
+          'AI invoice extraction timed out or is temporarily busy. Your file is still attached — please tap Retry Scan.',
+        retryable: true,
+        tryFallbackModel: true,
+      };
+    }
+
+    return {
+      status: rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500,
+      code: 'AI_SCAN_ERROR',
+      message: rawMsg || 'Failed to extract invoice data automatically. Please retry or review manually.',
+      retryable: false,
+      tryFallbackModel: false,
+    };
+  }
+
+  async function sleepMs(ms: number) {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function waitForUploadedGeminiFileActive(ai: GoogleGenAI, fileName: string): Promise<void> {
+    const deadline = Date.now() + 25_000;
+    while (Date.now() < deadline) {
+      try {
+        const info: any = await ai.files.get({ name: fileName });
+        const state = String(info?.state || '').toUpperCase();
+        if (!state || state === 'ACTIVE') return;
+        if (state === 'FAILED') {
+          throw new Error('Uploaded PDF could not be processed by Gemini Files API.');
+        }
+      } catch (err: any) {
+        if (String(err?.message || '').includes('could not be processed')) {
+          throw err;
+        }
+        return;
+      }
+      await sleepMs(1000);
+    }
+  }
+
   async function extractInvoiceWithGemini(params: {
     fileBuffer: Buffer;
     mimeType: string;
@@ -2201,18 +2360,21 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
     expectedVendorName?: string;
     poNumber?: string;
   }) {
-    const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
+    const geminiApiKey = getConfiguredGeminiApiKey();
     if (!geminiApiKey) {
       throw new UploadPayloadError(
         503,
-        'AI_UNAVAILABLE',
-        'AI invoice scanner service is currently unavailable. You can attach the file and enter details manually.'
+        'AI_KEY_MISSING',
+        'GEMINI_API_KEY is not configured on this server. Please configure your Gemini API key in Settings > Secrets to enable automatic invoice extraction.'
       );
     }
 
     const ai = new GoogleGenAI({
       apiKey: geminiApiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+        timeout: 120_000,
+      },
     });
 
     const INVOICE_EXTRACTION_SCHEMA = {
@@ -2381,6 +2543,9 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         });
         if (uploaded?.uri) {
           uploadedGeminiFileName = uploaded.name || null;
+          if (uploadedGeminiFileName) {
+            await waitForUploadedGeminiFileActive(ai, uploadedGeminiFileName);
+          }
           mediaBlock = {
             type: contentKind,
             mime_type: params.mimeType as any,
@@ -2409,56 +2574,127 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       };
     }
 
+    const modelChain = [INVOICE_PRIMARY_MODEL, INVOICE_FALLBACK_MODEL];
+    let lastClassified: ReturnType<typeof classifyGeminiExtractionError> | null = null;
+
     try {
-      const interaction = await ai.interactions.create({
-        model: 'gemini-4-hydrogen',
-        input: [
-          mediaBlock as any,
-          {
-            type: 'text',
-            text: `${contextHint}\nExtract all header fields, tax totals, discounts, and every line item into strict JSON matching the schema.`,
-          },
-        ],
-        system_instruction: systemInstruction,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: INVOICE_EXTRACTION_SCHEMA,
-        },
-        store: false,
-      });
+      for (let mIdx = 0; mIdx < modelChain.length; mIdx += 1) {
+        const modelName = modelChain[mIdx];
+        const maxAttempts = 2;
 
-      const rawOutput = interaction.output_text?.trim();
-      if (!rawOutput) {
-        throw new UploadPayloadError(
-          422,
-          'AI_EMPTY_EXTRACTION',
-          'Could not read text from this invoice. Please try a clearer image/PDF or enter details manually.'
-        );
-      }
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          try {
+            const interaction = await ai.interactions.create({
+              model: modelName,
+              input: [
+                mediaBlock as any,
+                {
+                  type: 'text',
+                  text: `${contextHint}\nExtract all header fields, tax totals, discounts, and every line item into strict JSON matching the schema.`,
+                },
+              ],
+              system_instruction: systemInstruction,
+              generation_config: {
+                thinking_level: 'low',
+              },
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: INVOICE_EXTRACTION_SCHEMA,
+              },
+              store: false,
+            });
 
-      let parsedRaw: any;
-      try {
-        parsedRaw = JSON.parse(rawOutput);
-      } catch {
-        const jsonMatch = rawOutput.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) {
-          throw new UploadPayloadError(
-            422,
-            'AI_PARSE_FAILED',
-            'Invoice formatting could not be structured automatically. You can enter details manually while keeping the bill attached.'
-          );
+            const rawOutput = extractTextFromInteraction(interaction);
+            if (!rawOutput) {
+              throw new UploadPayloadError(
+                422,
+                'AI_EMPTY_EXTRACTION',
+                'Could not read text from this invoice. Please try a clearer image/PDF or enter details manually.'
+              );
+            }
+
+            let parsedRaw: any;
+            try {
+              parsedRaw = JSON.parse(rawOutput);
+            } catch {
+              const jsonMatch = rawOutput.match(/\{[\s\S]*\}/);
+              if (!jsonMatch) {
+                throw new UploadPayloadError(
+                  422,
+                  'AI_PARSE_FAILED',
+                  'Invoice formatting could not be structured automatically. You can enter details manually while keeping the bill attached.'
+                );
+              }
+              parsedRaw = JSON.parse(jsonMatch[0]);
+            }
+
+            return {
+              invoice: normalizeRawAiInvoicePayload(parsedRaw),
+              model: modelName,
+            };
+          } catch (attemptErr: any) {
+            const classified = classifyGeminiExtractionError(attemptErr);
+            lastClassified = classified;
+
+            // Non-retryable billing/auth/validation errors fail immediately without wasted retries
+            if (!classified.retryable && !classified.tryFallbackModel) {
+              throw new UploadPayloadError(classified.status, classified.code, classified.message);
+            }
+
+            if (classified.retryable && attempt < maxAttempts) {
+              await sleepMs(700 * attempt);
+              continue;
+            }
+
+            if (classified.tryFallbackModel && mIdx < modelChain.length - 1) {
+              console.warn(
+                `Invoice extraction switching from ${modelName} to ${modelChain[mIdx + 1]} after ${classified.code}`
+              );
+              break;
+            }
+
+            throw new UploadPayloadError(classified.status, classified.code, classified.message);
+          }
         }
-        parsedRaw = JSON.parse(jsonMatch[0]);
       }
 
-      return normalizeRawAiInvoicePayload(parsedRaw);
+      if (lastClassified) {
+        throw new UploadPayloadError(lastClassified.status, lastClassified.code, lastClassified.message);
+      }
+      throw new UploadPayloadError(
+        503,
+        'AI_TEMPORARY_ERROR',
+        'AI invoice extraction is temporarily unavailable. Your file is still attached — please retry.'
+      );
     } finally {
       if (uploadedGeminiFileName) {
         ai.files.delete({ name: uploadedGeminiFileName }).catch(() => {});
       }
     }
   }
+
+  // Safe readiness check (never exposes API keys or secrets)
+  router.get('/scan-invoice-status', async (req: Request, res: Response) => {
+    const auth = await authenticateRequest(req);
+    if (auth.ok === false) {
+      return res.status(auth.status).json({ code: auth.code, error: auth.error });
+    }
+    const configured = Boolean(getConfiguredGeminiApiKey());
+    return res.json({
+      ok: true,
+      configured,
+      model: INVOICE_PRIMARY_MODEL,
+      fallbackModel: INVOICE_FALLBACK_MODEL,
+      maxUploadBytes: MAX_INVOICE_FILE_BYTES,
+      ...(configured
+        ? {}
+        : {
+            code: 'AI_KEY_MISSING',
+            error: 'GEMINI_API_KEY is not configured on this server.',
+          }),
+    });
+  });
 
   // Direct multipart/form-data, application/octet-stream, or legacy JSON scan route
   router.post('/scan-invoice', async (req: Request, res: Response) => {
@@ -2539,7 +2775,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         });
       }
 
-      const invoice = await extractInvoiceWithGemini({
+      const extracted = await extractInvoiceWithGemini({
         fileBuffer,
         mimeType: normalizedMime,
         fileName,
@@ -2550,8 +2786,8 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
 
       return res.json({
         ok: true,
-        model: 'gemini-4-hydrogen',
-        invoice,
+        model: extracted.model,
+        invoice: extracted.invoice,
       });
     } catch (err: any) {
       console.error('POST /api/procurement/scan-invoice error:', err);
@@ -2738,7 +2974,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       await fs.promises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
       sessionDirToClean = null;
 
-      const invoice = await extractInvoiceWithGemini({
+      const extracted = await extractInvoiceWithGemini({
         fileBuffer: fullBuffer,
         mimeType: meta.mimeType,
         fileName: meta.fileName,
@@ -2749,8 +2985,8 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
 
       return res.json({
         ok: true,
-        model: 'gemini-4-hydrogen',
-        invoice,
+        model: extracted.model,
+        invoice: extracted.invoice,
       });
     } catch (err: any) {
       console.error('POST /api/procurement/scan-invoice-complete error:', err);
