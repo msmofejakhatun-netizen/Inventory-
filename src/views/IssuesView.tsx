@@ -13,6 +13,7 @@ import {
   IndianRupee,
   PenTool,
   Plus,
+  RefreshCw,
   RotateCcw,
   ScanBarcode,
   Search,
@@ -51,6 +52,7 @@ import { unlockScannerAudio } from '../utils/scannerSound';
 import { IssueSessionDetailModal } from '../components/issues/IssueSessionDetailModal';
 import { EditIssueSessionModal } from '../components/issues/EditIssueSessionModal';
 import { EditIssuePriceModal } from '../components/issues/EditIssuePriceModal';
+import { BulkUpdateIssuePricesModal } from '../components/issues/BulkUpdateIssuePricesModal';
 import { IssueEditHistoryModal } from '../components/issues/IssueEditHistoryModal';
 import { SignaturePadModal } from '../components/issues/SignaturePadModal';
 import { ScanHistoryModal } from '../components/barcode/ScanHistoryModal';
@@ -132,6 +134,7 @@ export const IssuesView: React.FC = () => {
   const [isNewSessionModalOpen, setIsNewSessionModalOpen] = useState(false);
   const [openInScannerMode, setOpenInScannerMode] = useState(false);
   const [isScanHistoryOpen, setIsScanHistoryOpen] = useState(false);
+  const [isBulkPriceSyncOpen, setIsBulkPriceSyncOpen] = useState(false);
   const [savedDraft, setSavedDraft] = useState<IssueSessionDraft | null>(null);
   const [confirmClearDraftBanner, setConfirmClearDraftBanner] = useState(false);
   const [clearingDraft, setClearingDraft] = useState(false);
@@ -158,6 +161,7 @@ export const IssuesView: React.FC = () => {
     setViewingSessionId(null);
     setEditingSessionId(null);
     setPriceEditingSessionId(null);
+    setIsBulkPriceSyncOpen(false);
     setHistorySessionId(null);
     setSigningTarget(null);
     setFeedbackNotice(null);
@@ -609,6 +613,19 @@ export const IssuesView: React.FC = () => {
                 )}
               </button>
             </>
+          )}
+
+          {canEditIssuedPrices && (
+            <button
+              id="update-all-prices-current-rate-btn"
+              type="button"
+              onClick={() => setIsBulkPriceSyncOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-500 text-amber-950 hover:text-white text-xs font-bold shadow-2xs transition-colors"
+              title="Bulk update prices of all previously issued items across all departments to latest Current Rate or WAC without changing stock"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Update All Prices to Current Rate</span>
+            </button>
           )}
 
           <button
@@ -1548,6 +1565,33 @@ export const IssuesView: React.FC = () => {
         isOpen={isScanHistoryOpen}
         restaurantId={activeRestaurantId}
         onClose={() => setIsScanHistoryOpen(false)}
+      />
+
+      {/* One-Click Bulk Sync All Issued Prices to Current Rate / WAC */}
+      <BulkUpdateIssuePricesModal
+        isOpen={isBulkPriceSyncOpen}
+        restaurantId={activeRestaurantId}
+        restaurantName={activeRestaurant?.name}
+        currencySymbol={currencySymbol}
+        timezone={restaurantTimeZone}
+        actorUid={user?.uid || ''}
+        actorName={userProfile?.name || user?.displayName || user?.email || 'Authorized User'}
+        actorRole={activeRole}
+        hasManageInventoryPermission={canManageInventory}
+        allCorrections={issueCorrections}
+        onClose={() => setIsBulkPriceSyncOpen(false)}
+        onCompleted={({ itemLinesUpdated, recordsUpdated, uniqueSkippedItemsCount }) => {
+          showNotice(
+            'success',
+            `Updated ${itemLinesUpdated} issued ${
+              itemLinesUpdated === 1 ? 'item' : 'items'
+            } across ${recordsUpdated} ${recordsUpdated === 1 ? 'record' : 'records'} to latest rates.${
+              uniqueSkippedItemsCount > 0
+                ? ` ${uniqueSkippedItemsCount} item(s) skipped for manual correction.`
+                : ''
+            } Stock quantities unchanged.`
+          );
+        }}
       />
     </div>
   );

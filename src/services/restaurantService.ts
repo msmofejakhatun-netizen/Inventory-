@@ -2420,7 +2420,7 @@ export async function editDepartmentIssuePriceTransaction(
             const linkedUpdate: Record<string, unknown> = {
               rate: updatedLine.rate,
               value: updatedLine.value,
-              editCount: nextEditCount,
+              editCount: Number(linked.data.editCount || 0) + 1,
               lastEditedAt: nowIso,
               lastEditedByUid: input.actorUid,
               lastEditedByName: input.actorName.trim(),
