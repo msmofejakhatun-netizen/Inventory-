@@ -24,6 +24,7 @@ import {
   calculateWeightedAverageCost,
   getAuthoritativeAvailableStock,
   getAuthoritativeAverageRate,
+  getCurrentItemValuationRate,
 } from './calculations';
 import { getEffectiveCurrentItemRate } from '../utils/inwardItemSearch';
 import { validateDisplayName } from '../utils/profileValidation';
@@ -1037,7 +1038,7 @@ export async function executeDepartmentIssueTransaction(
         throw new Error(`Insufficient stock for ${item.name}. Available: ${availableStock} ${item.unit}, Requested: ${issueData.quantity} ${item.unit}`);
       }
 
-      const rate = getAuthoritativeAverageRate(item);
+      const rate = getCurrentItemValuationRate(item);
       const issueValue = Number((issueData.quantity * rate).toFixed(2));
       const newStock = Number((availableStock - issueData.quantity).toFixed(2));
 
@@ -1340,8 +1341,9 @@ export async function executeMultiItemIssueSessionTransaction(
           );
         }
 
-        // Preserve existing WAC costing without modifying averageStockRate or lastPurchaseRate
-        const rate = getAuthoritativeAverageRate(liveItem);
+        // Value every issued line using the item's live Current Rate from Current Stock
+        // without modifying averageStockRate, lastPurchaseRate, or currentItemRate
+        const rate = getCurrentItemValuationRate(liveItem);
         const value = Number((qty * rate).toFixed(2));
         const newStock = Number((previousStock - qty).toFixed(2));
         sessionTotalValue = Number((sessionTotalValue + value).toFixed(2));
@@ -2208,7 +2210,7 @@ export async function executeEmergencyIssueTransaction(
         throw new Error(`Insufficient stock for emergency issue. Available: ${availableStock} ${item.unit}`);
       }
 
-      const rate = getAuthoritativeAverageRate(item);
+      const rate = getCurrentItemValuationRate(item);
       const value = Number((emergencyData.quantity * rate).toFixed(2));
       const newStock = Number((availableStock - emergencyData.quantity).toFixed(2));
 

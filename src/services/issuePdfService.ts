@@ -66,8 +66,9 @@ function drawItemTableHeader(
   const textY = y + 4.8;
   doc.text('No.', marginX + 2.5, textY);
   doc.text('Item Name', marginX + 14, textY);
-  doc.text('Quantity', marginX + 114, textY, { align: 'right' });
-  doc.text('UOM', marginX + 134, textY, { align: 'center' });
+  doc.text('Quantity', marginX + 112, textY, { align: 'right' });
+  doc.text('UOM', marginX + 129, textY, { align: 'center' });
+  doc.text('Rate', marginX + 160, textY, { align: 'right' });
   doc.text('Cost', marginX + contentWidth - 3, textY, { align: 'right' });
 
   return y + rowHeight;
@@ -404,7 +405,7 @@ export function buildStoreToKitchenIssuePdf(options: IssueReportPdfOptions): jsP
     sessionItems.forEach((item, itemIdx) => {
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(8);
-      const wrappedName = doc.splitTextToSize(item.itemName || 'Item', 86) as string[];
+      const wrappedName = doc.splitTextToSize(item.itemName || 'Item', 80) as string[];
       const rowHeight = Math.max(6.5, wrappedName.length * 4 + 2.5);
 
       if (cursorY + rowHeight > usableBottomY) {
@@ -429,16 +430,25 @@ export function buildStoreToKitchenIssuePdf(options: IssueReportPdfOptions): jsP
       });
 
       doc.setFont('helvetica', 'bold');
-      drawPdfText(doc, formatQty(item.quantity), marginX + 114, cursorY + 4.4, {
+      drawPdfText(doc, formatQty(item.quantity), marginX + 112, cursorY + 4.4, {
         align: 'right',
         color: SLATE_900,
       });
 
       doc.setFont('helvetica', 'normal');
-      drawPdfText(doc, String(item.unit || ''), marginX + 134, cursorY + 4.4, {
+      drawPdfText(doc, String(item.unit || ''), marginX + 129, cursorY + 4.4, {
         align: 'center',
         color: SLATE_600,
       });
+
+      doc.setFont('helvetica', 'normal');
+      drawPdfText(
+        doc,
+        formatInrAmount(Number(item.rate) || 0, currencySymbol),
+        marginX + 160,
+        cursorY + 4.4,
+        { align: 'right', color: SLATE_600 }
+      );
 
       doc.setFont('helvetica', 'bold');
       drawPdfText(

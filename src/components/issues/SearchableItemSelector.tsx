@@ -3,7 +3,7 @@ import { Check, Loader2, Package, Search, X } from 'lucide-react';
 import { Item } from '../../types';
 import {
   formatQty,
-  getEffectiveItemWacRate,
+  resolveCurrentIssueRate,
   searchInventoryItemsForIssue,
 } from '../../utils/issueManagement';
 
@@ -119,7 +119,7 @@ export const SearchableItemSelector: React.FC<SearchableItemSelectorProps> = ({
     }
   };
 
-  const selectedWac = selectedItem ? getEffectiveItemWacRate(selectedItem) : 0;
+  const selectedRateInfo = selectedItem ? resolveCurrentIssueRate(selectedItem) : null;
 
   return (
     <div ref={containerRef} className="space-y-2.5">
@@ -235,6 +235,19 @@ export const SearchableItemSelector: React.FC<SearchableItemSelectorProps> = ({
                         >
                           {formatQty(item.currentStock || 0)} {item.unit}
                         </span>
+                        {(() => {
+                          const optRate = resolveCurrentIssueRate(item);
+                          return optRate.isMissing ? (
+                            <span className="ml-1.5 text-amber-700 font-semibold">
+                              • Rate Missing
+                            </span>
+                          ) : (
+                            <span className="ml-1.5 font-mono text-stone-600">
+                              • {currencySymbol}
+                              {optRate.rate.toFixed(2)}/{item.unit}
+                            </span>
+                          );
+                        })()}
                         {item.category ? ` • ${item.category}` : ''}
                       </p>
                     </div>
@@ -259,41 +272,58 @@ export const SearchableItemSelector: React.FC<SearchableItemSelectorProps> = ({
         )}
       </div>
 
-      {/* Selected Item Live Stock, UOM, and Weighted Average Cost Panel */}
-      {selectedItem && (
+      {/* Selected Item Live Stock, UOM, and Current Rate Panel */}
+      {selectedItem && selectedRateInfo && (
         <div
           id="selected-issue-item-details"
-          className="rounded-xl border border-[#0D2149]/15 bg-[#0D2149]/[0.03] p-3 grid grid-cols-3 gap-2 text-xs"
+          className={`rounded-xl border p-3 space-y-2 text-xs ${
+            selectedRateInfo.isMissing
+              ? 'border-amber-300 bg-amber-50/70'
+              : 'border-[#0D2149]/15 bg-[#0D2149]/[0.03]'
+          }`}
         >
-          <div>
-            <span className="text-[10px] uppercase font-bold text-stone-400 block">
-              Available Stock
-            </span>
-            <span
-              className={`font-mono font-extrabold text-sm mt-0.5 block ${
-                Number(selectedItem.currentStock || 0) <= 0 ? 'text-rose-600' : 'text-[#0D2149]'
-              }`}
-            >
-              {formatQty(selectedItem.currentStock || 0)} {selectedItem.unit}
-            </span>
+          <div className="grid grid-cols-3 gap-2">
+            <div>
+              <span className="text-[10px] uppercase font-bold text-stone-400 block">
+                Available Stock
+              </span>
+              <span
+                className={`font-mono font-extrabold text-sm mt-0.5 block ${
+                  Number(selectedItem.currentStock || 0) <= 0 ? 'text-rose-600' : 'text-[#0D2149]'
+                }`}
+              >
+                {formatQty(selectedItem.currentStock || 0)} {selectedItem.unit}
+              </span>
+            </div>
+            <div>
+              <span className="text-[10px] uppercase font-bold text-stone-400 block">
+                Unit of Measure
+              </span>
+              <span className="font-bold text-stone-800 text-sm mt-0.5 block">
+                {selectedItem.unit}
+              </span>
+            </div>
+            <div className="text-right">
+              <span className="text-[10px] uppercase font-bold text-stone-400 block">
+                Current Rate
+              </span>
+              {selectedRateInfo.isMissing ? (
+                <span className="font-bold text-amber-700 text-xs mt-1 block">
+                  Rate Missing
+                </span>
+              ) : (
+                <span className="font-mono font-bold text-stone-900 text-sm mt-0.5 block">
+                  {currencySymbol}
+                  {selectedRateInfo.rate.toFixed(2)} / {selectedItem.unit}
+                </span>
+              )}
+            </div>
           </div>
-          <div>
-            <span className="text-[10px] uppercase font-bold text-stone-400 block">
-              Unit of Measure
-            </span>
-            <span className="font-bold text-stone-800 text-sm mt-0.5 block">
-              {selectedItem.unit}
-            </span>
-          </div>
-          <div className="text-right">
-            <span className="text-[10px] uppercase font-bold text-stone-400 block">
-              Weighted Avg Cost
-            </span>
-            <span className="font-mono font-bold text-stone-900 text-sm mt-0.5 block">
-              {currencySymbol}
-              {selectedWac.toFixed(2)} / {selectedItem.unit}
-            </span>
-          </div>
+          {selectedRateInfo.isMissing && selectedRateInfo.warning && (
+            <p className="text-[11px] font-semibold text-amber-800 pt-1.5 border-t border-amber-200/80">
+              {selectedRateInfo.warning}
+            </p>
+          )}
         </div>
       )}
     </div>

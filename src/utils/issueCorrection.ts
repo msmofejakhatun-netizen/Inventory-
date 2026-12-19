@@ -6,6 +6,7 @@ import type {
   Item,
   UserRole,
 } from '../types';
+import { getCurrentItemValuationRate } from '../services/calculations';
 
 export interface IssueEditLineInput {
   lineIndex: number;
@@ -117,16 +118,10 @@ function isValidCalendarDateKeyLocal(dateKey: string): boolean {
   );
 }
 
-function getSafeItemWacRate(
+function getSafeItemCurrentRate(
   item: Pick<Item, 'averageStockRate' | 'lastPurchaseRate' | 'currentItemRate'>
 ): number {
-  const avg = Number(item.averageStockRate);
-  if (Number.isFinite(avg) && avg > 0) return roundIssueCurrency(avg);
-  const last = Number(item.lastPurchaseRate);
-  if (Number.isFinite(last) && last > 0) return roundIssueCurrency(last);
-  const current = Number(item.currentItemRate);
-  if (Number.isFinite(current) && current > 0) return roundIssueCurrency(current);
-  return 0;
+  return roundIssueCurrency(getCurrentItemValuationRate(item));
 }
 
 /**
@@ -328,8 +323,13 @@ export function computeIssueEditPlan(input: ComputeIssueEditPlanInput): IssueEdi
 
     const nextItemName = masterItem.name || orig.itemName;
     const nextUnit = masterItem.unit || orig.unit;
-    // Preserve original historical WAC rate when item is unchanged; use new item's authoritative WAC when swapped
-    const nextRate = itemChanged ? getSafeItemWacRate(masterItem) : origRate;
+    // Preserve original historical rate when item is unchanged; use new item's authoritative Current Rate when swapped
+    const nextRate = itemChanged ? getSafeItemCurrentRate(masterItem) : origRate;
+    if (itemChanged && nextRate <= 0) {
+      warnings.push(
+        `Current Rate is missing or unset for "${nextItemName}". Update its Current Rate in Current Stock so issue valuation is accurate.`
+      );
+    }
     const nextValue = roundIssueCurrency(nextQty * nextRate);
 
     const nextSessionItem: IssueSessionItem = {

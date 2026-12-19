@@ -1,5 +1,5 @@
 import { BarcodeFormat, Issue, IssueSession, Item, UserRole } from '../types';
-import { getAuthoritativeAverageRate } from '../services/calculations';
+import { getCurrentItemValuationRate } from '../services/calculations';
 
 export type IssueDateFilterPreset = 'TODAY' | 'YESTERDAY' | 'LAST_7_DAYS' | 'CUSTOM';
 
@@ -168,10 +168,85 @@ export function getQuantityInputAttributes(
   };
 }
 
-export function getEffectiveItemWacRate(
-  item: Pick<Item, 'averageStockRate' | 'lastPurchaseRate' | 'currentItemRate'>
+export interface ResolvedIssueRateInfo {
+  rate: number;
+  source: 'CURRENT_RATE' | 'LEGACY_WAC' | 'LEGACY_LAST_PURCHASE' | 'MISSING';
+  isMissing: boolean;
+  warning: string | null;
+}
+
+function hasExplicitSavedRate(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'string' && value.trim() === '') return false;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0;
+}
+
+/**
+ * Single authoritative source for Department Issuing rate resolution.
+ * Matches Current Stock's "Current Rate" (`currentItemRate` via `getCurrentItemValuationRate`)
+ * across manual issuing, barcode/QR scanning, multi-item sessions, and emergency issues.
+ * Flags missing/zero rates so UI shows a clear warning instead of silently using ₹0.
+ */
+export function resolveCurrentIssueRate(
+  item: Pick<Item, 'currentItemRate' | 'averageStockRate' | 'lastPurchaseRate'> | null | undefined
+): ResolvedIssueRateInfo {
+  if (!item) {
+    return {
+      rate: 0,
+      source: 'MISSING',
+      isMissing: true,
+      warning: 'Current Rate is missing or unset. Update it in Current Stock before issuing.',
+    };
+  }
+
+  const rate = getCurrentItemValuationRate(item);
+
+  if (hasExplicitSavedRate(item.currentItemRate)) {
+    if (rate <= 0) {
+      return {
+        rate: 0,
+        source: 'MISSING',
+        isMissing: true,
+        warning: 'Current Rate is missing or set to 0. Update it in Current Stock before issuing.',
+      };
+    }
+    return {
+      rate,
+      source: 'CURRENT_RATE',
+      isMissing: false,
+      warning: null,
+    };
+  }
+
+  if (rate > 0) {
+    const hasLegacyWac = Number(item.averageStockRate) > 0;
+    return {
+      rate,
+      source: hasLegacyWac ? 'LEGACY_WAC' : 'LEGACY_LAST_PURCHASE',
+      isMissing: false,
+      warning: null,
+    };
+  }
+
+  return {
+    rate: 0,
+    source: 'MISSING',
+    isMissing: true,
+    warning: 'Current Rate is missing or unset. Update it in Current Stock before issuing.',
+  };
+}
+
+export function getCurrentIssueRate(
+  item: Pick<Item, 'currentItemRate' | 'averageStockRate' | 'lastPurchaseRate'> | null | undefined
 ): number {
-  return getAuthoritativeAverageRate(item);
+  return resolveCurrentIssueRate(item).rate;
+}
+
+export function calculateIssueLineValue(quantity: number, rate: number): number {
+  const safeQty = Number.isFinite(quantity) && quantity > 0 ? quantity : 0;
+  const safeRate = Number.isFinite(rate) && rate > 0 ? rate : 0;
+  return Number((safeQty * safeRate).toFixed(2));
 }
 
 /**
@@ -530,7 +605,7 @@ export function validateIssueLineQuantity(
 }
 
 /**
- * Builds a single DraftIssueCartItem from an Inventory Item and quantity using existing WAC logic.
+ * Builds a single DraftIssueCartItem from an Inventory Item and quantity using its Current Rate.
  */
 export function buildDraftIssueCartItem(
   item: Item,
@@ -544,8 +619,8 @@ export function buildDraftIssueCartItem(
   }
 ): DraftIssueCartItem {
   const qty = roundQty(quantity);
-  const rate = getEffectiveItemWacRate(item);
-  const value = Number((qty * rate).toFixed(2));
+  const rate = getCurrentIssueRate(item);
+  const value = calculateIssueLineValue(qty, rate);
   return {
     itemId: item.id,
     itemName: item.name,

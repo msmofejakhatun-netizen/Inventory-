@@ -59,13 +59,15 @@ import {
   DraftIssueCartItem,
   MAX_ITEMS_PER_ISSUE_SESSION,
   buildDraftIssueCartItem,
+  calculateIssueLineValue,
   computeDraftSessionTotals,
   formatDateKeyReadable,
   formatQty,
-  getEffectiveItemWacRate,
+  getCurrentIssueRate,
   getIssueLineConversionMeta,
   getLocalDateKey,
   getQuantityInputAttributes,
+  resolveCurrentIssueRate,
   resolvePackageQtyToStock,
   roundQty,
   validateIssueLineQuantity,
@@ -421,19 +423,19 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
   const todayDateKey = issueDateValidation.todayDateKey;
   const isBackdatedEntry = issueDateValidation.valid && issueDateValidation.isBackdated;
 
-  // Keep live available stock & WAC synced for items in the cart
+  // Keep live available stock & Current Rate synced for items in the cart
   const liveCartItems = useMemo(() => {
     return cartItems.map((line) => {
       const live = items.find((i) => i.id === line.itemId);
       if (!live) return line;
-      const rate = getEffectiveItemWacRate(live);
+      const rate = getCurrentIssueRate(live);
       return {
         ...line,
         itemName: live.name,
         unit: live.unit,
         availableStock: roundQty(live.currentStock || 0),
         rate,
-        value: Number((line.quantity * rate).toFixed(2)),
+        value: calculateIssueLineValue(line.quantity, rate),
       };
     });
   }, [cartItems, items]);
@@ -455,6 +457,11 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
 
   const hasOverStockLine = useMemo(
     () => liveCartItems.some((line) => line.quantity > line.availableStock || line.quantity <= 0),
+    [liveCartItems]
+  );
+
+  const missingRateLines = useMemo(
+    () => liveCartItems.filter((line) => !(Number(line.rate) > 0)),
     [liveCartItems]
   );
 
@@ -972,7 +979,7 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
               ...line,
               quantity: stockQty,
               ...(line.scannedBarcode || meta.hasCustomConversion ? { scannedCount: packageQty } : {}),
-              value: Number((stockQty * line.rate).toFixed(2)),
+              value: calculateIssueLineValue(stockQty, line.rate),
             }
           : line
       )
@@ -1700,6 +1707,41 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
                   </div>
                 </div>
 
+                {/* Live Calculation Preview using Current Rate */}
+                {selectedItem && (() => {
+                  const rateInfo = resolveCurrentIssueRate(selectedItem);
+                  const previewQty = Number(quantityInput);
+                  const validQty = Number.isFinite(previewQty) && previewQty > 0 ? roundQty(previewQty) : 0;
+                  const previewValue = calculateIssueLineValue(validQty, rateInfo.rate);
+                  if (rateInfo.isMissing) {
+                    return (
+                      <div
+                        id="issue-adder-missing-rate-warning"
+                        className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800 flex items-center gap-2"
+                      >
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        <span>{rateInfo.warning}</span>
+                      </div>
+                    );
+                  }
+                  if (validQty <= 0) return null;
+                  return (
+                    <div
+                      id="issue-adder-rate-preview"
+                      className="px-3 py-2 rounded-xl bg-emerald-50/70 border border-emerald-200/80 text-[11px] flex items-center justify-between gap-2 text-emerald-950"
+                    >
+                      <span className="font-medium">
+                        {formatQty(validQty)} {selectedItem.unit} × {currencySymbol}
+                        {rateInfo.rate.toFixed(2)}/{selectedItem.unit}
+                      </span>
+                      <span className="font-mono font-extrabold text-emerald-800">
+                        Total: {currencySymbol}
+                        {previewValue.toFixed(2)}
+                      </span>
+                    </div>
+                  );
+                })()}
+
                 {/* Duplicate Prevention Prompt */}
                 {duplicateItemNotice && (
                   <div
@@ -1780,7 +1822,7 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
               )}
             </div>
 
-            {/* RIGHT COLUMN: Spacious Pending Issue List + Live WAC Valuation */}
+            {/* RIGHT COLUMN: Spacious Pending Issue List + Live Current Rate Valuation */}
             <div className="lg:col-span-7 space-y-4">
               <section className="rounded-2xl border border-stone-200 overflow-hidden bg-white shadow-2xs flex flex-col">
                 <div className="px-4 sm:px-5 py-3.5 bg-stone-50 border-b border-stone-200 flex flex-wrap items-center justify-between gap-2">
@@ -1845,8 +1887,17 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
                               <span className="font-mono font-semibold text-stone-700">
                                 {formatQty(line.availableStock)} {line.unit}
                               </span>{' '}
-                              • WAC: {currencySymbol}
-                              {line.rate.toFixed(2)}/{line.unit}
+                              {Number(line.rate) > 0 ? (
+                                <>
+                                  • Rate: {currencySymbol}
+                                  {line.rate.toFixed(2)}/{line.unit}
+                                </>
+                              ) : (
+                                <span className="ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-bold">
+                                  <AlertTriangle className="w-2.5 h-2.5" />
+                                  Rate Missing
+                                </span>
+                              )}
                               {meta.hasCustomConversion && (
                                 <span className="ml-1.5 text-[#0D2149] font-semibold">
                                   • 1 {meta.packageUnitLabel} = {formatQty(meta.conversionFactor)} {meta.baseUnit}
@@ -1933,10 +1984,26 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
                   </div>
                 )}
 
+                {/* Missing Current Rate Warning Banner */}
+                {missingRateLines.length > 0 && (
+                  <div
+                    id="issue-missing-rate-banner"
+                    className="px-4 sm:px-5 py-2.5 bg-amber-50 border-t border-amber-200 text-[11px] text-amber-900 flex items-start gap-2"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Current Rate missing</strong> for{' '}
+                      {missingRateLines.map((l) => l.itemName).join(', ')}. Update the item’s Current Rate in Current Stock so the issue value is accurate instead of {currencySymbol}0.00.
+                    </span>
+                  </div>
+                )}
+
                 {/* Combined Total Issue Value Summary Strip */}
                 <div className="px-4 sm:px-5 py-3.5 bg-[#0D2149] text-white flex items-center justify-between gap-3 text-xs">
                   <div>
-                    <span className="text-slate-300 font-semibold">Combined Issue Value (WAC)</span>
+                    <span className="text-slate-300 font-semibold">
+                      Combined Issue Value (Current Rate)
+                    </span>
                     <span className="block text-[11px] text-slate-300 mt-0.5">
                       {totalItems} {totalItems === 1 ? 'item' : 'items'} queued for atomic stock deduction
                     </span>
@@ -2196,6 +2263,39 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
                       </div>
                     </div>
 
+                    {/* Current Rate & Calculated Total Value Strip */}
+                    <div
+                      id="scanner-active-rate-summary"
+                      className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-xs ${
+                        Number(activeScannedLine.rate) > 0
+                          ? 'bg-emerald-50/70 border-emerald-200/80 text-emerald-950'
+                          : 'bg-amber-50 border-amber-300 text-amber-900'
+                      }`}
+                    >
+                      {Number(activeScannedLine.rate) > 0 ? (
+                        <>
+                          <span className="text-[11px] font-medium">
+                            Current Rate:{' '}
+                            <strong className="font-mono">
+                              {currencySymbol}
+                              {activeScannedLine.rate.toFixed(2)}/{activeScannedLine.unit}
+                            </strong>
+                          </span>
+                          <span className="font-mono font-extrabold text-sm text-emerald-800">
+                            {currencySymbol}
+                            {activeScannedLine.value.toFixed(2)}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                          <span>
+                            Current Rate missing — update it in Current Stock before issuing.
+                          </span>
+                        </span>
+                      )}
+                    </div>
+
                     {hasError && (
                       <div
                         id="scanner-insufficient-stock-warning"
@@ -2261,6 +2361,18 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
                               <span className={isInvalid ? 'text-rose-600 font-bold' : 'text-emerald-700 font-bold'}>
                                 {formatQty(line.quantity)} {line.unit}
                               </span>
+                              {Number(line.rate) > 0 ? (
+                                <span className="font-mono text-stone-600">
+                                  {' '}• {currencySymbol}
+                                  {line.rate.toFixed(2)}/{line.unit} ={' '}
+                                  <strong className="text-stone-900">
+                                    {currencySymbol}
+                                    {line.value.toFixed(2)}
+                                  </strong>
+                                </span>
+                              ) : (
+                                <span className="text-amber-700 font-bold"> • Rate Missing</span>
+                              )}
                               {line.scannedBarcode ? ` • ${line.scannedBarcode}` : ''}
                             </p>
                           </div>

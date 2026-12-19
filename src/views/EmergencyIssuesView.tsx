@@ -18,6 +18,11 @@ import { executeEmergencyIssueTransaction } from '../services/restaurantService'
 import { exportToCsv, exportToPdf } from '../services/exportService';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
+import {
+  calculateIssueLineValue,
+  formatQty,
+  resolveCurrentIssueRate,
+} from '../utils/issueManagement';
 
 export const EmergencyIssuesView: React.FC = () => {
   const {
@@ -131,6 +136,10 @@ export const EmergencyIssuesView: React.FC = () => {
 
   const selectedItemObj = items.find((i) => i.id === selectedItemId);
   const availableStock = selectedItemObj?.currentStock || 0;
+  const selectedRateInfo = selectedItemObj ? resolveCurrentIssueRate(selectedItemObj) : null;
+  const estimatedIssueValue = selectedRateInfo
+    ? calculateIssueLineValue(Number(quantity) || 0, selectedRateInfo.rate)
+    : 0;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -454,6 +463,38 @@ export const EmergencyIssuesView: React.FC = () => {
               </select>
             </div>
           </div>
+
+          {selectedItemObj && selectedRateInfo && (
+            <div
+              className={`px-3.5 py-2.5 rounded-lg border text-xs flex items-center justify-between gap-2 ${
+                selectedRateInfo.isMissing
+                  ? 'bg-amber-50 border-amber-300 text-amber-900'
+                  : 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+              }`}
+            >
+              {selectedRateInfo.isMissing ? (
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>{selectedRateInfo.warning}</span>
+                </span>
+              ) : (
+                <>
+                  <span>
+                    Current Rate:{' '}
+                    <strong className="font-mono">
+                      {currencySymbol}
+                      {selectedRateInfo.rate.toFixed(2)}/{selectedItemObj.unit}
+                    </strong>{' '}
+                    × {formatQty(Number(quantity) || 0)} {selectedItemObj.unit}
+                  </span>
+                  <span className="font-mono font-extrabold text-sm text-emerald-800">
+                    {currencySymbol}
+                    {estimatedIssueValue.toFixed(2)}
+                  </span>
+                </>
+              )}
+            </div>
+          )}
 
           <div>
             <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1">

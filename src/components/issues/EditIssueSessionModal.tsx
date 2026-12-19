@@ -26,6 +26,7 @@ import {
   formatDateKeyReadable,
   formatQty,
   getLocalDateKey,
+  resolveCurrentIssueRate,
   resolveSafeTimeZone,
 } from '../../utils/issueManagement';
 import { validateDepartmentIssueEditApi } from '../../services/procurementService';
@@ -516,6 +517,31 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
                                   Swapped from {row.originalItemName} (returns +{formatQty(row.originalQuantity)} {row.originalUnit})
                                 </p>
                               )}
+                              {(() => {
+                                const origItem = session.items?.[row.lineIndex];
+                                if (isSwapped && selectedMaster) {
+                                  const rateInfo = resolveCurrentIssueRate(selectedMaster);
+                                  return rateInfo.isMissing ? (
+                                    <p className="text-[10px] text-amber-700 font-semibold mt-0.5">
+                                      Warning: Current Rate missing for {selectedMaster.name}
+                                    </p>
+                                  ) : (
+                                    <p className="text-[10px] text-stone-500 font-mono mt-0.5">
+                                      Current Rate: {currencySymbol}
+                                      {rateInfo.rate.toFixed(2)}/{unit}
+                                    </p>
+                                  );
+                                }
+                                if (origItem) {
+                                  return (
+                                    <p className="text-[10px] text-stone-400 font-mono mt-0.5">
+                                      Rate: {currencySymbol}
+                                      {Number(origItem.rate || 0).toFixed(2)}/{unit}
+                                    </p>
+                                  );
+                                }
+                                return null;
+                              })()}
                             </td>
 
                             <td className="py-2.5 px-3 text-right font-mono text-stone-500 whitespace-nowrap">
