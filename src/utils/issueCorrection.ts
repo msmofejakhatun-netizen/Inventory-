@@ -528,3 +528,337 @@ export function computeIssueEditPlan(input: ComputeIssueEditPlanInput): IssueEdi
     stockAdjustments,
   };
 }
+
+// =============================================================================
+// PRICE-ONLY EDIT HELPERS (Zero stock / quantity / ledger side effects)
+// =============================================================================
+
+export interface IssuePriceEditPermissionContext {
+  role: UserRole | null | undefined;
+  hasManageInventoryPermission: boolean;
+}
+
+export interface IssuePriceEditLineInput {
+  lineIndex: number;
+  rate: number;
+}
+
+export interface IssuePriceChangeRow {
+  lineIndex: number;
+  itemId: string;
+  itemName: string;
+  unit: string;
+  quantity: number;
+  originalBaselineRate: number;
+  previousRate: number;
+  updatedRate: number;
+  rateDelta: number; // updatedRate - previousRate
+  originalBaselineValue: number;
+  previousValue: number;
+  updatedValue: number;
+  valueDelta: number; // updatedValue - previousValue
+  changed: boolean;
+}
+
+export interface ComputeIssuePriceEditPlanInput {
+  session: IssueSession;
+  editedPrices: IssuePriceEditLineInput[];
+  correctionReason: string;
+  actorRole: UserRole | null | undefined;
+  hasManageInventoryPermission: boolean;
+}
+
+export interface IssuePriceEditPlanResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  hasChanges: boolean;
+  changedLineCount: number;
+  isSignedSession: boolean;
+  correctionReason: string;
+  updatedItems: IssueSessionItem[];
+  originalBaselineTotalValue: number;
+  previousTotalValue: number;
+  updatedTotalValue: number;
+  totalValueDelta: number; // updatedTotalValue - previousTotalValue
+  priceChangeRows: IssuePriceChangeRow[];
+  itemDeltas: IssueCorrectionItemDelta[];
+  stockAdjustments: IssueCorrectionStockAdjustment[];
+}
+
+/**
+ * RBAC check for editing prices/rates on already-issued Department items.
+ * Financial correction is strictly restricted to authorized management:
+ * - OWNER: always allowed
+ * - MANAGER: allowed unless `manage_inventory` is explicitly revoked
+ * - STOREKEEPER / DEPARTMENT_STAFF: denied by default; allowed ONLY if explicitly granted `manage_inventory`
+ */
+export function canUserEditIssuedPrice(ctx: IssuePriceEditPermissionContext): boolean {
+  if (!ctx.role) return false;
+  if (ctx.role === 'OWNER') return true;
+  return ctx.hasManageInventoryPermission === true;
+}
+
+/**
+ * Resolves the true original baseline rate of an issued item before any price edits,
+ * checking `item.originalRate` first, then `session.originalSnapshot`, then current `item.rate`.
+ */
+export function getOriginalBaselineRate(
+  session: Pick<IssueSession, 'originalSnapshot'>,
+  item: Pick<IssueSessionItem, 'itemId' | 'rate' | 'originalRate'>,
+  lineIndex?: number
+): number {
+  if (typeof item.originalRate === 'number' && Number.isFinite(item.originalRate)) {
+    return roundIssueCurrency(item.originalRate);
+  }
+  const snapItems = session.originalSnapshot?.items;
+  if (Array.isArray(snapItems)) {
+    const byIndex =
+      typeof lineIndex === 'number' && snapItems[lineIndex]?.itemId === item.itemId
+        ? snapItems[lineIndex]
+        : undefined;
+    const match = byIndex || snapItems.find((s) => s.itemId === item.itemId);
+    if (match && typeof match.rate === 'number' && Number.isFinite(match.rate)) {
+      return roundIssueCurrency(match.rate);
+    }
+  }
+  return roundIssueCurrency(Number(item.rate) || 0);
+}
+
+/**
+ * Resolves the true original baseline line amount of an issued item before any price edits.
+ */
+export function getOriginalBaselineValue(
+  session: Pick<IssueSession, 'originalSnapshot'>,
+  item: Pick<IssueSessionItem, 'itemId' | 'quantity' | 'rate' | 'value' | 'originalRate' | 'originalValue'>,
+  lineIndex?: number
+): number {
+  if (typeof item.originalValue === 'number' && Number.isFinite(item.originalValue)) {
+    return roundIssueCurrency(item.originalValue);
+  }
+  const baselineRate = getOriginalBaselineRate(session, item, lineIndex);
+  const qty = roundIssueQty(Number(item.quantity) || 0);
+  return roundIssueCurrency(qty * baselineRate);
+}
+
+/**
+ * Returns true if a session has any item whose current rate differs from its original baseline rate,
+ * or if any correction record for the session is a `PRICE_ONLY` edit.
+ */
+export function hasSessionPriceChanges(
+  session: Pick<IssueSession, 'items' | 'originalSnapshot'>,
+  corrections?: Array<{ correctionType?: 'QUANTITY_OR_DETAILS' | 'PRICE_ONLY'; itemDeltas?: IssueCorrectionItemDelta[] }>
+): boolean {
+  if (
+    Array.isArray(corrections) &&
+    corrections.some(
+      (c) =>
+        c.correctionType === 'PRICE_ONLY' ||
+        (Array.isArray(c.itemDeltas) &&
+          c.itemDeltas.some((d) => Math.abs((Number(d.updatedRate) || 0) - (Number(d.originalRate) || 0)) > 0.0001))
+    )
+  ) {
+    return true;
+  }
+  const items = Array.isArray(session.items) ? session.items : [];
+  return items.some((it, idx) => {
+    const baseRate = getOriginalBaselineRate(session, it, idx);
+    const currentRate = roundIssueCurrency(Number(it.rate) || 0);
+    return Math.abs(currentRate - baseRate) > 0.0001;
+  });
+}
+
+/**
+ * Pure validator & calculator for editing prices/rates on already-issued department records.
+ * Guarantees:
+ * - Item IDs, names, units, issued quantities, department, date, and notes are strictly untouched
+ * - `stockAdjustments` is ALWAYS empty (`[]`) — zero stock ledger or balance impact
+ * - Original baseline rates (`originalRate`/`originalValue`) are captured once and never overwritten
+ */
+export function computeIssuePriceEditPlan(
+  input: ComputeIssuePriceEditPlanInput
+): IssuePriceEditPlanResult {
+  const { session, editedPrices, correctionReason, actorRole, hasManageInventoryPermission } = input;
+
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  if (!canUserEditIssuedPrice({ role: actorRole, hasManageInventoryPermission })) {
+    errors.push(
+      'Only authorized Restaurant Owners, Managers, or staff with Inventory Management permission can edit issued item prices.'
+    );
+  }
+
+  const origItems = Array.isArray(session.items) ? session.items : [];
+  if (origItems.length === 0) {
+    errors.push('This issue record contains no items whose prices can be edited.');
+  }
+
+  const cleanReason = String(correctionReason || '').trim();
+  if (cleanReason.length < MIN_ISSUE_CORRECTION_REASON_LENGTH) {
+    errors.push(
+      `Please enter a clear reason for the price change (at least ${MIN_ISSUE_CORRECTION_REASON_LENGTH} characters).`
+    );
+  } else if (cleanReason.length > MAX_ISSUE_CORRECTION_REASON_LENGTH) {
+    errors.push(`Price change reason cannot exceed ${MAX_ISSUE_CORRECTION_REASON_LENGTH} characters.`);
+  }
+
+  const priceByIndex = new Map<number, number>();
+  if (Array.isArray(editedPrices)) {
+    for (const row of editedPrices) {
+      priceByIndex.set(row.lineIndex, row.rate);
+    }
+  }
+
+  const updatedItems: IssueSessionItem[] = [];
+  const priceChangeRows: IssuePriceChangeRow[] = [];
+  const itemDeltas: IssueCorrectionItemDelta[] = [];
+
+  let changedLineCount = 0;
+
+  for (let i = 0; i < origItems.length; i += 1) {
+    const orig = origItems[i];
+    const qty = roundIssueQty(Number(orig.quantity) || 0);
+    const previousRate = roundIssueCurrency(Number(orig.rate) || 0);
+    const previousValue = roundIssueCurrency(qty * previousRate);
+    const baselineRate = getOriginalBaselineRate(session, orig, i);
+    const baselineValue = roundIssueCurrency(qty * baselineRate);
+
+    const rawNextRate = priceByIndex.has(i) ? priceByIndex.get(i) : previousRate;
+    const parsedNextRate = Number(rawNextRate);
+
+    if (!Number.isFinite(parsedNextRate) || parsedNextRate < 0) {
+      errors.push(`Line ${i + 1} (${orig.itemName}): Please enter a valid non-negative rate.`);
+      updatedItems.push({ ...orig });
+      priceChangeRows.push({
+        lineIndex: i,
+        itemId: orig.itemId,
+        itemName: orig.itemName,
+        unit: orig.unit,
+        quantity: qty,
+        originalBaselineRate: baselineRate,
+        previousRate,
+        updatedRate: previousRate,
+        rateDelta: 0,
+        originalBaselineValue: baselineValue,
+        previousValue,
+        updatedValue: previousValue,
+        valueDelta: 0,
+        changed: false,
+      });
+      continue;
+    }
+
+    const updatedRate = roundIssueCurrency(parsedNextRate);
+    const updatedValue = roundIssueCurrency(qty * updatedRate);
+    const rateDelta = roundIssueCurrency(updatedRate - previousRate);
+    const valueDelta = roundIssueCurrency(updatedValue - previousValue);
+    const changed = Math.abs(rateDelta) > 0.0001;
+
+    if (changed) {
+      changedLineCount += 1;
+      if (updatedRate === 0) {
+        warnings.push(
+          `"${orig.itemName}" rate is being set to 0.00. Confirm if this item should be valued at zero.`
+        );
+      }
+    }
+
+    // Preserve baseline originalRate/originalValue if this line is being edited or already had one
+    const shouldKeepOriginalMeta = changed || typeof orig.originalRate === 'number';
+    const nextItem: IssueSessionItem = {
+      ...orig,
+      quantity: qty,
+      rate: updatedRate,
+      value: updatedValue,
+      ...(shouldKeepOriginalMeta
+        ? {
+            originalRate: baselineRate,
+            originalValue: baselineValue,
+          }
+        : {}),
+    };
+    updatedItems.push(nextItem);
+
+    priceChangeRows.push({
+      lineIndex: i,
+      itemId: orig.itemId,
+      itemName: orig.itemName,
+      unit: orig.unit,
+      quantity: qty,
+      originalBaselineRate: baselineRate,
+      previousRate,
+      updatedRate,
+      rateDelta,
+      originalBaselineValue: baselineValue,
+      previousValue,
+      updatedValue,
+      valueDelta,
+      changed,
+    });
+
+    itemDeltas.push({
+      lineIndex: i,
+      originalItemId: orig.itemId,
+      originalItemName: orig.itemName,
+      originalUnit: orig.unit,
+      originalQuantity: qty,
+      originalRate: previousRate,
+      originalValue: previousValue,
+      updatedItemId: orig.itemId,
+      updatedItemName: orig.itemName,
+      updatedUnit: orig.unit,
+      updatedQuantity: qty,
+      updatedRate,
+      updatedValue,
+      itemChanged: false,
+      quantityDelta: 0,
+      ...(orig.issueRecordId ? { issueRecordId: orig.issueRecordId } : {}),
+    });
+  }
+
+  const hasChanges = changedLineCount > 0;
+  if (!hasChanges && errors.length === 0) {
+    errors.push('No price changes detected. Update at least one item rate before saving.');
+  }
+
+  const isSignedSession =
+    session.managerSignature?.status === 'SIGNED' ||
+    session.receiverSignature?.status === 'SIGNED';
+
+  if (isSignedSession) {
+    warnings.push(
+      'This issue record already has digital signature confirmation. Only the item prices and valuation totals will be updated; quantities, signatures, and stock ledger remain untouched.'
+    );
+  }
+
+  const originalBaselineTotalValue = roundIssueCurrency(
+    priceChangeRows.reduce((sum, r) => sum + r.originalBaselineValue, 0)
+  );
+  const previousTotalValue = roundIssueCurrency(
+    priceChangeRows.reduce((sum, r) => sum + r.previousValue, 0)
+  );
+  const updatedTotalValue = roundIssueCurrency(
+    priceChangeRows.reduce((sum, r) => sum + r.updatedValue, 0)
+  );
+  const totalValueDelta = roundIssueCurrency(updatedTotalValue - previousTotalValue);
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    hasChanges,
+    changedLineCount,
+    isSignedSession,
+    correctionReason: cleanReason,
+    updatedItems,
+    originalBaselineTotalValue,
+    previousTotalValue,
+    updatedTotalValue,
+    totalValueDelta,
+    priceChangeRows,
+    itemDeltas,
+    stockAdjustments: [],
+  };
+}
+

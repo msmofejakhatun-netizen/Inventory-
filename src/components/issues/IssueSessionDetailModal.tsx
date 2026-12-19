@@ -5,6 +5,7 @@ import {
   Edit3,
   FileDown,
   History,
+  IndianRupee,
   PenTool,
   ShieldAlert,
   UserCheck,
@@ -12,6 +13,10 @@ import {
 import { IssueSession, UserRole } from '../../types';
 import { Modal } from '../common/Modal';
 import { Badge } from '../common/Badge';
+import {
+  getOriginalBaselineRate,
+  getOriginalBaselineValue,
+} from '../../utils/issueCorrection';
 import {
   canUserSignManagerSignature,
   canUserSignReceiverSignature,
@@ -29,10 +34,12 @@ interface IssueSessionDetailModalProps {
   currentUserUid: string | null;
   currentUserRole: UserRole | null;
   canEdit?: boolean;
+  canEditPrice?: boolean;
   correctionCount?: number;
   onClose: () => void;
   onRequestSign: (session: IssueSession, type: 'manager' | 'receiver') => void;
   onRequestEdit?: (session: IssueSession) => void;
+  onRequestEditPrice?: (session: IssueSession) => void;
   onRequestHistory?: (session: IssueSession) => void;
   onDownloadSinglePdf: (session: IssueSession) => void;
 }
@@ -44,10 +51,12 @@ export const IssueSessionDetailModal: React.FC<IssueSessionDetailModalProps> = (
   currentUserUid,
   currentUserRole,
   canEdit = false,
+  canEditPrice = false,
   correctionCount = 0,
   onClose,
   onRequestSign,
   onRequestEdit,
+  onRequestEditPrice,
   onRequestHistory,
   onDownloadSinglePdf,
 }) => {
@@ -168,38 +177,96 @@ export const IssueSessionDetailModal: React.FC<IssueSessionDetailModalProps> = (
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
-                {(session.items || []).map((item, idx) => (
-                  <tr key={`${item.itemId}-${idx}`} className="hover:bg-stone-50/60">
-                    <td className="py-2.5 px-3 font-mono text-stone-500">{idx + 1}</td>
-                    <td className="py-2.5 px-3 font-semibold text-stone-900">{item.itemName}</td>
-                    <td className="py-2.5 px-3 text-right font-mono font-bold text-stone-900">
-                      {formatQty(item.quantity)}
-                    </td>
-                    <td className="py-2.5 px-3 text-center text-stone-600 font-medium">
-                      {item.unit}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono text-stone-600">
-                      {currencySymbol}
-                      {Number(item.rate || 0).toFixed(2)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono font-bold text-stone-900">
-                      {currencySymbol}
-                      {Number(item.value || 0).toFixed(2)}
-                    </td>
-                  </tr>
-                ))}
+                {(session.items || []).map((item, idx) => {
+                  const baseRate = getOriginalBaselineRate(session, item, idx);
+                  const baseValue = getOriginalBaselineValue(session, item, idx);
+                  const rateEdited = Math.abs((Number(item.rate) || 0) - baseRate) > 0.0001;
+                  return (
+                    <tr
+                      key={`${item.itemId}-${idx}`}
+                      className={rateEdited ? 'bg-amber-50/40' : 'hover:bg-stone-50/60'}
+                    >
+                      <td className="py-2.5 px-3 font-mono text-stone-500">{idx + 1}</td>
+                      <td className="py-2.5 px-3">
+                        <span className="font-semibold text-stone-900">{item.itemName}</span>
+                        {rateEdited && (
+                          <span className="ml-1.5 inline-block px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 text-[9px] font-bold">
+                            Price Edited
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono font-bold text-stone-900">
+                        {formatQty(item.quantity)}
+                      </td>
+                      <td className="py-2.5 px-3 text-center text-stone-600 font-medium">
+                        {item.unit}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
+                        <div className="font-bold text-stone-900">
+                          {currencySymbol}
+                          {Number(item.rate || 0).toFixed(2)}
+                        </div>
+                        {rateEdited && (
+                          <div className="text-[10px] text-stone-500">
+                            Orig:{' '}
+                            <span className="line-through">
+                              {currencySymbol}
+                              {baseRate.toFixed(2)}
+                            </span>
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
+                        <div className="font-bold text-stone-900">
+                          {currencySymbol}
+                          {Number(item.value || 0).toFixed(2)}
+                        </div>
+                        {rateEdited && (
+                          <div className="text-[10px] text-stone-500 line-through">
+                            {currencySymbol}
+                            {baseValue.toFixed(2)}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
               <tfoot className="bg-stone-50 border-t border-stone-200 font-bold text-[#0D2149]">
-                <tr>
-                  <td colSpan={5} className="py-2.5 px-3 text-right uppercase text-[11px]">
-                    Session Subtotal ({session.items?.length || 0}{' '}
-                    {(session.items?.length || 0) === 1 ? 'Item' : 'Items'})
-                  </td>
-                  <td className="py-2.5 px-3 text-right font-mono text-sm">
-                    {currencySymbol}
-                    {Number(session.totalValue || 0).toFixed(2)}
-                  </td>
-                </tr>
+                {(() => {
+                  const hasAnyRateDiff = (session.items || []).some(
+                    (it, idx) =>
+                      Math.abs((Number(it.rate) || 0) - getOriginalBaselineRate(session, it, idx)) >
+                      0.0001
+                  );
+                  const origTotal = (session.items || []).reduce(
+                    (sum, it, idx) => sum + getOriginalBaselineValue(session, it, idx),
+                    0
+                  );
+                  return (
+                    <tr>
+                      <td colSpan={5} className="py-2.5 px-3 text-right uppercase text-[11px]">
+                        Session Subtotal ({session.items?.length || 0}{' '}
+                        {(session.items?.length || 0) === 1 ? 'Item' : 'Items'})
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono text-sm whitespace-nowrap">
+                        <div>
+                          {currencySymbol}
+                          {Number(session.totalValue || 0).toFixed(2)}
+                        </div>
+                        {hasAnyRateDiff && (
+                          <div className="text-[10px] font-normal text-stone-500">
+                            Orig:{' '}
+                            <span className="line-through">
+                              {currencySymbol}
+                              {origTotal.toFixed(2)}
+                            </span>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })()}
               </tfoot>
             </table>
           </div>
@@ -368,6 +435,18 @@ export const IssueSessionDetailModal: React.FC<IssueSessionDetailModalProps> = (
               <FileDown className="w-4 h-4 text-[#FF5A1F]" />
               <span>Download Session PDF</span>
             </button>
+
+            {canEditPrice && onRequestEditPrice && (
+              <button
+                id="detail-edit-price-btn"
+                type="button"
+                onClick={() => onRequestEditPrice(session)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-500 hover:text-white text-xs font-bold transition-colors"
+              >
+                <IndianRupee className="w-3.5 h-3.5" />
+                <span>Edit Price</span>
+              </button>
+            )}
 
             {canEdit && onRequestEdit && (
               <button

@@ -26,7 +26,7 @@ export const ReportsView: React.FC = () => {
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [items, setItems] = useState<Item[]>([]);
-  const [activeTab, setActiveTab] = useState<'CONSUMPTION' | 'PURCHASES' | 'WASTAGE' | 'VENDORS'>('CONSUMPTION');
+  const [activeTab, setActiveTab] = useState<'CONSUMPTION' | 'ITEM_CONSUMPTION' | 'PURCHASES' | 'WASTAGE' | 'VENDORS'>('CONSUMPTION');
 
   const currencySymbol = activeRestaurant?.currencySymbol || '₹';
 
@@ -95,14 +95,50 @@ export const ReportsView: React.FC = () => {
 
   // Groupings for Department Consumption
   const deptConsumptionMap: { [deptName: string]: { totalValue: number; itemsCount: number } } = {};
+  const itemConsumptionMap: {
+    [key: string]: {
+      itemName: string;
+      unit: string;
+      totalQty: number;
+      totalValue: number;
+      issueCount: number;
+      depts: Set<string>;
+    };
+  } = {};
+  let totalIssuedValueAll = 0;
+
   issues.forEach((iss) => {
     const dName = iss.departmentName || 'General';
+    const val = Number(iss.value) || 0;
+    const qty = Number(iss.quantity) || 0;
+    totalIssuedValueAll += val;
+
     if (!deptConsumptionMap[dName]) {
       deptConsumptionMap[dName] = { totalValue: 0, itemsCount: 0 };
     }
-    deptConsumptionMap[dName].totalValue += Number(iss.value) || 0;
+    deptConsumptionMap[dName].totalValue += val;
     deptConsumptionMap[dName].itemsCount += 1;
+
+    const itemKey = `${iss.itemId || iss.itemName}__${iss.unit || ''}`;
+    if (!itemConsumptionMap[itemKey]) {
+      itemConsumptionMap[itemKey] = {
+        itemName: iss.itemName || 'Unknown Item',
+        unit: iss.unit || 'Unit',
+        totalQty: 0,
+        totalValue: 0,
+        issueCount: 0,
+        depts: new Set<string>(),
+      };
+    }
+    itemConsumptionMap[itemKey].totalQty += qty;
+    itemConsumptionMap[itemKey].totalValue += val;
+    itemConsumptionMap[itemKey].issueCount += 1;
+    itemConsumptionMap[itemKey].depts.add(dName);
   });
+
+  const itemConsumptionRows = Object.values(itemConsumptionMap).sort(
+    (a, b) => b.totalValue - a.totalValue
+  );
 
   // Groupings for Vendor Purchases
   const vendorPurchaseMap: { [vendorName: string]: { totalAmount: number; billsCount: number; currentDue: number } } = {};
@@ -133,6 +169,18 @@ export const ReportsView: React.FC = () => {
       const headers = ['Department', 'Total Consumption Value', 'Issues Count'];
       const rows = Object.entries(deptConsumptionMap).map(([dept, data]) => [dept, data.totalValue, data.itemsCount]);
       exportToCsv(`dept_consumption_${activeRestaurant?.name || 'store'}`, headers, rows);
+    } else if (activeTab === 'ITEM_CONSUMPTION') {
+      const headers = ['Item Name', 'UOM', 'Total Qty Issued', 'Effective Avg Rate', 'Total Issued Value', 'Departments', 'Issues Count'];
+      const rows = itemConsumptionRows.map((row) => [
+        row.itemName,
+        row.unit,
+        Number(row.totalQty.toFixed(2)),
+        row.totalQty > 0 ? Number((row.totalValue / row.totalQty).toFixed(2)) : 0,
+        Number(row.totalValue.toFixed(2)),
+        row.depts.size,
+        row.issueCount,
+      ]);
+      exportToCsv(`item_consumption_${activeRestaurant?.name || 'store'}`, headers, rows);
     } else if (activeTab === 'PURCHASES') {
       const headers = ['Vendor Name', 'Total Purchases', 'Bills Count', 'Current Outstanding Due'];
       const rows = Object.entries(vendorPurchaseMap).map(([v, data]) => [
@@ -168,6 +216,28 @@ export const ReportsView: React.FC = () => {
           { label: 'Total Consumption', value: fmt(totalVal), accent: 'navy' },
         ],
         totalsRow: rows.length > 0 ? ['TOTAL', fmt(totalVal), totalDispatches] : undefined,
+      });
+    } else if (activeTab === 'ITEM_CONSUMPTION') {
+      const totalVal = itemConsumptionRows.reduce((sum, r) => sum + r.totalValue, 0);
+      const totalIssues = itemConsumptionRows.reduce((sum, r) => sum + r.issueCount, 0);
+      const headers = ['Item Name', 'Total Qty', 'Avg Rate', 'Total Value', 'Depts', 'Issues'];
+      const rows = itemConsumptionRows.map((r) => [
+        r.itemName,
+        `${Number(r.totalQty.toFixed(2))} ${r.unit}`,
+        fmt(r.totalQty > 0 ? r.totalValue / r.totalQty : 0),
+        fmt(r.totalValue),
+        r.depts.size,
+        r.issueCount,
+      ]);
+      exportToPdf('Item-Wise Consumption Report', activeRestaurant?.name || 'Store', headers, rows, {
+        restaurantAddress: activeRestaurant?.address,
+        timezone: activeRestaurant?.timezone,
+        summaryCards: [
+          { label: 'Items Issued', value: String(itemConsumptionRows.length), accent: 'navy' },
+          { label: 'Issue Entries', value: String(totalIssues), accent: 'orange' },
+          { label: 'Total Issued Value', value: fmt(totalVal), accent: 'navy' },
+        ],
+        totalsRow: rows.length > 0 ? ['TOTAL', '', '', fmt(totalVal), '', totalIssues] : undefined,
       });
     } else if (activeTab === 'PURCHASES') {
       const entries = Object.entries(vendorPurchaseMap);
@@ -238,16 +308,26 @@ export const ReportsView: React.FC = () => {
       </div>
 
       {/* Tabs */}
-      <div className="flex border-b border-stone-200 bg-white px-4 rounded-t-xl">
+      <div className="flex overflow-x-auto border-b border-stone-200 bg-white px-4 rounded-t-xl">
         <button
           onClick={() => setActiveTab('CONSUMPTION')}
-          className={`py-3 px-4 text-xs font-bold border-b-2 transition-colors ${
+          className={`py-3 px-4 text-xs font-bold border-b-2 transition-colors whitespace-nowrap ${
             activeTab === 'CONSUMPTION'
               ? 'border-amber-600 text-amber-900'
               : 'border-transparent text-stone-500 hover:text-stone-700'
           }`}
         >
           Department Consumption
+        </button>
+        <button
+          onClick={() => setActiveTab('ITEM_CONSUMPTION')}
+          className={`py-3 px-4 text-xs font-bold border-b-2 transition-colors whitespace-nowrap ${
+            activeTab === 'ITEM_CONSUMPTION'
+              ? 'border-amber-600 text-amber-900'
+              : 'border-transparent text-stone-500 hover:text-stone-700'
+          }`}
+        >
+          Item-Wise Consumption
         </button>
         <button
           onClick={() => setActiveTab('PURCHASES')}
@@ -302,6 +382,83 @@ export const ReportsView: React.FC = () => {
                   ))
                 )}
               </tbody>
+              {Object.keys(deptConsumptionMap).length > 0 && (
+                <tfoot className="bg-stone-50 border-t border-stone-200 text-xs font-bold text-stone-900">
+                  <tr>
+                    <td className="py-3 px-4 uppercase">Total Issued Value</td>
+                    <td className="py-3 px-4 text-right font-mono">{issues.length} issues</td>
+                    <td className="py-3 px-4 text-right font-mono text-sm text-amber-900">
+                      {currencySymbol}
+                      {totalIssuedValueAll.toFixed(2)}
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
+            </table>
+          </div>
+        )}
+
+        {activeTab === 'ITEM_CONSUMPTION' && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs text-stone-600">
+              <thead className="bg-stone-50 border-b border-stone-200 text-[11px] font-bold text-stone-700 uppercase tracking-wider">
+                <tr>
+                  <th className="py-3 px-4">Item Name</th>
+                  <th className="py-3 px-4 text-right">Total Qty Issued</th>
+                  <th className="py-3 px-4 text-right">Effective Rate</th>
+                  <th className="py-3 px-4 text-right">Departments</th>
+                  <th className="py-3 px-4 text-right">Issue Lines</th>
+                  <th className="py-3 px-4 text-right">Total Issued Value</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-stone-100">
+                {itemConsumptionRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-10 text-center text-stone-400">
+                      No item consumption records found.
+                    </td>
+                  </tr>
+                ) : (
+                  itemConsumptionRows.map((row) => {
+                    const effectiveRate = row.totalQty > 0 ? row.totalValue / row.totalQty : 0;
+                    return (
+                      <tr
+                        key={`${row.itemName}-${row.unit}`}
+                        className="hover:bg-stone-50/60 transition-colors"
+                      >
+                        <td className="py-3 px-4 font-bold text-stone-900">{row.itemName}</td>
+                        <td className="py-3 px-4 text-right font-mono text-stone-700">
+                          {Number(row.totalQty.toFixed(2))} {row.unit}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono text-stone-700">
+                          {currencySymbol}
+                          {effectiveRate.toFixed(2)}
+                        </td>
+                        <td className="py-3 px-4 text-right text-stone-600">{row.depts.size}</td>
+                        <td className="py-3 px-4 text-right text-stone-600">{row.issueCount}</td>
+                        <td className="py-3 px-4 text-right font-bold font-mono text-amber-900 text-sm">
+                          {currencySymbol}
+                          {row.totalValue.toFixed(2)}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+              {itemConsumptionRows.length > 0 && (
+                <tfoot className="bg-stone-50 border-t border-stone-200 text-xs font-bold text-stone-900">
+                  <tr>
+                    <td colSpan={4} className="py-3 px-4 uppercase">
+                      Total Issued Value ({itemConsumptionRows.length} Items)
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono">{issues.length}</td>
+                    <td className="py-3 px-4 text-right font-mono text-sm text-amber-900">
+                      {currencySymbol}
+                      {totalIssuedValueAll.toFixed(2)}
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
             </table>
           </div>
         )}

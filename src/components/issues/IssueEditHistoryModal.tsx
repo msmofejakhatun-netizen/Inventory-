@@ -66,11 +66,12 @@ export const IssueEditHistoryModal: React.FC<IssueEditHistoryModalProps> = ({
               {(session.originalSnapshot.items || []).map((it, idx) => (
                 <div
                   key={`${it.itemId}-${idx}`}
-                  className="flex items-center justify-between bg-white border border-stone-200 rounded-lg px-2.5 py-1.5 text-[11px]"
+                  className="flex items-center justify-between gap-2 bg-white border border-stone-200 rounded-lg px-2.5 py-1.5 text-[11px]"
                 >
                   <span className="font-semibold text-stone-800 truncate">{it.itemName}</span>
-                  <span className="font-mono font-bold text-[#0D2149] shrink-0">
-                    {formatQty(it.quantity)} {it.unit} ({currencySymbol}
+                  <span className="font-mono font-bold text-[#0D2149] shrink-0 text-right">
+                    {formatQty(it.quantity)} {it.unit} @ {currencySymbol}
+                    {Number(it.rate || 0).toFixed(2)} ({currencySymbol}
                     {Number(it.value || 0).toFixed(2)})
                   </span>
                 </div>
@@ -97,6 +98,20 @@ export const IssueEditHistoryModal: React.FC<IssueEditHistoryModalProps> = ({
               const deptChanged = rec.originalDepartmentId !== rec.updatedDepartmentId;
               const dateChanged = rec.originalIssueDate !== rec.updatedIssueDate;
               const notesChanged = (rec.originalNotes || '') !== (rec.updatedNotes || '');
+              const isPriceOnly =
+                rec.correctionType === 'PRICE_ONLY' ||
+                (!rec.stockAdjusted &&
+                  Array.isArray(rec.itemDeltas) &&
+                  rec.itemDeltas.some(
+                    (d) =>
+                      Math.abs((Number(d.updatedRate) || 0) - (Number(d.originalRate) || 0)) > 0.0001
+                  ));
+              const hasAnyRateChange =
+                Array.isArray(rec.itemDeltas) &&
+                rec.itemDeltas.some(
+                  (d) =>
+                    Math.abs((Number(d.updatedRate) || 0) - (Number(d.originalRate) || 0)) > 0.0001
+                );
 
               return (
                 <div
@@ -110,6 +125,11 @@ export const IssueEditHistoryModal: React.FC<IssueEditHistoryModalProps> = ({
                       <span className="px-2 py-0.5 rounded bg-[#0D2149] text-white font-mono font-bold text-[10px]">
                         Edit #{revisionNum}
                       </span>
+                      {isPriceOnly && (
+                        <Badge variant="warning" size="sm">
+                          Price Only — No Stock Change
+                        </Badge>
+                      )}
                       <span className="inline-flex items-center gap-1 font-bold text-stone-900">
                         <User className="w-3.5 h-3.5 text-[#FF5A1F]" />
                         {rec.editedByName}
@@ -180,60 +200,131 @@ export const IssueEditHistoryModal: React.FC<IssueEditHistoryModalProps> = ({
                     {/* Item-Level Changes */}
                     {Array.isArray(rec.itemDeltas) && rec.itemDeltas.length > 0 && (
                       <div className="rounded-lg border border-stone-200 overflow-hidden">
-                        <table className="w-full text-left border-collapse text-[11px]">
-                          <thead className="bg-stone-50 border-b border-stone-200 text-[10px] font-bold uppercase text-stone-500">
-                            <tr>
-                              <th className="py-1.5 px-2.5">Original Item &amp; Qty</th>
-                              <th className="py-1.5 px-2.5">Updated Item &amp; Qty</th>
-                              <th className="py-1.5 px-2.5 text-right">Qty Change</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-stone-100">
-                            {rec.itemDeltas.map((delta, dIdx) => {
-                              const changed =
-                                delta.itemChanged ||
-                                Math.abs(delta.updatedQuantity - delta.originalQuantity) > 0.0001;
-                              return (
-                                <tr key={dIdx} className={changed ? 'bg-[#FF5A1F]/[0.03]' : ''}>
-                                  <td className="py-1.5 px-2.5 text-stone-600">
-                                    <span className="font-semibold text-stone-800">
-                                      {delta.originalItemName}
-                                    </span>{' '}
-                                    <span className="font-mono">
-                                      ({formatQty(delta.originalQuantity)} {delta.originalUnit})
-                                    </span>
-                                  </td>
-                                  <td className="py-1.5 px-2.5 text-stone-900">
-                                    <span className="font-bold">{delta.updatedItemName}</span>{' '}
-                                    <span className="font-mono font-bold">
-                                      ({formatQty(delta.updatedQuantity)} {delta.updatedUnit})
-                                    </span>
-                                  </td>
-                                  <td className="py-1.5 px-2.5 text-right font-mono font-bold">
-                                    {delta.itemChanged ? (
-                                      <Badge variant="warning" size="sm">
-                                        Swapped
-                                      </Badge>
-                                    ) : delta.quantityDelta === 0 ? (
-                                      <span className="text-stone-400">Unchanged</span>
-                                    ) : (
-                                      <span
-                                        className={
-                                          delta.quantityDelta < 0
-                                            ? 'text-emerald-700'
-                                            : 'text-amber-700'
-                                        }
-                                      >
-                                        {delta.quantityDelta > 0 ? '+' : ''}
-                                        {formatQty(delta.quantityDelta)} {delta.updatedUnit}
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse text-[11px]">
+                            <thead className="bg-stone-50 border-b border-stone-200 text-[10px] font-bold uppercase text-stone-500">
+                              <tr>
+                                <th className="py-1.5 px-2.5">Original Item &amp; Qty</th>
+                                <th className="py-1.5 px-2.5">Updated Item &amp; Qty</th>
+                                {hasAnyRateChange && (
+                                  <th className="py-1.5 px-2.5 text-right">Old → New Price</th>
+                                )}
+                                <th className="py-1.5 px-2.5 text-right">
+                                  {isPriceOnly ? 'Amount Change' : 'Qty Change'}
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-stone-100">
+                              {rec.itemDeltas.map((delta, dIdx) => {
+                                const rateDiff = Number(
+                                  ((Number(delta.updatedRate) || 0) - (Number(delta.originalRate) || 0)).toFixed(2)
+                                );
+                                const valueDiff = Number(
+                                  ((Number(delta.updatedValue) || 0) - (Number(delta.originalValue) || 0)).toFixed(2)
+                                );
+                                const changed =
+                                  delta.itemChanged ||
+                                  Math.abs(delta.updatedQuantity - delta.originalQuantity) > 0.0001 ||
+                                  Math.abs(rateDiff) > 0.0001;
+                                return (
+                                  <tr key={dIdx} className={changed ? 'bg-[#FF5A1F]/[0.03]' : ''}>
+                                    <td className="py-1.5 px-2.5 text-stone-600">
+                                      <span className="font-semibold text-stone-800">
+                                        {delta.originalItemName}
+                                      </span>{' '}
+                                      <span className="font-mono">
+                                        ({formatQty(delta.originalQuantity)} {delta.originalUnit})
                                       </span>
+                                    </td>
+                                    <td className="py-1.5 px-2.5 text-stone-900">
+                                      <span className="font-bold">{delta.updatedItemName}</span>{' '}
+                                      <span className="font-mono font-bold">
+                                        ({formatQty(delta.updatedQuantity)} {delta.updatedUnit})
+                                      </span>
+                                    </td>
+                                    {hasAnyRateChange && (
+                                      <td className="py-1.5 px-2.5 text-right font-mono whitespace-nowrap">
+                                        {Math.abs(rateDiff) > 0.0001 ? (
+                                          <span>
+                                            <span className="text-stone-500 line-through">
+                                              {currencySymbol}
+                                              {Number(delta.originalRate || 0).toFixed(2)}
+                                            </span>{' '}
+                                            <ArrowRight className="w-3 h-3 inline text-[#FF5A1F]" />{' '}
+                                            <span className="font-bold text-[#0D2149]">
+                                              {currencySymbol}
+                                              {Number(delta.updatedRate || 0).toFixed(2)}
+                                            </span>
+                                          </span>
+                                        ) : (
+                                          <span className="text-stone-400">
+                                            {currencySymbol}
+                                            {Number(delta.updatedRate || 0).toFixed(2)}
+                                          </span>
+                                        )}
+                                      </td>
                                     )}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
+                                    <td className="py-1.5 px-2.5 text-right font-mono font-bold whitespace-nowrap">
+                                      {isPriceOnly ? (
+                                        Math.abs(valueDiff) < 0.0001 ? (
+                                          <span className="text-stone-400">Unchanged</span>
+                                        ) : (
+                                          <span
+                                            className={
+                                              valueDiff > 0 ? 'text-amber-700' : 'text-emerald-700'
+                                            }
+                                          >
+                                            {valueDiff > 0 ? '+' : '-'}
+                                            {currencySymbol}
+                                            {Math.abs(valueDiff).toFixed(2)}
+                                          </span>
+                                        )
+                                      ) : delta.itemChanged ? (
+                                        <Badge variant="warning" size="sm">
+                                          Swapped
+                                        </Badge>
+                                      ) : delta.quantityDelta === 0 ? (
+                                        <span className="text-stone-400">Unchanged</span>
+                                      ) : (
+                                        <span
+                                          className={
+                                            delta.quantityDelta < 0
+                                              ? 'text-emerald-700'
+                                              : 'text-amber-700'
+                                          }
+                                        >
+                                          {delta.quantityDelta > 0 ? '+' : ''}
+                                          {formatQty(delta.quantityDelta)} {delta.updatedUnit}
+                                        </span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                        {Math.abs(
+                          (Number(rec.updatedTotalValue) || 0) -
+                            (Number(rec.originalTotalValue) || 0)
+                        ) > 0.0001 && (
+                          <div className="bg-stone-50 border-t border-stone-200 px-2.5 py-1.5 flex items-center justify-between text-[11px] font-mono">
+                            <span className="text-stone-500 font-sans font-semibold">
+                              Total Issued Value
+                            </span>
+                            <span>
+                              <span className="text-stone-500 line-through">
+                                {currencySymbol}
+                                {Number(rec.originalTotalValue || 0).toFixed(2)}
+                              </span>{' '}
+                              <ArrowRight className="w-3 h-3 inline text-[#FF5A1F]" />{' '}
+                              <span className="font-extrabold text-[#0D2149]">
+                                {currencySymbol}
+                                {Number(rec.updatedTotalValue || 0).toFixed(2)}
+                              </span>
+                            </span>
+                          </div>
+                        )}
                       </div>
                     )}
 

@@ -38,8 +38,11 @@ import {
 import {
   buildDeterministicIssueCorrectionId,
   computeIssueEditPlan,
+  computeIssuePriceEditPlan,
   type IssueEditLineInput,
   type IssueEditPlanResult,
+  type IssuePriceEditLineInput,
+  type IssuePriceEditPlanResult,
 } from '../utils/issueCorrection';
 import { findDuplicatePurchaseBill } from '../utils/invoiceScannerUtils';
 import {
@@ -2159,6 +2162,377 @@ export async function editDepartmentIssueTransaction(
     };
   } catch (err) {
     if (err instanceof IssueEditValidationError) {
+      throw err;
+    }
+    handleFirestoreError(
+      err,
+      OperationType.WRITE,
+      `restaurants/${restaurantId}/issueCorrections/${correctionId}`
+    );
+  }
+}
+
+export interface EditDepartmentIssuePriceInput {
+  sessionId: string;
+  isLegacy: boolean;
+  legacyIssueId?: string;
+  editedPrices: IssuePriceEditLineInput[];
+  correctionReason: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole;
+  hasManageInventoryPermission: boolean;
+  timezone?: string;
+  idempotencyKey: string;
+  confirmedPriceChange: boolean;
+}
+
+export interface EditDepartmentIssuePriceResult {
+  idempotentReplay: boolean;
+  correction: import('../types').IssueCorrectionRecord;
+  plan?: IssuePriceEditPlanResult;
+}
+
+/**
+ * Atomically edits prices/rates on an already-issued Department record
+ * (both modern `issueSessions` and legacy `issues` records) inside a single Firestore transaction:
+ * - Strictly price-only: NEVER modifies `items`, `currentStock`, `currentItemRate`, `averageStockRate`, or `lastPurchaseRate`
+ * - Strictly NEVER creates any `stockTransactions` entry or duplicate `issues`/`issueSessions` doc
+ * - Preserves original baseline rates (`originalSnapshot` on sessions + `originalRate`/`originalValue` on lines & legacy issues)
+ * - Updates linked `issues` records in the same transaction so department-wise & item-wise reports update immediately
+ * - Writes an immutable `issueCorrections` record (`correctionType: 'PRICE_ONLY'`, `stockAdjusted: false`) and `auditLogs` entry
+ */
+export async function editDepartmentIssuePriceTransaction(
+  restaurantId: string,
+  input: EditDepartmentIssuePriceInput
+): Promise<EditDepartmentIssuePriceResult> {
+  if (!restaurantId) {
+    throw new Error('Restaurant ID is required.');
+  }
+  if (!input.sessionId) {
+    throw new Error('Issue session ID is required.');
+  }
+  if (!input.actorUid || !input.actorName?.trim()) {
+    throw new Error('Authenticated user identity is required to edit issued item prices.');
+  }
+  if (!input.idempotencyKey || input.idempotencyKey.trim().length < 6) {
+    throw new Error('Valid idempotency key is required.');
+  }
+  if (!input.confirmedPriceChange) {
+    throw new Error('Please confirm the price change before saving.');
+  }
+
+  class IssuePriceEditValidationError extends Error {
+    constructor(message: string) {
+      super(message);
+      this.name = 'IssuePriceEditValidationError';
+    }
+  }
+
+  const timezone = resolveSafeTimeZone(input.timezone);
+  const nowIso = new Date().toISOString();
+  const isLegacy = Boolean(input.isLegacy || input.sessionId.startsWith('legacy_'));
+  const resolvedLegacyId = isLegacy
+    ? input.legacyIssueId || input.sessionId.replace(/^legacy_/, '')
+    : undefined;
+
+  const correctionId = buildDeterministicIssueCorrectionId(
+    input.sessionId,
+    input.idempotencyKey.trim()
+  );
+  const correctionRef = getTenantDoc(restaurantId, 'issueCorrections', correctionId);
+
+  let savedCorrection: import('../types').IssueCorrectionRecord | null = null;
+  let wasReplay = false;
+  let computedPlan: IssuePriceEditPlanResult | undefined;
+
+  try {
+    await runTransaction(db, async (transaction) => {
+      // =====================================================================
+      // PHASE 1: ALL READS FIRST (NO `items` reads/writes at all!)
+      // =====================================================================
+      const existingCorrSnap = await transaction.get(correctionRef);
+      if (existingCorrSnap.exists()) {
+        savedCorrection = {
+          ...(existingCorrSnap.data() as import('../types').IssueCorrectionRecord),
+          id: existingCorrSnap.id,
+        };
+        wasReplay = true;
+        return;
+      }
+
+      let liveSession: import('../types').IssueSession;
+      let sessionRef: ReturnType<typeof getTenantDoc> | null = null;
+      let legacyIssueRef: ReturnType<typeof getTenantDoc> | null = null;
+      let legacyIssueDoc: Issue | null = null;
+
+      if (isLegacy) {
+        if (!resolvedLegacyId) {
+          throw new IssuePriceEditValidationError('Legacy issue document ID is missing.');
+        }
+        legacyIssueRef = getTenantDoc(restaurantId, 'issues', resolvedLegacyId);
+        const legSnap = await transaction.get(legacyIssueRef);
+        if (!legSnap.exists()) {
+          throw new IssuePriceEditValidationError('Original issued record was not found.');
+        }
+        legacyIssueDoc = { ...(legSnap.data() as Issue), id: legSnap.id };
+        if (legacyIssueDoc.restaurantId !== restaurantId) {
+          throw new IssuePriceEditValidationError(
+            'You do not have permission to edit another restaurant’s issue record.'
+          );
+        }
+        const resolvedDate =
+          legacyIssueDoc.issueDate && /^\d{4}-\d{2}-\d{2}$/.test(legacyIssueDoc.issueDate)
+            ? legacyIssueDoc.issueDate
+            : getLocalDateKey(legacyIssueDoc.createdAt, timezone);
+        liveSession = {
+          id: input.sessionId,
+          issueNumber:
+            legacyIssueDoc.issueNumber || `LEGACY-${legacyIssueDoc.id.slice(-5).toUpperCase()}`,
+          issueDate: resolvedDate,
+          issueTime: getLocalTimeString(legacyIssueDoc.createdAt, timezone),
+          timezone,
+          isBackdated: legacyIssueDoc.isBackdated,
+          restaurantId: legacyIssueDoc.restaurantId,
+          departmentId: legacyIssueDoc.departmentId,
+          departmentName: legacyIssueDoc.departmentName,
+          shift: legacyIssueDoc.shift || 'GENERAL',
+          issuedByUid: legacyIssueDoc.issuedByUid,
+          issuedByName: legacyIssueDoc.issuedByName,
+          receivedByUid: null,
+          receivedByName: legacyIssueDoc.staffName || 'Staff',
+          notes: legacyIssueDoc.notes || '',
+          items: [
+            {
+              itemId: legacyIssueDoc.itemId,
+              itemName: legacyIssueDoc.itemName,
+              quantity: Number(legacyIssueDoc.quantity) || 0,
+              unit: legacyIssueDoc.unit || 'Unit',
+              rate: Number(legacyIssueDoc.rate) || 0,
+              value: Number(legacyIssueDoc.value) || 0,
+              ...(typeof legacyIssueDoc.originalRate === 'number'
+                ? { originalRate: legacyIssueDoc.originalRate }
+                : {}),
+              ...(typeof legacyIssueDoc.originalValue === 'number'
+                ? { originalValue: legacyIssueDoc.originalValue }
+                : {}),
+              issueRecordId: legacyIssueDoc.id,
+            },
+          ],
+          totalItems: 1,
+          totalValue: Number(legacyIssueDoc.value) || 0,
+          managerSignature: { status: 'PENDING' },
+          receiverSignature: { status: 'PENDING' },
+          editCount: legacyIssueDoc.editCount || 0,
+          isLegacy: true,
+          createdAt: legacyIssueDoc.createdAt,
+        };
+      } else {
+        sessionRef = getTenantDoc(restaurantId, 'issueSessions', input.sessionId);
+        const sessSnap = await transaction.get(sessionRef);
+        if (!sessSnap.exists()) {
+          throw new IssuePriceEditValidationError('Issue session not found.');
+        }
+        liveSession = {
+          ...(sessSnap.data() as import('../types').IssueSession),
+          id: sessSnap.id,
+        };
+        if (liveSession.restaurantId !== restaurantId) {
+          throw new IssuePriceEditValidationError(
+            'You do not have permission to edit another restaurant’s issue record.'
+          );
+        }
+      }
+
+      // Read linked item-level `issues` docs for modern sessions so reports update atomically
+      const linkedIssueDocs = new Map<
+        string,
+        { ref: ReturnType<typeof getTenantDoc>; data: Issue }
+      >();
+      if (!isLegacy) {
+        for (const origItem of liveSession.items || []) {
+          if (origItem.issueRecordId) {
+            const ref = getTenantDoc(restaurantId, 'issues', origItem.issueRecordId);
+            const snap = await transaction.get(ref);
+            if (snap.exists()) {
+              linkedIssueDocs.set(origItem.issueRecordId, {
+                ref,
+                data: { ...(snap.data() as Issue), id: snap.id },
+              });
+            }
+          }
+        }
+      }
+
+      // =====================================================================
+      // PHASE 2: STRICT IN-TRANSACTION COMPUTATION & VALIDATION
+      // =====================================================================
+      const plan = computeIssuePriceEditPlan({
+        session: liveSession,
+        editedPrices: input.editedPrices,
+        correctionReason: input.correctionReason,
+        actorRole: input.actorRole,
+        hasManageInventoryPermission: input.hasManageInventoryPermission,
+      });
+
+      if (!plan.valid) {
+        throw new IssuePriceEditValidationError(
+          plan.errors[0] || 'Issued price edit validation failed.'
+        );
+      }
+
+      computedPlan = plan;
+
+      // =====================================================================
+      // PHASE 3: ATOMIC PRICE-ONLY WRITES (ZERO stock / ledger writes!)
+      // =====================================================================
+      const nextEditCount = Number(liveSession.editCount || 0) + 1;
+
+      if (isLegacy && legacyIssueRef && legacyIssueDoc) {
+        const updatedLine = plan.updatedItems[0];
+        const rowMeta = plan.priceChangeRows[0];
+        const legacyUpdate: Record<string, unknown> = {
+          rate: updatedLine.rate,
+          value: updatedLine.value,
+          editCount: nextEditCount,
+          lastEditedAt: nowIso,
+          lastEditedByUid: input.actorUid,
+          lastEditedByName: input.actorName.trim(),
+          lastEditReason: plan.correctionReason,
+          updatedAt: nowIso,
+        };
+        if (typeof legacyIssueDoc.originalRate !== 'number') {
+          legacyUpdate.originalRate = rowMeta.originalBaselineRate;
+          legacyUpdate.originalValue = rowMeta.originalBaselineValue;
+        }
+        transaction.update(legacyIssueRef, legacyUpdate);
+      } else if (sessionRef) {
+        // Update linked item-level `issues` docs so dept/item consumption reports stay 100% live
+        for (let idx = 0; idx < plan.updatedItems.length; idx += 1) {
+          const updatedLine = plan.updatedItems[idx];
+          const rowMeta = plan.priceChangeRows[idx];
+          if (
+            rowMeta.changed &&
+            updatedLine.issueRecordId &&
+            linkedIssueDocs.has(updatedLine.issueRecordId)
+          ) {
+            const linked = linkedIssueDocs.get(updatedLine.issueRecordId)!;
+            const linkedUpdate: Record<string, unknown> = {
+              rate: updatedLine.rate,
+              value: updatedLine.value,
+              editCount: nextEditCount,
+              lastEditedAt: nowIso,
+              lastEditedByUid: input.actorUid,
+              lastEditedByName: input.actorName.trim(),
+              lastEditReason: plan.correctionReason,
+              updatedAt: nowIso,
+            };
+            if (typeof linked.data.originalRate !== 'number') {
+              linkedUpdate.originalRate = rowMeta.originalBaselineRate;
+              linkedUpdate.originalValue = rowMeta.originalBaselineValue;
+            }
+            transaction.update(linked.ref, linkedUpdate);
+          }
+        }
+
+        const sessionUpdatePayload: Record<string, unknown> = {
+          items: plan.updatedItems,
+          totalValue: plan.updatedTotalValue,
+          editCount: nextEditCount,
+          lastEditedAt: nowIso,
+          lastEditedByUid: input.actorUid,
+          lastEditedByName: input.actorName.trim(),
+          lastEditReason: plan.correctionReason,
+          updatedAt: nowIso,
+        };
+
+        // Preserve immutable original baseline snapshot on the very first edit
+        if (!liveSession.originalSnapshot) {
+          sessionUpdatePayload.originalSnapshot = {
+            issueDate: liveSession.issueDate,
+            departmentId: liveSession.departmentId,
+            departmentName: liveSession.departmentName,
+            notes: liveSession.notes || '',
+            items: liveSession.items,
+            totalValue: plan.previousTotalValue,
+            capturedAt: nowIso,
+          };
+        }
+
+        transaction.update(sessionRef, sessionUpdatePayload);
+      }
+
+      const correctionRecord: import('../types').IssueCorrectionRecord = {
+        id: correctionId,
+        restaurantId,
+        issueSessionId: liveSession.id,
+        issueNumber: liveSession.issueNumber,
+        isLegacyIssue: isLegacy,
+        ...(resolvedLegacyId ? { legacyIssueId: resolvedLegacyId } : {}),
+        correctionType: 'PRICE_ONLY',
+        originalDepartmentId: liveSession.departmentId,
+        originalDepartmentName: liveSession.departmentName,
+        updatedDepartmentId: liveSession.departmentId,
+        updatedDepartmentName: liveSession.departmentName,
+        originalIssueDate: liveSession.issueDate,
+        updatedIssueDate: liveSession.issueDate,
+        originalNotes: liveSession.notes || '',
+        updatedNotes: liveSession.notes || '',
+        originalItems: liveSession.items,
+        updatedItems: plan.updatedItems,
+        originalTotalValue: plan.previousTotalValue,
+        updatedTotalValue: plan.updatedTotalValue,
+        itemDeltas: plan.itemDeltas,
+        stockAdjustments: [],
+        stockAdjusted: false,
+        stockTransactionIds: [],
+        hadHistoricalOrSignedWarning: plan.warnings.length > 0,
+        warningReasons: plan.warnings,
+        correctionReason: plan.correctionReason,
+        editedByUid: input.actorUid,
+        editedByName: input.actorName.trim(),
+        editedByRole: input.actorRole,
+        idempotencyKey: input.idempotencyKey.trim(),
+        createdAt: nowIso,
+      };
+      transaction.set(correctionRef, correctionRecord);
+      savedCorrection = correctionRecord;
+
+      const changedSummary = plan.priceChangeRows
+        .filter((r) => r.changed)
+        .map(
+          (r) =>
+            `${r.itemName}: ${r.previousRate.toFixed(2)} -> ${r.updatedRate.toFixed(2)} /${r.unit} (Qty ${r.quantity}, Value ${r.previousValue.toFixed(2)} -> ${r.updatedValue.toFixed(2)})`
+        )
+        .join('; ');
+
+      const auditRef = doc(getTenantCol(restaurantId, 'auditLogs'));
+      const audit: AuditLog = {
+        id: auditRef.id,
+        actorUid: input.actorUid,
+        actorName: input.actorName.trim(),
+        actorRole: input.actorRole,
+        action: 'ISSUE_PRICE_UPDATED',
+        entity: 'IssueCorrection',
+        entityId: correctionId,
+        details: `Updated issued item prices on Issue #${liveSession.issueNumber} (${liveSession.departmentName}, ${liveSession.issueDate}). No stock quantity or ledger change. Changes: ${changedSummary}. Total: ${plan.previousTotalValue.toFixed(2)} -> ${plan.updatedTotalValue.toFixed(2)}. Reason: ${plan.correctionReason}`,
+        restaurantId,
+        createdAt: nowIso,
+      };
+      transaction.set(auditRef, audit);
+    });
+
+    if (!savedCorrection) {
+      throw new Error('Failed to persist issued price correction.');
+    }
+
+    return {
+      idempotentReplay: wasReplay,
+      correction: savedCorrection,
+      plan: computedPlan,
+    };
+  } catch (err) {
+    if (err instanceof IssuePriceEditValidationError) {
       throw err;
     }
     handleFirestoreError(

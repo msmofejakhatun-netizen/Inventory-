@@ -559,6 +559,8 @@ export interface Issue {
   quantity: number;
   rate: number;
   value: number;
+  originalRate?: number;
+  originalValue?: number;
   staffUid: string;
   staffName: string;
   issuedByUid: string;
@@ -591,6 +593,8 @@ export interface IssueSessionItem {
   unit: string;
   rate: number;
   value: number;
+  originalRate?: number;
+  originalValue?: number;
   issueRecordId?: string;
   scannedBarcode?: string;
   barcodeFormat?: BarcodeFormat;
@@ -681,6 +685,7 @@ export interface IssueCorrectionRecord {
   issueNumber: string;
   isLegacyIssue: boolean;
   legacyIssueId?: string;
+  correctionType?: 'QUANTITY_OR_DETAILS' | 'PRICE_ONLY';
   originalDepartmentId: string;
   originalDepartmentName: string;
   updatedDepartmentId: string;

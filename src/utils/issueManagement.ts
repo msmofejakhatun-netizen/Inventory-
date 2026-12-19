@@ -702,6 +702,8 @@ export function combineIssueSessionsWithLegacyRecords(
             unit: iss.unit || 'Unit',
             rate: Number(iss.rate) || 0,
             value: Number(iss.value) || 0,
+            ...(typeof iss.originalRate === 'number' ? { originalRate: iss.originalRate } : {}),
+            ...(typeof iss.originalValue === 'number' ? { originalValue: iss.originalValue } : {}),
             issueRecordId: iss.id,
           },
         ],
@@ -709,6 +711,35 @@ export function combineIssueSessionsWithLegacyRecords(
         totalValue: Number(iss.value) || 0,
         managerSignature: { status: 'PENDING' },
         receiverSignature: { status: 'PENDING' },
+        ...(typeof iss.originalRate === 'number'
+          ? {
+              originalSnapshot: {
+                issueDate: resolvedIssueDate,
+                departmentId: iss.departmentId,
+                departmentName: iss.departmentName || 'Kitchen',
+                notes: iss.notes || '',
+                items: [
+                  {
+                    itemId: iss.itemId,
+                    itemName: iss.itemName,
+                    quantity: Number(iss.quantity) || 0,
+                    unit: iss.unit || 'Unit',
+                    rate: iss.originalRate,
+                    value:
+                      typeof iss.originalValue === 'number'
+                        ? iss.originalValue
+                        : Number(((Number(iss.quantity) || 0) * iss.originalRate).toFixed(2)),
+                    issueRecordId: iss.id,
+                  },
+                ],
+                totalValue:
+                  typeof iss.originalValue === 'number'
+                    ? iss.originalValue
+                    : Number(((Number(iss.quantity) || 0) * iss.originalRate).toFixed(2)),
+                capturedAt: iss.lastEditedAt || iss.updatedAt || iss.createdAt,
+              },
+            }
+          : {}),
         ...(iss.notes ? { notes: iss.notes } : {}),
         ...(typeof iss.editCount === 'number' ? { editCount: iss.editCount } : {}),
         ...(iss.lastEditedAt ? { lastEditedAt: iss.lastEditedAt } : {}),

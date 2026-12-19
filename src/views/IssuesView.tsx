@@ -10,6 +10,7 @@ import {
   Eye,
   FileDown,
   History,
+  IndianRupee,
   PenTool,
   Plus,
   RotateCcw,
@@ -49,10 +50,15 @@ import { primeCameraStreamFromUserGesture } from '../utils/cameraScannerUtils';
 import { unlockScannerAudio } from '../utils/scannerSound';
 import { IssueSessionDetailModal } from '../components/issues/IssueSessionDetailModal';
 import { EditIssueSessionModal } from '../components/issues/EditIssueSessionModal';
+import { EditIssuePriceModal } from '../components/issues/EditIssuePriceModal';
 import { IssueEditHistoryModal } from '../components/issues/IssueEditHistoryModal';
 import { SignaturePadModal } from '../components/issues/SignaturePadModal';
 import { ScanHistoryModal } from '../components/barcode/ScanHistoryModal';
-import { canUserEditDepartmentIssue } from '../utils/issueCorrection';
+import {
+  canUserEditDepartmentIssue,
+  canUserEditIssuedPrice,
+  hasSessionPriceChanges,
+} from '../utils/issueCorrection';
 import {
   IssueDateFilterPreset,
   canUserSignManagerSignature,
@@ -97,6 +103,11 @@ export const IssuesView: React.FC = () => {
     role: activeRole,
     hasIssueStockPermission: canCreateIssueSession,
   });
+  const canManageInventory = hasPermission('manage_inventory');
+  const canEditIssuedPrices = canUserEditIssuedPrice({
+    role: activeRole,
+    hasManageInventoryPermission: canManageInventory,
+  });
   const canSignReceiverPermission = hasPermission('sign_issue_receipt');
   const isDeptScoped = activeRole === 'DEPARTMENT_STAFF' && Boolean(activeDepartmentId);
 
@@ -126,6 +137,7 @@ export const IssuesView: React.FC = () => {
   const [clearingDraft, setClearingDraft] = useState(false);
   const [viewingSessionId, setViewingSessionId] = useState<string | null>(null);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [priceEditingSessionId, setPriceEditingSessionId] = useState<string | null>(null);
   const [historySessionId, setHistorySessionId] = useState<string | null>(null);
   const [signingTarget, setSigningTarget] = useState<{
     session: IssueSession;
@@ -145,6 +157,7 @@ export const IssuesView: React.FC = () => {
     setCustomEndDate(today);
     setViewingSessionId(null);
     setEditingSessionId(null);
+    setPriceEditingSessionId(null);
     setHistorySessionId(null);
     setSigningTarget(null);
     setFeedbackNotice(null);
@@ -326,6 +339,13 @@ export const IssuesView: React.FC = () => {
   const liveEditingSession = useMemo(
     () => (editingSessionId ? allSessions.find((s) => s.id === editingSessionId) || null : null),
     [editingSessionId, allSessions]
+  );
+  const livePriceEditingSession = useMemo(
+    () =>
+      priceEditingSessionId
+        ? allSessions.find((s) => s.id === priceEditingSessionId) || null
+        : null,
+    [priceEditingSessionId, allSessions]
   );
   const liveHistorySession = useMemo(
     () => (historySessionId ? allSessions.find((s) => s.id === historySessionId) || null : null),
@@ -982,6 +1002,7 @@ export const IssuesView: React.FC = () => {
                       Number(session.editCount || 0),
                       sessionCorrections.length
                     );
+                    const priceEdited = hasSessionPriceChanges(session, sessionCorrections);
                     const previewItems = (session.items || [])
                       .slice(0, 2)
                       .map((it) => `${it.itemName} (${formatQty(it.quantity)} ${it.unit})`)
@@ -1011,6 +1032,11 @@ export const IssuesView: React.FC = () => {
                             {editCount > 0 && (
                               <span className="px-1.5 py-0.2 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[9px] font-bold">
                                 Edited ({editCount})
+                              </span>
+                            )}
+                            {priceEdited && (
+                              <span className="px-1.5 py-0.2 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[9px] font-bold">
+                                Price Edited
                               </span>
                             )}
                           </div>
@@ -1117,6 +1143,18 @@ export const IssuesView: React.FC = () => {
 
                         <td className="py-3.5 px-4 text-right whitespace-nowrap">
                           <div className="inline-flex items-center justify-end gap-1.5">
+                            {canEditIssuedPrices && (
+                              <button
+                                id={`edit-price-session-btn-${session.id}`}
+                                type="button"
+                                onClick={() => setPriceEditingSessionId(session.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-500 text-amber-900 hover:text-white text-[11px] font-bold transition-colors"
+                                title="Edit issued item price without changing quantity or stock"
+                              >
+                                <IndianRupee className="w-3.5 h-3.5" />
+                                <span>Edit Price</span>
+                              </button>
+                            )}
                             {canEditIssueRecords && (
                               <button
                                 id={`edit-issue-session-btn-${session.id}`}
@@ -1173,6 +1211,7 @@ export const IssuesView: React.FC = () => {
                 Number(session.editCount || 0),
                 sessionCorrections.length
               );
+              const priceEdited = hasSessionPriceChanges(session, sessionCorrections);
 
               return (
                 <div
@@ -1209,6 +1248,11 @@ export const IssuesView: React.FC = () => {
                         {editCount > 0 && (
                           <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">
                             Edited ({editCount})
+                          </span>
+                        )}
+                        {priceEdited && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-bold">
+                            Price Edited
                           </span>
                         )}
                       </div>
@@ -1317,6 +1361,16 @@ export const IssuesView: React.FC = () => {
                         <span>Sign Received</span>
                       </button>
                     )}
+                    {canEditIssuedPrices && (
+                      <button
+                        type="button"
+                        onClick={() => setPriceEditingSessionId(session.id)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-xs font-bold"
+                      >
+                        <IndianRupee className="w-3.5 h-3.5" />
+                        <span>Edit Price</span>
+                      </button>
+                    )}
                     {canEditIssueRecords && (
                       <button
                         type="button"
@@ -1381,6 +1435,7 @@ export const IssuesView: React.FC = () => {
         currentUserUid={user?.uid || null}
         currentUserRole={activeRole}
         canEdit={canEditIssueRecords}
+        canEditPrice={canEditIssuedPrices}
         correctionCount={
           liveViewingSession ? (correctionsBySessionId.get(liveViewingSession.id) || []).length : 0
         }
@@ -1389,6 +1444,10 @@ export const IssuesView: React.FC = () => {
         onRequestEdit={(session) => {
           setViewingSessionId(null);
           setEditingSessionId(session.id);
+        }}
+        onRequestEditPrice={(session) => {
+          setViewingSessionId(null);
+          setPriceEditingSessionId(session.id);
         }}
         onRequestHistory={(session) => {
           setViewingSessionId(null);
@@ -1417,6 +1476,32 @@ export const IssuesView: React.FC = () => {
             idempotentReplay
               ? `Issue #${issueNumber} correction was already applied (duplicate stock adjustment prevented).`
               : `Issue #${issueNumber} updated & audit logged. ${stockSummary}`
+          );
+        }}
+      />
+
+      {/* Price-Only Issued Item Correction Modal */}
+      <EditIssuePriceModal
+        session={livePriceEditingSession}
+        restaurantId={activeRestaurantId}
+        currencySymbol={currencySymbol}
+        timezone={restaurantTimeZone}
+        actorUid={user?.uid || ''}
+        actorName={userProfile?.name || user?.displayName || user?.email || 'Authorized User'}
+        actorRole={activeRole}
+        hasManageInventoryPermission={canManageInventory}
+        onClose={() => setPriceEditingSessionId(null)}
+        onSaved={({ issueNumber, previousTotal, updatedTotal, changedCount, idempotentReplay }) => {
+          setPriceEditingSessionId(null);
+          showNotice(
+            'success',
+            idempotentReplay
+              ? `Issue #${issueNumber} price correction was already applied (duplicate entry prevented).`
+              : `Issue #${issueNumber} prices updated (${changedCount} ${
+                  changedCount === 1 ? 'item' : 'items'
+                }): ${currencySymbol}${previousTotal.toFixed(2)} → ${currencySymbol}${updatedTotal.toFixed(
+                  2
+                )}. Stock quantities unchanged.`
           );
         }}
       />
