@@ -124,8 +124,18 @@ function round2(n: number): number {
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
+function parseNumericSafe(val: unknown): number {
+  if (typeof val === 'number') return val;
+  if (typeof val === 'string') {
+    const cleaned = val.replace(/[₹$,\s]/g, '').trim();
+    if (!cleaned) return NaN;
+    return Number(cleaned);
+  }
+  return Number(val);
+}
+
 function clampNonNeg(val: unknown, fallback = 0): number {
-  const num = Number(val);
+  const num = parseNumericSafe(val);
   if (!Number.isFinite(num) || num < 0) return fallback;
   return num;
 }
@@ -221,7 +231,9 @@ function sanitizeInvoiceText(raw: unknown, maxLen = 180): string {
  * coherent `AiScannedInvoice` while preserving per-item GST rates & confidence flags.
  */
 export function normalizeRawAiInvoicePayload(raw: any): AiScannedInvoice {
-  const rawItems = Array.isArray(raw?.items) ? raw.items : [];
+  const rawItems = Array.isArray(raw?.items)
+    ? raw.items.filter((it: any) => it && typeof it === 'object')
+    : [];
 
   const rawCgstTotal = clampNonNeg(raw?.cgstTotal);
   const rawSgstTotal = clampNonNeg(raw?.sgstTotal);
@@ -417,7 +429,7 @@ export function normalizeRawAiInvoicePayload(raw: any): AiScannedInvoice {
       ? round2(rawIgstTotal > 0 ? rawIgstTotal : totalGst)
       : 0;
 
-  const roundOffNum = Number(raw?.roundOff);
+  const roundOffNum = parseNumericSafe(raw?.roundOff);
   const roundOff = Number.isFinite(roundOffNum) && Math.abs(roundOffNum) <= 50 ? round2(roundOffNum) : 0;
 
   const computedGrandFallback = round2(taxableTotal + totalGst + roundOff);

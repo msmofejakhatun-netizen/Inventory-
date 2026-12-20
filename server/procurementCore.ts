@@ -1744,15 +1744,35 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
             error: 'Department issue record not found.',
           });
         }
+        const tz = String(ctx.restaurant.timezone || 'Asia/Kolkata');
+        let resolvedLegacyDate = String(legDoc.createdAt || '').slice(0, 10);
+        if (legDoc.issueDate && /^\d{4}-\d{2}-\d{2}$/.test(legDoc.issueDate)) {
+          resolvedLegacyDate = legDoc.issueDate;
+        } else if (legDoc.createdAt) {
+          try {
+            const parsed = new Date(legDoc.createdAt);
+            if (!Number.isNaN(parsed.getTime())) {
+              const parts = new Intl.DateTimeFormat('en-CA', {
+                timeZone: tz,
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+              }).formatToParts(parsed);
+              const y = parts.find((p) => p.type === 'year')?.value;
+              const m = parts.find((p) => p.type === 'month')?.value;
+              const d = parts.find((p) => p.type === 'day')?.value;
+              if (y && m && d) resolvedLegacyDate = `${y}-${m}-${d}`;
+            }
+          } catch {
+            // Keep ISO date fallback if timezone formatting fails
+          }
+        }
         liveSession = {
           id: sessionId,
           issueNumber: legDoc.issueNumber || `LEGACY-${legDoc.id.slice(-5).toUpperCase()}`,
-          issueDate:
-            legDoc.issueDate && /^\d{4}-\d{2}-\d{2}$/.test(legDoc.issueDate)
-              ? legDoc.issueDate
-              : String(legDoc.createdAt || '').slice(0, 10),
+          issueDate: resolvedLegacyDate,
           issueTime: '00:00',
-          timezone: String(ctx.restaurant.timezone || 'Asia/Kolkata'),
+          timezone: tz,
           isBackdated: legDoc.isBackdated,
           restaurantId: legDoc.restaurantId,
           departmentId: legDoc.departmentId,
@@ -2236,8 +2256,11 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
     return { ok: true as const, user: auth.user };
   }
 
-  const INVOICE_PRIMARY_MODEL = 'gemini-4-hydrogen';
-  const INVOICE_FALLBACK_MODEL = 'gemini-helium';
+  const INVOICE_PRIMARY_MODEL = 'gemini-helium';
+  const INVOICE_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+  const INVOICE_TOTAL_BUDGET_MS = 50_000;
+  const INVOICE_PRIMARY_MAX_ATTEMPT_MS = 36_000;
+  const INVOICE_FALLBACK_MAX_ATTEMPT_MS = 18_000;
 
   function getConfiguredGeminiApiKey(): string | null {
     const raw = (process.env.GEMINI_API_KEY || '').trim();
@@ -2510,8 +2533,12 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
     await new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  async function waitForUploadedGeminiFileActive(ai: GoogleGenAI, fileName: string): Promise<void> {
-    const deadline = Date.now() + 25_000;
+  async function waitForUploadedGeminiFileActive(
+    ai: GoogleGenAI,
+    fileName: string,
+    maxWaitMs = 10_000
+  ): Promise<void> {
+    const deadline = Date.now() + Math.max(1_000, maxWaitMs);
     while (Date.now() < deadline) {
       try {
         const info: any = await ai.files.get({ name: fileName });
@@ -2526,8 +2553,18 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         }
         return;
       }
-      await sleepMs(1000);
+      await sleepMs(800);
     }
+  }
+
+  function createGeminiClient(apiKey: string, timeoutMs: number): GoogleGenAI {
+    return new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+        timeout: Math.max(4_000, Math.round(timeoutMs)),
+      },
+    });
   }
 
   async function extractInvoiceWithGemini(params: {
@@ -2547,14 +2584,9 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       );
     }
 
+    const extractionDeadline = Date.now() + INVOICE_TOTAL_BUDGET_MS;
     const isLargeDocument = params.fileBuffer.length > 4.5 * 1024 * 1024;
-    const ai = new GoogleGenAI({
-      apiKey: geminiApiKey,
-      httpOptions: {
-        headers: { 'User-Agent': 'aistudio-build' },
-        timeout: isLargeDocument ? 135_000 : 95_000,
-      },
-    });
+    const filesClient = isLargeDocument ? createGeminiClient(geminiApiKey, 15_000) : null;
 
     const INVOICE_EXTRACTION_SCHEMA = {
       type: 'object',
@@ -2679,10 +2711,10 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       data?: string;
     };
 
-    if (isLargeDocument) {
+    if (isLargeDocument && filesClient) {
       try {
         const blob = new Blob([new Uint8Array(params.fileBuffer)], { type: params.mimeType });
-        const uploaded = await ai.files.upload({
+        const uploaded = await filesClient.files.upload({
           file: blob,
           config: {
             mimeType: params.mimeType,
@@ -2692,7 +2724,8 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         if (uploaded?.uri) {
           uploadedGeminiFileName = uploaded.name || null;
           if (uploadedGeminiFileName) {
-            await waitForUploadedGeminiFileActive(ai, uploadedGeminiFileName);
+            const waitBudget = Math.min(10_000, Math.max(2_000, extractionDeadline - Date.now() - 25_000));
+            await waitForUploadedGeminiFileActive(filesClient, uploadedGeminiFileName, waitBudget);
           }
           mediaBlock = {
             type: contentKind,
@@ -2728,11 +2761,32 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
     try {
       for (let mIdx = 0; mIdx < modelChain.length; mIdx += 1) {
         const modelName = modelChain[mIdx];
-        const maxAttempts = 2;
+        const maxAttempts = mIdx === 0 ? 1 : 2;
+        const modelMaxTimeout =
+          mIdx === 0 ? INVOICE_PRIMARY_MAX_ATTEMPT_MS : INVOICE_FALLBACK_MAX_ATTEMPT_MS;
 
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          const remainingMs = extractionDeadline - Date.now();
+          if (remainingMs < 4_000) {
+            if (lastClassified) {
+              throw new UploadPayloadError(
+                lastClassified.status,
+                lastClassified.code,
+                lastClassified.message
+              );
+            }
+            throw new UploadPayloadError(
+              504,
+              'AI_TIMEOUT',
+              'AI invoice extraction timed out before finishing. Your file is still attached — please tap Retry Scan.'
+            );
+          }
+
+          const attemptTimeoutMs = Math.min(modelMaxTimeout, remainingMs);
+          const aiAttemptClient = createGeminiClient(geminiApiKey, attemptTimeoutMs);
+
           try {
-            const interaction = await ai.interactions.create({
+            const interaction = await aiAttemptClient.interactions.create({
               model: modelName,
               input: [
                 mediaBlock as any,
@@ -2744,7 +2798,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
               system_instruction: systemInstruction,
               generation_config: {
                 thinking_level: 'low',
-                max_output_tokens: 65536,
+                max_output_tokens: 32768,
               },
               response_format: {
                 type: 'text',
@@ -2777,12 +2831,24 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
               throw new UploadPayloadError(classified.status, classified.code, classified.message);
             }
 
-            if (classified.retryable && attempt < maxAttempts) {
-              await sleepMs(700 * attempt);
+            // Immediately switch models on quota/rate-limit, missing model, or rejected request
+            const skipSameModelRetry =
+              classified.code === 'AI_RATE_LIMITED' ||
+              classified.code === 'AI_MODEL_NOT_FOUND' ||
+              classified.code === 'AI_INVALID_REQUEST';
+
+            const remainingAfterFail = extractionDeadline - Date.now();
+            if (
+              !skipSameModelRetry &&
+              classified.retryable &&
+              attempt < maxAttempts &&
+              remainingAfterFail >= 10_000
+            ) {
+              await sleepMs(600 * attempt);
               continue;
             }
 
-            if (classified.tryFallbackModel && mIdx < modelChain.length - 1) {
+            if (classified.tryFallbackModel && mIdx < modelChain.length - 1 && remainingAfterFail >= 4_000) {
               console.warn(
                 `Invoice extraction switching from ${modelName} to ${modelChain[mIdx + 1]} after ${classified.code}`
               );
@@ -2803,8 +2869,8 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         'AI invoice extraction is temporarily unavailable. Your file is still attached — please retry.'
       );
     } finally {
-      if (uploadedGeminiFileName) {
-        ai.files.delete({ name: uploadedGeminiFileName }).catch(() => {});
+      if (uploadedGeminiFileName && filesClient) {
+        filesClient.files.delete({ name: uploadedGeminiFileName }).catch(() => {});
       }
     }
   }
@@ -2937,6 +3003,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       const status = Number(err?.status || err?.statusCode || 500);
       const safeStatus = status >= 400 && status < 600 ? status : 500;
       return res.status(safeStatus).json({
+        ok: false,
         code: err?.code || 'AI_SCAN_ERROR',
         error:
           err?.message ||
@@ -2957,7 +3024,12 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       const uploadId = String(req.headers['x-upload-id'] || '').trim();
       const chunkIndex = Number(req.headers['x-chunk-index']);
       const totalChunks = Number(req.headers['x-total-chunks']);
-      const fileName = decodeURIComponent(String(req.headers['x-file-name'] || 'invoice'));
+      let fileName = 'invoice';
+      try {
+        fileName = decodeURIComponent(String(req.headers['x-file-name'] || 'invoice'));
+      } catch {
+        fileName = String(req.headers['x-file-name'] || 'invoice');
+      }
       const normalizedMime = normalizeInvoiceMimeType(req.headers['x-mime-type'], fileName);
 
       if (!ALLOWED_INVOICE_MIME_TYPES.has(normalizedMime)) {
@@ -3056,6 +3128,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       const status = Number(err?.status || err?.statusCode || 500);
       const safeStatus = status >= 400 && status < 600 ? status : 500;
       return res.status(safeStatus).json({
+        ok: false,
         code: err?.code || 'CHUNK_UPLOAD_ERROR',
         error: err?.message || 'Failed to upload invoice chunk. Please retry.',
       });
@@ -3136,6 +3209,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       const status = Number(err?.status || err?.statusCode || 500);
       const safeStatus = status >= 400 && status < 600 ? status : 500;
       return res.status(safeStatus).json({
+        ok: false,
         code: err?.code || 'AI_SCAN_ERROR',
         error:
           err?.message ||

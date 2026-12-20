@@ -550,6 +550,7 @@ export interface Issue {
   sessionId?: string;
   issueNumber?: string;
   issueDate?: string; // Actual selected business issue date (YYYY-MM-DD in restaurant timezone)
+  originalIssueDate?: string; // Immutable original issue date preserved on first date edit
   isBackdated?: boolean;
   departmentId: string;
   departmentName: string;

@@ -307,14 +307,23 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
       });
 
       const adjustments = result.correction.stockAdjustments || [];
+      const dateChanged =
+        result.correction.originalIssueDate !== result.correction.updatedIssueDate;
+      const dateSummary = dateChanged
+        ? `Issue date updated (${formatDateKeyReadable(
+            result.correction.originalIssueDate
+          )} → ${formatDateKeyReadable(result.correction.updatedIssueDate)}).`
+        : '';
       const stockSummary =
         adjustments.length > 0
-          ? adjustments
+          ? `${dateSummary ? `${dateSummary} ` : ''}${adjustments
               .map(
                 (a) =>
                   `${a.itemName}: ${a.stockDelta > 0 ? `+${formatQty(a.stockDelta)} returned` : `${formatQty(Math.abs(a.stockDelta))} deducted`} (${formatQty(a.newStock)} ${a.unit} left)`
               )
-              .join(' • ')
+              .join(' • ')}`
+          : dateChanged
+          ? `${dateSummary} Quantities, item rates, totals, and store stock unchanged.`
           : 'Metadata updated (no store stock quantity changed)';
 
       onSaved({
@@ -323,7 +332,19 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
         idempotentReplay: result.idempotentReplay,
       });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save issue correction.');
+      let friendlyMsg = 'Failed to save issue correction.';
+      if (err instanceof Error && err.message) {
+        try {
+          const parsed = JSON.parse(err.message) as { error?: string };
+          friendlyMsg =
+            typeof parsed?.error === 'string' && parsed.error.trim()
+              ? parsed.error
+              : err.message;
+        } catch {
+          friendlyMsg = err.message;
+        }
+      }
+      setErrorMsg(friendlyMsg);
     } finally {
       setSaving(false);
     }
@@ -457,7 +478,7 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
                     setIssueDate(e.target.value);
                     setErrorMsg(null);
                   }}
-                  className="w-full px-3 py-2 rounded-lg border border-stone-200 bg-white text-stone-900 font-mono font-semibold focus:outline-none focus:border-[#0D2149] disabled:bg-stone-100 disabled:text-stone-500"
+                  className="w-full min-h-[42px] px-3 py-2 rounded-lg border border-stone-200 bg-white text-stone-900 font-mono font-semibold text-sm sm:text-xs focus:outline-none focus:border-[#0D2149] disabled:bg-stone-100 disabled:text-stone-500"
                 />
               </div>
             </div>
@@ -865,9 +886,9 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
                   className="mt-0.5 w-4 h-4 accent-[#FF5A1F] rounded"
                 />
                 <span className="text-xs font-semibold text-stone-800 leading-relaxed">
-                  I confirm that the original issued quantity, corrected quantity, stock difference,
-                  and resulting available store stock above are accurate. Record this correction
-                  permanently in the audit trail.
+                  {activePlan.hasStockAdjustment
+                    ? 'I confirm that the original issued quantity, corrected quantity, stock difference, and resulting available store stock above are accurate. Record this correction permanently in the audit trail.'
+                    : 'I confirm that the updated issue details above are accurate and that item quantities, rates, totals, and store stock balances will remain unchanged. Record this correction permanently in the audit trail.'}
                 </span>
               </label>
             </div>
@@ -897,7 +918,11 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
                 {saving ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Applying Atomic Stock Adjustment...</span>
+                    <span>
+                      {activePlan.hasStockAdjustment
+                        ? 'Applying Atomic Stock Adjustment...'
+                        : 'Saving Issue Correction...'}
+                    </span>
                   </>
                 ) : (
                   <>

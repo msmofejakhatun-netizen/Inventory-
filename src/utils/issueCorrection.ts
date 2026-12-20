@@ -6,7 +6,7 @@ import type {
   Item,
   UserRole,
 } from '../types';
-import { getCurrentItemValuationRate } from '../services/calculations';
+import { getCurrentItemValuationRate } from '../services/calculations.js';
 
 export interface IssueEditLineInput {
   lineIndex: number;
@@ -69,6 +69,8 @@ export interface IssueEditPlanResult {
   errors: string[];
   warnings: string[];
   hasChanges: boolean;
+  hasItemOrQtyChanges: boolean;
+  isDateOnlyEdit: boolean;
   hasStockAdjustment: boolean;
   hasNegativeStockError: boolean;
   isSignedSession: boolean;
@@ -314,31 +316,44 @@ export function computeIssueEditPlan(input: ComputeIssueEditPlanInput): IssueEdi
     }
 
     const itemChanged = nextItemId !== orig.itemId;
+    const qtyChanged = Math.abs(nextQty - origQty) > 0.0001;
+    const lineUnchanged = !itemChanged && !qtyChanged;
     const masterItem = itemsById.get(nextItemId);
 
-    if (!masterItem) {
+    if (!masterItem && !lineUnchanged) {
       errors.push(`Line ${i + 1}: Selected inventory item was not found in store inventory.`);
       continue;
     }
 
-    const nextItemName = masterItem.name || orig.itemName;
-    const nextUnit = masterItem.unit || orig.unit;
-    // Preserve original historical rate when item is unchanged; use new item's authoritative Current Rate when swapped
-    const nextRate = itemChanged ? getSafeItemCurrentRate(masterItem) : origRate;
+    // For unchanged lines (e.g., date-only or department-only edits), preserve EVERY original field verbatim
+    // so historical names, units, quantities, rates, originalRate/originalValue baselines, and totals never drift.
+    const nextItemName = lineUnchanged
+      ? orig.itemName
+      : masterItem?.name || orig.itemName;
+    const nextUnit = lineUnchanged
+      ? orig.unit
+      : masterItem?.unit || orig.unit;
+    const nextRate = itemChanged
+      ? getSafeItemCurrentRate(masterItem!)
+      : origRate;
     if (itemChanged && nextRate <= 0) {
       warnings.push(
         `Current Rate is missing or unset for "${nextItemName}". Update its Current Rate in Current Stock so issue valuation is accurate.`
       );
     }
-    const nextValue = roundIssueCurrency(nextQty * nextRate);
+    const nextValue = lineUnchanged
+      ? origValue
+      : roundIssueCurrency(nextQty * nextRate);
 
     const nextSessionItem: IssueSessionItem = {
       itemId: nextItemId,
       itemName: nextItemName,
       unit: nextUnit,
-      quantity: nextQty,
+      quantity: lineUnchanged ? origQty : nextQty,
       rate: nextRate,
       value: nextValue,
+      ...(typeof orig.originalRate === 'number' ? { originalRate: orig.originalRate } : {}),
+      ...(typeof orig.originalValue === 'number' ? { originalValue: orig.originalValue } : {}),
       ...(orig.issueRecordId ? { issueRecordId: orig.issueRecordId } : {}),
     };
     updatedItems.push(nextSessionItem);
@@ -354,11 +369,11 @@ export function computeIssueEditPlan(input: ComputeIssueEditPlanInput): IssueEdi
       updatedItemId: nextItemId,
       updatedItemName: nextItemName,
       updatedUnit: nextUnit,
-      updatedQuantity: nextQty,
+      updatedQuantity: lineUnchanged ? origQty : nextQty,
       updatedRate: nextRate,
       updatedValue: nextValue,
       itemChanged,
-      quantityDelta: itemChanged ? nextQty : roundIssueQty(nextQty - origQty),
+      quantityDelta: itemChanged ? nextQty : lineUnchanged ? 0 : roundIssueQty(nextQty - origQty),
       ...(orig.issueRecordId ? { issueRecordId: orig.issueRecordId } : {}),
     });
 
@@ -450,6 +465,8 @@ export function computeIssueEditPlan(input: ComputeIssueEditPlanInput): IssueEdi
   const anyItemLineChanged = itemDeltas.some(
     (d) => d.itemChanged || Math.abs(d.updatedQuantity - d.originalQuantity) > 0.0001
   );
+  const isDateOnlyEdit =
+    issueDateChanged && !departmentChanged && !notesChanged && !anyItemLineChanged;
 
   const hasChanges = departmentChanged || issueDateChanged || notesChanged || anyItemLineChanged;
   if (!hasChanges) {
@@ -463,12 +480,16 @@ export function computeIssueEditPlan(input: ComputeIssueEditPlanInput): IssueEdi
 
   if (isSignedSession) {
     warnings.push(
-      'This issue record already has digital signature confirmation (completed record). Stock will be adjusted using the difference between original and corrected quantities, and this edit will be permanently logged.'
+      hasStockAdjustment
+        ? 'This issue record already has digital signature confirmation (completed record). Stock will be adjusted using the difference between original and corrected quantities, and this edit will be permanently logged.'
+        : 'This issue record already has digital signature confirmation (completed record). Quantities and store stock will not change, and this edit will be permanently logged.'
     );
   }
   if (isHistoricalSession) {
     warnings.push(
-      `This is an older issue record (${session.issueDate}). Editing it adjusts current live store stock by the quantity difference only.`
+      hasStockAdjustment
+        ? `This is an older issue record (${session.issueDate}). Editing it adjusts current live store stock by the quantity difference only.`
+        : `This is an older issue record (${session.issueDate}). No store stock quantity, item rate, or total value will be changed.`
     );
   }
   if (affectedItemsWithSubsequentTxns.length > 0) {
@@ -492,9 +513,9 @@ export function computeIssueEditPlan(input: ComputeIssueEditPlanInput): IssueEdi
   const originalTotalValue = roundIssueCurrency(
     origItems.reduce((sum, it) => sum + (Number(it.value) || 0), 0)
   );
-  const updatedTotalValue = roundIssueCurrency(
-    updatedItems.reduce((sum, it) => sum + (Number(it.value) || 0), 0)
-  );
+  const updatedTotalValue = anyItemLineChanged
+    ? roundIssueCurrency(updatedItems.reduce((sum, it) => sum + (Number(it.value) || 0), 0))
+    : originalTotalValue;
 
   const createdLocalDateKey = String(session.createdAt || '').slice(0, 10);
   const updatedIsBackdated = Boolean(
@@ -508,6 +529,8 @@ export function computeIssueEditPlan(input: ComputeIssueEditPlanInput): IssueEdi
     errors,
     warnings,
     hasChanges,
+    hasItemOrQtyChanges: anyItemLineChanged,
+    isDateOnlyEdit,
     hasStockAdjustment,
     hasNegativeStockError,
     isSignedSession,

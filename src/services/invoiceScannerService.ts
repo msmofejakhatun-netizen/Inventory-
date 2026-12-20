@@ -342,7 +342,12 @@ function parseServerResponseSafe(status: number, responseText: string): {
   }
 
   const nonJsonDetail = !data?.error ? extractNonJsonServerDetail(responseText) : '';
-  const fallback5xx = nonJsonDetail
+  const isInvocationCrash =
+    String(responseText || '').includes('FUNCTION_INVOCATION_FAILED') ||
+    String(data?.error || '').includes('FUNCTION_INVOCATION_FAILED');
+  const fallback5xx = isInvocationCrash
+    ? 'The invoice scanner backend function crashed during execution (FUNCTION_INVOCATION_FAILED). Please ensure the latest server build is deployed, then tap Retry Scan.'
+    : nonJsonDetail
     ? `Server returned HTTP ${status}: ${nonJsonDetail}. Please retry or enter manually.`
     : status === 504 || status === 502
     ? `Invoice extraction gateway timed out (HTTP ${status}). Your file is still attached — please tap Retry Scan.`
@@ -350,7 +355,13 @@ function parseServerResponseSafe(status: number, responseText: string): {
 
   return {
     data,
-    code: data?.code || (status === 504 || status === 502 ? 'AI_TIMEOUT' : undefined),
+    code:
+      data?.code ||
+      (isInvocationCrash
+        ? 'SERVERLESS_CRASH'
+        : status === 504 || status === 502
+        ? 'AI_TIMEOUT'
+        : undefined),
     errorMessage:
       data?.error ||
       (status >= 500
@@ -521,7 +532,7 @@ async function uploadInvoiceViaMultipart(params: {
 
       return {
         invoice: parsed.data.invoice as AiScannedInvoice,
-        model: String(parsed.data.model || 'gemini-4-hydrogen'),
+        model: String(parsed.data.model || 'gemini-helium'),
       };
     } catch (err: any) {
       if (
@@ -703,7 +714,7 @@ async function uploadInvoiceViaChunks(params: {
 
       return {
         invoice: parsed.data.invoice as AiScannedInvoice,
-        model: String(parsed.data.model || 'gemini-4-hydrogen'),
+        model: String(parsed.data.model || 'gemini-helium'),
       };
     } catch (err: any) {
       if (params.signal?.aborted) {

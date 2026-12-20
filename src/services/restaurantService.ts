@@ -1899,15 +1899,21 @@ export async function editDepartmentIssueTransaction(
         }
       }
 
-      // Read linked item-level `issues` docs for modern sessions so we only update ones that exist
-      const linkedIssueSnaps = new Map<string, ReturnType<typeof getTenantDoc>>();
+      // Read linked item-level `issues` docs for modern sessions so we only update ones that exist in this restaurant
+      const linkedIssueSnaps = new Map<
+        string,
+        { ref: ReturnType<typeof getTenantDoc>; data: Issue }
+      >();
       if (!isLegacy) {
         for (const origItem of liveSession.items || []) {
           if (origItem.issueRecordId) {
             const ref = getTenantDoc(restaurantId, 'issues', origItem.issueRecordId);
             const snap = await transaction.get(ref);
             if (snap.exists()) {
-              linkedIssueSnaps.set(origItem.issueRecordId, ref);
+              const linkedData = { ...(snap.data() as Issue), id: snap.id };
+              if (linkedData.restaurantId === restaurantId) {
+                linkedIssueSnaps.set(origItem.issueRecordId, { ref, data: linkedData });
+              }
             }
           }
         }
@@ -2007,17 +2013,30 @@ export async function editDepartmentIssueTransaction(
         });
       }
 
-      const nextEditCount = Number(liveSession.editCount || 0) + 1;
+      const safeActorName = input.actorName.trim().slice(0, 100);
+      const rawEditCount = liveSession.editCount;
+      const nextEditCount =
+        typeof rawEditCount === 'number' && Number.isInteger(rawEditCount) && rawEditCount >= 0
+          ? rawEditCount + 1
+          : 1;
+      const issueDateChanged =
+        plan.updatedIssueDate !== String(liveSession.issueDate || '').trim();
+
+      const stripUndefined = <T,>(val: T): T => {
+        if (Array.isArray(val)) return val.map((item) => stripUndefined(item)) as unknown as T;
+        if (val !== null && typeof val === 'object') {
+          const out: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+            if (v !== undefined) out[k] = stripUndefined(v);
+          }
+          return out as T;
+        }
+        return val;
+      };
 
       if (isLegacy && legacyIssueRef) {
         const updatedLine = plan.updatedItems[0];
-        transaction.update(legacyIssueRef, {
-          itemId: updatedLine.itemId,
-          itemName: updatedLine.itemName,
-          unit: updatedLine.unit,
-          quantity: updatedLine.quantity,
-          rate: updatedLine.rate,
-          value: updatedLine.value,
+        const legacyUpdatePayload: Record<string, unknown> = {
           departmentId: plan.updatedDepartmentId,
           departmentName: plan.updatedDepartmentName,
           issueDate: plan.updatedIssueDate,
@@ -2026,22 +2045,33 @@ export async function editDepartmentIssueTransaction(
           editCount: nextEditCount,
           lastEditedAt: nowIso,
           lastEditedByUid: input.actorUid,
-          lastEditedByName: input.actorName.trim(),
+          lastEditedByName: safeActorName,
           lastEditReason: plan.correctionReason,
           updatedAt: nowIso,
-        });
+        };
+        if (plan.hasItemOrQtyChanges) {
+          legacyUpdatePayload.itemId = updatedLine.itemId;
+          legacyUpdatePayload.itemName = updatedLine.itemName;
+          legacyUpdatePayload.unit = updatedLine.unit;
+          legacyUpdatePayload.quantity = updatedLine.quantity;
+          legacyUpdatePayload.rate = updatedLine.rate;
+          legacyUpdatePayload.value = updatedLine.value;
+        }
+        if (
+          issueDateChanged &&
+          (!legacyIssueDoc?.originalIssueDate || !legacyIssueDoc.originalIssueDate.trim())
+        ) {
+          legacyUpdatePayload.originalIssueDate = liveSession.issueDate;
+        }
+        transaction.update(legacyIssueRef, stripUndefined(legacyUpdatePayload));
       } else if (sessionRef) {
         // Update linked item-level `issues` docs so reports & analytics stay 100% consistent
-        for (const updatedLine of plan.updatedItems) {
+        for (let idx = 0; idx < plan.updatedItems.length; idx += 1) {
+          const updatedLine = plan.updatedItems[idx];
+          const delta = plan.itemDeltas[idx];
           if (updatedLine.issueRecordId && linkedIssueSnaps.has(updatedLine.issueRecordId)) {
-            const linkedRef = linkedIssueSnaps.get(updatedLine.issueRecordId)!;
-            transaction.update(linkedRef, {
-              itemId: updatedLine.itemId,
-              itemName: updatedLine.itemName,
-              unit: updatedLine.unit,
-              quantity: updatedLine.quantity,
-              rate: updatedLine.rate,
-              value: updatedLine.value,
+            const linked = linkedIssueSnaps.get(updatedLine.issueRecordId)!;
+            const linkedUpdatePayload: Record<string, unknown> = {
               departmentId: plan.updatedDepartmentId,
               departmentName: plan.updatedDepartmentName,
               issueDate: plan.updatedIssueDate,
@@ -2050,10 +2080,28 @@ export async function editDepartmentIssueTransaction(
               editCount: nextEditCount,
               lastEditedAt: nowIso,
               lastEditedByUid: input.actorUid,
-              lastEditedByName: input.actorName.trim(),
+              lastEditedByName: safeActorName,
               lastEditReason: plan.correctionReason,
               updatedAt: nowIso,
-            });
+            };
+            const lineChanged =
+              Boolean(delta?.itemChanged) ||
+              Math.abs((delta?.updatedQuantity ?? 0) - (delta?.originalQuantity ?? 0)) > 0.0001;
+            if (lineChanged) {
+              linkedUpdatePayload.itemId = updatedLine.itemId;
+              linkedUpdatePayload.itemName = updatedLine.itemName;
+              linkedUpdatePayload.unit = updatedLine.unit;
+              linkedUpdatePayload.quantity = updatedLine.quantity;
+              linkedUpdatePayload.rate = updatedLine.rate;
+              linkedUpdatePayload.value = updatedLine.value;
+            }
+            if (
+              issueDateChanged &&
+              (!linked.data.originalIssueDate || !linked.data.originalIssueDate.trim())
+            ) {
+              linkedUpdatePayload.originalIssueDate = liveSession.issueDate;
+            }
+            transaction.update(linked.ref, stripUndefined(linkedUpdatePayload));
           }
         }
 
@@ -2063,20 +2111,22 @@ export async function editDepartmentIssueTransaction(
           issueDate: plan.updatedIssueDate,
           isBackdated: plan.updatedIsBackdated,
           notes: plan.updatedNotes,
-          items: plan.updatedItems,
-          totalItems: plan.updatedItems.length,
-          totalValue: plan.updatedTotalValue,
           editCount: nextEditCount,
           lastEditedAt: nowIso,
           lastEditedByUid: input.actorUid,
-          lastEditedByName: input.actorName.trim(),
+          lastEditedByName: safeActorName,
           lastEditReason: plan.correctionReason,
           updatedAt: nowIso,
         };
+        if (plan.hasItemOrQtyChanges) {
+          sessionUpdatePayload.items = stripUndefined(plan.updatedItems);
+          sessionUpdatePayload.totalItems = plan.updatedItems.length;
+          sessionUpdatePayload.totalValue = plan.updatedTotalValue;
+        }
 
-        // Capture immutable original baseline on the very first edit
-        if (!liveSession.originalSnapshot) {
-          sessionUpdatePayload.originalSnapshot = {
+        // Capture immutable original baseline on the very first edit (or if existing value is null/non-object)
+        if (!liveSession.originalSnapshot || typeof liveSession.originalSnapshot !== 'object') {
+          sessionUpdatePayload.originalSnapshot = stripUndefined({
             issueDate: liveSession.issueDate,
             departmentId: liveSession.departmentId,
             departmentName: liveSession.departmentName,
@@ -2084,19 +2134,20 @@ export async function editDepartmentIssueTransaction(
             items: liveSession.items,
             totalValue: plan.originalTotalValue,
             capturedAt: nowIso,
-          };
+          });
         }
 
-        transaction.update(sessionRef, sessionUpdatePayload);
+        transaction.update(sessionRef, stripUndefined(sessionUpdatePayload));
       }
 
-      const correctionRecord: import('../types').IssueCorrectionRecord = {
+      const correctionRecord: import('../types').IssueCorrectionRecord = stripUndefined({
         id: correctionId,
         restaurantId,
         issueSessionId: liveSession.id,
-        issueNumber: liveSession.issueNumber,
+        issueNumber: String(liveSession.issueNumber || 'ISSUE').slice(0, 40),
         isLegacyIssue: isLegacy,
         ...(resolvedLegacyId ? { legacyIssueId: resolvedLegacyId } : {}),
+        correctionType: 'QUANTITY_OR_DETAILS',
         originalDepartmentId: liveSession.departmentId,
         originalDepartmentName: liveSession.departmentName,
         updatedDepartmentId: plan.updatedDepartmentId,
@@ -2117,11 +2168,11 @@ export async function editDepartmentIssueTransaction(
         warningReasons: combinedWarnings,
         correctionReason: plan.correctionReason,
         editedByUid: input.actorUid,
-        editedByName: input.actorName.trim(),
+        editedByName: safeActorName,
         editedByRole: input.actorRole,
         idempotencyKey: input.idempotencyKey.trim(),
         createdAt: nowIso,
-      };
+      });
       transaction.set(correctionRef, correctionRecord);
       savedCorrection = correctionRecord;
 
@@ -2139,7 +2190,7 @@ export async function editDepartmentIssueTransaction(
       const audit: AuditLog = {
         id: auditRef.id,
         actorUid: input.actorUid,
-        actorName: input.actorName.trim(),
+        actorName: safeActorName,
         actorRole: input.actorRole,
         action: 'DEPARTMENT_ISSUE_EDITED',
         entity: 'IssueCorrection',
@@ -2163,6 +2214,25 @@ export async function editDepartmentIssueTransaction(
   } catch (err) {
     if (err instanceof IssueEditValidationError) {
       throw err;
+    }
+    const errCode = (err as { code?: string } | null)?.code;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (
+      errCode === 'permission-denied' ||
+      rawMsg.includes('Missing or insufficient permissions')
+    ) {
+      console.error('editDepartmentIssueTransaction permission denied:', {
+        restaurantId,
+        sessionId: input.sessionId,
+        isLegacy,
+        actorUid: input.actorUid,
+        actorRole: input.actorRole,
+        updatedIssueDate: input.updatedIssueDate,
+        error: rawMsg,
+      });
+      throw new Error(
+        'Missing or insufficient permissions to save this issue correction. Please confirm you are signed in as an active Restaurant Owner or Manager for this restaurant with an active subscription, then retry.'
+      );
     }
     handleFirestoreError(
       err,

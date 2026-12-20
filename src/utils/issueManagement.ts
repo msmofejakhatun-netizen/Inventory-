@@ -711,10 +711,14 @@ export function combineIssueSessionsWithLegacyRecords(
         totalValue: Number(iss.value) || 0,
         managerSignature: { status: 'PENDING' },
         receiverSignature: { status: 'PENDING' },
-        ...(typeof iss.originalRate === 'number'
+        ...(typeof iss.originalRate === 'number' ||
+        (iss.originalIssueDate && isValidCalendarDateKey(iss.originalIssueDate))
           ? {
               originalSnapshot: {
-                issueDate: resolvedIssueDate,
+                issueDate:
+                  iss.originalIssueDate && isValidCalendarDateKey(iss.originalIssueDate)
+                    ? iss.originalIssueDate
+                    : resolvedIssueDate,
                 departmentId: iss.departmentId,
                 departmentName: iss.departmentName || 'Kitchen',
                 notes: iss.notes || '',
@@ -724,18 +728,25 @@ export function combineIssueSessionsWithLegacyRecords(
                     itemName: iss.itemName,
                     quantity: Number(iss.quantity) || 0,
                     unit: iss.unit || 'Unit',
-                    rate: iss.originalRate,
+                    rate:
+                      typeof iss.originalRate === 'number'
+                        ? iss.originalRate
+                        : Number(iss.rate) || 0,
                     value:
                       typeof iss.originalValue === 'number'
                         ? iss.originalValue
-                        : Number(((Number(iss.quantity) || 0) * iss.originalRate).toFixed(2)),
+                        : typeof iss.originalRate === 'number'
+                        ? Number(((Number(iss.quantity) || 0) * iss.originalRate).toFixed(2))
+                        : Number(iss.value) || 0,
                     issueRecordId: iss.id,
                   },
                 ],
                 totalValue:
                   typeof iss.originalValue === 'number'
                     ? iss.originalValue
-                    : Number(((Number(iss.quantity) || 0) * iss.originalRate).toFixed(2)),
+                    : typeof iss.originalRate === 'number'
+                    ? Number(((Number(iss.quantity) || 0) * iss.originalRate).toFixed(2))
+                    : Number(iss.value) || 0,
                 capturedAt: iss.lastEditedAt || iss.updatedAt || iss.createdAt,
               },
             }

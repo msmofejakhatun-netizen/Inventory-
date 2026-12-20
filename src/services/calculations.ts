@@ -1,4 +1,4 @@
-import { Item, Issue, Purchase, StoreHealthScoreBreakdown } from '../types';
+import type { Item, Issue, Purchase, StoreHealthScoreBreakdown } from '../types';
 
 function parseNonNegativeNumber(value: unknown): number | null {
   if (value === undefined || value === null) return null;

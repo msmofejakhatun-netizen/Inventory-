@@ -8,7 +8,14 @@ export const config = {
   },
 };
 
-const procurementApp = createProcurementExpressApp();
+let cachedProcurementApp: ReturnType<typeof createProcurementExpressApp> | null = null;
+
+function getProcurementApp() {
+  if (!cachedProcurementApp) {
+    cachedProcurementApp = createProcurementExpressApp();
+  }
+  return cachedProcurementApp;
+}
 
 function normalizeProcurementUrl(rawUrl?: string): string {
   const url = rawUrl || '/';
@@ -30,7 +37,25 @@ function normalizeProcurementUrl(rawUrl?: string): string {
 }
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
-  const targetUrl = normalizeProcurementUrl(req.url);
-  const maxBodyBytes = targetUrl.includes('scan-invoice') ? 25 * 1024 * 1024 : 2 * 1024 * 1024;
-  return handleVercelNodeRequest(procurementApp, req, res, targetUrl, maxBodyBytes);
+  try {
+    const procurementApp = getProcurementApp();
+    const targetUrl = normalizeProcurementUrl(req.url);
+    const maxBodyBytes = targetUrl.includes('scan-invoice') ? 25 * 1024 * 1024 : 2 * 1024 * 1024;
+    return await handleVercelNodeRequest(procurementApp, req, res, targetUrl, maxBodyBytes);
+  } catch (err: any) {
+    console.error('Vercel api/procurement handler error:', err);
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end(
+        JSON.stringify({
+          ok: false,
+          code: err?.code || 'SERVERLESS_HANDLER_ERROR',
+          error:
+            err?.message ||
+            'The invoice scanner backend encountered an unexpected startup or request error. Please retry.',
+        })
+      );
+    }
+  }
 }
