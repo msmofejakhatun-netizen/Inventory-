@@ -17,7 +17,7 @@ import {
   onSnapshot,
   arrayUnion,
 } from 'firebase/firestore';
-import { db } from '../firebase/config';
+import { auth, db } from '../firebase/config';
 import { handleFirestoreError, OperationType } from '../firebase/errorHandler';
 import {
   calculateValuationRevaluationPreview,
@@ -1747,6 +1747,13 @@ export async function editDepartmentIssueTransaction(
   if (!input.actorUid || !input.actorName?.trim()) {
     throw new Error('Authenticated user identity is required to edit an issued record.');
   }
+  const activeAuthUid = auth.currentUser?.uid || '';
+  if (!activeAuthUid) {
+    throw new Error('You must be signed in to save this issue correction. Please sign in and retry.');
+  }
+  if (activeAuthUid !== input.actorUid) {
+    throw new Error('Your signed-in session changed. Please reload the page and retry this issue correction.');
+  }
   if (!input.idempotencyKey || input.idempotencyKey.trim().length < 6) {
     throw new Error('Valid idempotency key is required.');
   }
@@ -1777,12 +1784,18 @@ export async function editDepartmentIssueTransaction(
   let savedCorrection: import('../types').IssueCorrectionRecord | null = null;
   let wasReplay = false;
   let computedPlan: IssueEditPlanResult | undefined;
+  let lastStep = 'init';
+  let diagHasStockAdjustment = false;
+  let diagIsSigned = false;
+  let diagIssueDateChanged = false;
+  let diagDepartmentChanged = false;
 
   try {
     await runTransaction(db, async (transaction) => {
       // =====================================================================
       // PHASE 1: ALL READS FIRST (Firestore transaction requirement)
       // =====================================================================
+      lastStep = `read:issueCorrections/${correctionId}`;
       const existingCorrSnap = await transaction.get(correctionRef);
       if (existingCorrSnap.exists()) {
         savedCorrection = {
@@ -1793,6 +1806,7 @@ export async function editDepartmentIssueTransaction(
         return;
       }
 
+      lastStep = `read:departments/${input.updatedDepartmentId}`;
       const deptSnap = await transaction.get(deptRef);
       if (!deptSnap.exists()) {
         throw new IssueEditValidationError('Selected department was not found for this restaurant.');
@@ -1801,7 +1815,12 @@ export async function editDepartmentIssueTransaction(
       if (deptData.restaurantId && deptData.restaurantId !== restaurantId) {
         throw new IssueEditValidationError('Selected department does not belong to this restaurant.');
       }
-      const authoritativeDeptName = (deptData.name || input.updatedDepartmentName || '').trim();
+      const authoritativeDeptName = (deptData.name || input.updatedDepartmentName || '')
+        .trim()
+        .slice(0, 120);
+      if (!authoritativeDeptName) {
+        throw new IssueEditValidationError('Selected department name is missing.');
+      }
 
       let liveSession: import('../types').IssueSession;
       let sessionRef: ReturnType<typeof getTenantDoc> | null = null;
@@ -1954,10 +1973,17 @@ export async function editDepartmentIssueTransaction(
       }
 
       computedPlan = plan;
+      diagHasStockAdjustment = plan.stockAdjustments.length > 0;
+      diagIsSigned = plan.isSignedSession;
+      diagDepartmentChanged =
+        plan.updatedDepartmentId !== String(liveSession.departmentId || '').trim();
+      diagIssueDateChanged =
+        plan.updatedIssueDate !== String(liveSession.issueDate || '').trim();
 
       // =====================================================================
       // PHASE 3: ATOMIC WRITES (Stock, Ledger, Issues, Session, Correction, Audit)
       // =====================================================================
+      lastStep = 'commit:transaction';
       const stockTransactionIds: string[] = [];
       const finalizedStockAdjustments: import('../types').IssueCorrectionStockAdjustment[] = [];
 
@@ -2039,8 +2065,6 @@ export async function editDepartmentIssueTransaction(
         const legacyUpdatePayload: Record<string, unknown> = {
           departmentId: plan.updatedDepartmentId,
           departmentName: plan.updatedDepartmentName,
-          issueDate: plan.updatedIssueDate,
-          isBackdated: plan.updatedIsBackdated,
           notes: plan.updatedNotes,
           editCount: nextEditCount,
           lastEditedAt: nowIso,
@@ -2049,6 +2073,10 @@ export async function editDepartmentIssueTransaction(
           lastEditReason: plan.correctionReason,
           updatedAt: nowIso,
         };
+        if (issueDateChanged) {
+          legacyUpdatePayload.issueDate = plan.updatedIssueDate;
+          legacyUpdatePayload.isBackdated = plan.updatedIsBackdated;
+        }
         if (plan.hasItemOrQtyChanges) {
           legacyUpdatePayload.itemId = updatedLine.itemId;
           legacyUpdatePayload.itemName = updatedLine.itemName;
@@ -2074,8 +2102,6 @@ export async function editDepartmentIssueTransaction(
             const linkedUpdatePayload: Record<string, unknown> = {
               departmentId: plan.updatedDepartmentId,
               departmentName: plan.updatedDepartmentName,
-              issueDate: plan.updatedIssueDate,
-              isBackdated: plan.updatedIsBackdated,
               notes: plan.updatedNotes,
               editCount: nextEditCount,
               lastEditedAt: nowIso,
@@ -2084,6 +2110,10 @@ export async function editDepartmentIssueTransaction(
               lastEditReason: plan.correctionReason,
               updatedAt: nowIso,
             };
+            if (issueDateChanged) {
+              linkedUpdatePayload.issueDate = plan.updatedIssueDate;
+              linkedUpdatePayload.isBackdated = plan.updatedIsBackdated;
+            }
             const lineChanged =
               Boolean(delta?.itemChanged) ||
               Math.abs((delta?.updatedQuantity ?? 0) - (delta?.originalQuantity ?? 0)) > 0.0001;
@@ -2108,8 +2138,6 @@ export async function editDepartmentIssueTransaction(
         const sessionUpdatePayload: Record<string, unknown> = {
           departmentId: plan.updatedDepartmentId,
           departmentName: plan.updatedDepartmentName,
-          issueDate: plan.updatedIssueDate,
-          isBackdated: plan.updatedIsBackdated,
           notes: plan.updatedNotes,
           editCount: nextEditCount,
           lastEditedAt: nowIso,
@@ -2118,6 +2146,10 @@ export async function editDepartmentIssueTransaction(
           lastEditReason: plan.correctionReason,
           updatedAt: nowIso,
         };
+        if (issueDateChanged) {
+          sessionUpdatePayload.issueDate = plan.updatedIssueDate;
+          sessionUpdatePayload.isBackdated = plan.updatedIsBackdated;
+        }
         if (plan.hasItemOrQtyChanges) {
           sessionUpdatePayload.items = stripUndefined(plan.updatedItems);
           sessionUpdatePayload.totalItems = plan.updatedItems.length;
@@ -2222,12 +2254,21 @@ export async function editDepartmentIssueTransaction(
       rawMsg.includes('Missing or insufficient permissions')
     ) {
       console.error('editDepartmentIssueTransaction permission denied:', {
+        step: lastStep,
         restaurantId,
         sessionId: input.sessionId,
+        correctionId,
         isLegacy,
         actorUid: input.actorUid,
+        authUid: auth.currentUser?.uid || null,
         actorRole: input.actorRole,
+        hasIssueStockPermission: input.hasIssueStockPermission,
+        updatedDepartmentId: input.updatedDepartmentId,
         updatedIssueDate: input.updatedIssueDate,
+        departmentChanged: diagDepartmentChanged,
+        issueDateChanged: diagIssueDateChanged,
+        hasStockAdjustment: diagHasStockAdjustment,
+        isSigned: diagIsSigned,
         error: rawMsg,
       });
       throw new Error(
@@ -5992,9 +6033,11 @@ export async function syncUserAuthorizations(user: {
             ...(normalizedEmail || authData.email ? { email: normalizedEmail || authData.email } : {}),
             ...(normalizedPhone || authData.phone ? { phone: normalizedPhone || authData.phone } : {}),
             role: authData.role,
-            ...(authData.permissions ? { permissions: authData.permissions } : {}),
-            departmentId: authData.departmentId || null,
-            departmentName: authData.departmentName || null,
+            ...(authData.permissions && typeof authData.permissions === 'object'
+              ? { permissions: authData.permissions }
+              : {}),
+            departmentId: authData.departmentId ? authData.departmentId : null,
+            departmentName: authData.departmentName ? authData.departmentName : null,
             restaurantId: rId,
             status: 'ACTIVE',
             accountStatus: 'ACTIVE',

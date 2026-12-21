@@ -795,7 +795,8 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
                     Department
                   </span>
                   <span className="font-bold text-stone-900">
-                    {session.departmentName !== activePlan.updatedDepartmentName
+                    {session.departmentId !== activePlan.updatedDepartmentId ||
+                    session.departmentName !== activePlan.updatedDepartmentName
                       ? `${session.departmentName} → ${activePlan.updatedDepartmentName}`
                       : activePlan.updatedDepartmentName}
                   </span>

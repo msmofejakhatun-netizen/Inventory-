@@ -208,10 +208,14 @@ service cloud.firestore {
     }
 
     // Membership status and RBAC helpers
+    function getNormalizedUpper(val, fallback) {
+      return val is string ? val.upper() : fallback;
+    }
+
     function isUserRecordActive(uData) {
-      return uData.get('accountStatus', 'ACTIVE') != 'SUSPENDED' &&
+      return !(getNormalizedUpper(uData.get('accountStatus', 'ACTIVE'), 'ACTIVE') in ['SUSPENDED', 'DELETED', 'REVOKED']) &&
              uData.get('isActive', true) != false &&
-             uData.get('status', 'ACTIVE') in ['ACTIVE', 'active', 'Active'];
+             getNormalizedUpper(uData.get('status', 'ACTIVE'), 'ACTIVE') == 'ACTIVE';
     }
 
     function getRestaurantUser(restaurantId) {
@@ -237,10 +241,10 @@ service cloud.firestore {
          getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)).data.ownerUid == request.auth.uid) ||
         (exists(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) &&
          isUserRecordActive(getRestaurantUser(restaurantId)) &&
-         getRestaurantUser(restaurantId).get('role', '') in ['OWNER', 'owner']) ||
+         getNormalizedUpper(getRestaurantUser(restaurantId).get('role', ''), '') == 'OWNER') ||
         (existsAfter(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) &&
-         getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)).data.get('role', '') in ['OWNER', 'owner'] &&
-         getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)).data.get('accountStatus', 'ACTIVE') == 'ACTIVE')
+         getNormalizedUpper(getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)).data.get('role', ''), '') == 'OWNER' &&
+         isUserRecordActive(getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)).data))
       );
     }
 
@@ -250,7 +254,7 @@ service cloud.firestore {
         isRestaurantNotDeleted(restaurantId) &&
         exists(/databases/$(database)/documents/restaurants/$(restaurantId)/users/$(request.auth.uid)) &&
         isUserRecordActive(getRestaurantUser(restaurantId)) &&
-        getRestaurantUser(restaurantId).get('role', '') in ['OWNER', 'owner', 'MANAGER', 'manager']
+        getNormalizedUpper(getRestaurantUser(restaurantId).get('role', ''), '') in ['OWNER', 'MANAGER']
       );
     }
 
@@ -259,8 +263,7 @@ service cloud.firestore {
                             uData.permissions is map &&
                             permKey in uData.permissions &&
                             uData.permissions[permKey] is bool;
-      let roleStr = uData.get('role', '');
-      let normalizedRole = roleStr is string ? roleStr.upper() : '';
+      let normalizedRole = getNormalizedUpper(uData.get('role', ''), '');
       return isUserRecordActive(uData) &&
              permKey != 'manage_subscription' &&
              (hasExplicitPerm ? uData.permissions[permKey] == true : normalizedRole in fallbackRoles);
@@ -276,7 +279,7 @@ service cloud.firestore {
     }
 
     function isDeptStaffDocRestrictedToOtherDept(uData, targetDeptId) {
-      return uData.get('role', '') in ['DEPARTMENT_STAFF', 'department_staff'] &&
+      return getNormalizedUpper(uData.get('role', ''), '') == 'DEPARTMENT_STAFF' &&
              uData.get('departmentId', '') is string &&
              uData.get('departmentId', '') != '' &&
              targetDeptId != uData.get('departmentId', '');
@@ -338,11 +341,14 @@ service cloud.firestore {
     }
 
     function hasActivePaidSubscription(sub) {
+      let st = getNormalizedUpper(sub.get('status', ''), '');
       return (
-        (sub.status in ['ACTIVE', 'active']) ||
-        (sub.status in ['CANCELLED', 'cancelled'] && sub.get('cancelAtPeriodEnd', false) == true && (
+        st == 'ACTIVE' ||
+        (st in ['CANCELLED', 'CANCELED'] && sub.get('cancelAtPeriodEnd', false) == true && (
           (sub.get('razorpayPaymentId', '') is string && sub.get('razorpayPaymentId', '').size() > 0) ||
           (sub.get('razorpaySubscriptionId', '') is string && sub.get('razorpaySubscriptionId', '').size() > 0) ||
+          (sub.get('lastVerifiedPaymentAt', '') is string && sub.get('lastVerifiedPaymentAt', '').size() > 0) ||
+          (sub.get('manualPaymentId', '') is string && sub.get('manualPaymentId', '').size() > 0) ||
           (sub.get('paymentSource', '') == 'MANUAL' && sub.get('activationSource', '') == 'MANUAL_ADMIN')
         ))
       ) &&
@@ -351,16 +357,19 @@ service cloud.firestore {
     }
 
     function hasActiveTrialSubscription(sub, restaurantId) {
+      let st = getNormalizedUpper(sub.get('status', ''), '');
       let startStr = isIsoTimestampString(sub.get('trialStartDate', ''))
         ? sub.trialStartDate
         : (isIsoTimestampString(sub.get('startDate', ''))
           ? sub.startDate
-          : (exists(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
-             isIsoTimestampString(get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.get('createdAt', ''))
-            ? get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.createdAt
-            : ''));
+          : (isIsoTimestampString(sub.get('createdAt', ''))
+            ? sub.createdAt
+            : (exists(/databases/$(database)/documents/restaurants/$(restaurantId)) &&
+               isIsoTimestampString(get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.get('createdAt', ''))
+              ? get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.createdAt
+              : '')));
       let endStr = isIsoTimestampString(sub.get('trialEndDate', '')) ? sub.trialEndDate : '';
-      return sub.status in ['trialing', 'TRIAL', 'PENDING'] &&
+      return st in ['TRIALING', 'TRIAL', 'PENDING'] &&
              startStr != '' &&
              parseIsoTimestamp(startStr) + duration.value(336, 'h') > request.time &&
              (endStr == '' || parseIsoTimestamp(endStr) > request.time);
@@ -474,10 +483,7 @@ service cloud.firestore {
     }
 
     function isValidIssueCorrection(data, restaurantId, correctionId) {
-      let isPriceOnly = data.get('correctionType', '') == 'PRICE_ONLY' &&
-                        data.get('stockAdjusted', true) == false &&
-                        data.stockAdjustments.size() == 0 &&
-                        data.stockTransactionIds.size() == 0;
+      let isDateUnchanged = data.originalIssueDate == data.updatedIssueDate;
       return data.id == correctionId &&
              data.restaurantId == restaurantId &&
              data.issueSessionId is string &&
@@ -488,17 +494,17 @@ service cloud.firestore {
              data.issueNumber.size() <= 40 &&
              data.isLegacyIssue is bool &&
              data.originalDepartmentId is string &&
-             data.originalDepartmentId.size() > 0 &&
+             data.originalDepartmentId.size() <= 128 &&
+             (data.isLegacyIssue == true || data.originalDepartmentId.size() > 0) &&
              data.updatedDepartmentId is string &&
              data.updatedDepartmentId.size() > 0 &&
+             data.updatedDepartmentId.size() <= 128 &&
              data.originalIssueDate is string &&
              (
                isValidIssueDateNotFuture(data.updatedIssueDate) ||
-               (isPriceOnly &&
-                data.originalIssueDate == data.updatedIssueDate &&
-                isValidDateStringFormat(data.updatedIssueDate, 1970))
+               (isDateUnchanged && isValidDateStringFormat(data.updatedIssueDate, 1970))
              ) &&
-             (data.originalIssueDate == data.updatedIssueDate || isRestaurantManager(restaurantId)) &&
+             (isDateUnchanged || isRestaurantManager(restaurantId)) &&
              data.originalItems is list &&
              data.originalItems.size() >= 1 &&
              data.originalItems.size() <= 50 &&
@@ -531,8 +537,12 @@ service cloud.firestore {
       let rcvSig = resource.data.get('receiverSignature', {});
       let isSigned = (mgrSig is map && mgrSig.get('status', 'PENDING') == 'SIGNED') ||
                      (rcvSig is map && rcvSig.get('status', 'PENDING') == 'SIGNED');
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let itemsChanged = affected.hasAny(['items', 'totalItems', 'totalValue']);
+      let dateChanged = affected.hasAny(['issueDate']) &&
+                        request.resource.data.get('issueDate', '') != resource.data.get('issueDate', '');
       return hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') &&
-             request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+             affected.hasOnly([
                'departmentId', 'departmentName', 'issueDate', 'isBackdated', 'notes',
                'items', 'totalItems', 'totalValue', 'originalSnapshot',
                'editCount', 'lastEditedAt', 'lastEditedByUid', 'lastEditedByName',
@@ -549,20 +559,25 @@ service cloud.firestore {
              !isDepartmentStaffRestrictedToOtherDept(restaurantId, request.resource.data.get('departmentId', '')) &&
              request.resource.data.departmentId is string &&
              request.resource.data.departmentId.size() > 0 &&
+             request.resource.data.departmentId.size() <= 128 &&
              request.resource.data.departmentName is string &&
              request.resource.data.departmentName.size() > 0 &&
              request.resource.data.departmentName.size() <= 120 &&
-             isValidIssueDateNotFuture(request.resource.data.issueDate) &&
-             (request.resource.data.issueDate == resource.data.get('issueDate', '') || isRestaurantManager(restaurantId)) &&
-             (!('isBackdated' in request.resource.data) || request.resource.data.isBackdated is bool) &&
-             (!('notes' in request.resource.data) || (request.resource.data.notes is string && request.resource.data.notes.size() <= 400)) &&
+             (!dateChanged || (isValidIssueDateNotFuture(request.resource.data.issueDate) && isRestaurantManager(restaurantId))) &&
+             (dateChanged || request.resource.data.get('issueDate', '') == resource.data.get('issueDate', '')) &&
+             (!('isBackdated' in request.resource.data) || !affected.hasAny(['isBackdated']) || request.resource.data.isBackdated is bool) &&
+             (!('notes' in request.resource.data) || !affected.hasAny(['notes']) || (request.resource.data.notes is string && request.resource.data.notes.size() <= 400)) &&
              request.resource.data.items is list &&
              request.resource.data.items.size() >= 1 &&
-             request.resource.data.items.size() <= 50 &&
-             request.resource.data.totalItems is int &&
-             request.resource.data.totalItems == request.resource.data.items.size() &&
-             request.resource.data.totalValue is number &&
-             request.resource.data.totalValue >= 0 &&
+             (
+               !itemsChanged || (
+                 request.resource.data.items.size() <= 50 &&
+                 request.resource.data.totalItems is int &&
+                 request.resource.data.totalItems == request.resource.data.items.size() &&
+                 request.resource.data.totalValue is number &&
+                 request.resource.data.totalValue >= 0
+               )
+             ) &&
              (!('originalSnapshot' in resource.data) || !(resource.data.originalSnapshot is map) || request.resource.data.originalSnapshot == resource.data.originalSnapshot) &&
              request.resource.data.editCount is int &&
              request.resource.data.editCount == getSafeEditCount(resource.data) + 1 &&
@@ -992,10 +1007,24 @@ service cloud.firestore {
               isValidId(request.resource.data.authorizationId) &&
               exists(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)) &&
               get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.status in ['ACTIVE', 'INVITED'] &&
-              get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('accountStatus', 'ACTIVE') != 'SUSPENDED' &&
-              request.resource.data.role == get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.role &&
-              request.resource.data.get('permissions', {}) == get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('permissions', {}) &&
-              request.resource.data.get('departmentId', null) == get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('departmentId', null) &&
+              !(getNormalizedUpper(get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('accountStatus', 'ACTIVE'), 'ACTIVE') in ['SUSPENDED', 'DELETED', 'REVOKED']) &&
+              getNormalizedUpper(request.resource.data.role, '') == getNormalizedUpper(get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.role, '') &&
+              (
+                request.resource.data.get('permissions', {}) == get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('permissions', {}) ||
+                (
+                  (request.resource.data.get('permissions', null) == null || request.resource.data.get('permissions', {}) == {}) &&
+                  (get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('permissions', null) == null ||
+                   get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('permissions', {}) == {})
+                )
+              ) &&
+              (
+                request.resource.data.get('departmentId', null) == get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('departmentId', null) ||
+                (
+                  (request.resource.data.get('departmentId', null) == null || request.resource.data.get('departmentId', '') == '') &&
+                  (get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('departmentId', null) == null ||
+                   get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('departmentId', '') == '')
+                )
+              ) &&
               (
                 get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('attachedUid', '') == request.auth.uid ||
                 get(/databases/$(database)/documents/restaurants/$(restaurantId)/authorizations/$(request.resource.data.authorizationId)).data.get('targetUid', '') == request.auth.uid ||
@@ -1064,7 +1093,7 @@ service cloud.firestore {
               request.resource.data.get('departmentName', null) == resource.data.get('departmentName', null) &&
               (
                 request.resource.data.get('status', 'ACTIVE') == resource.data.get('status', 'ACTIVE') ||
-                (resource.data.get('status', '') == 'active' && request.resource.data.status == 'ACTIVE')
+                (getNormalizedUpper(resource.data.get('status', ''), '') == 'ACTIVE' && request.resource.data.status == 'ACTIVE')
               ) &&
               (
                 !request.resource.data.diff(resource.data).affectedKeys().hasAny(['email']) ||
@@ -1131,12 +1160,15 @@ service cloud.firestore {
                       (!('barcodeFormat' in request.resource.data) ||
                        request.resource.data.barcodeFormat in ['EAN13', 'EAN8', 'UPCA', 'CODE128', 'QR']);
         allow update: if hasActiveEntitlement(restaurantId) && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['currentItemRate']) ||
           !('currentItemRate' in request.resource.data) ||
           (request.resource.data.currentItemRate is number && request.resource.data.currentItemRate >= 0)
         ) && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['currentStock']) ||
           !('currentStock' in request.resource.data) ||
           (request.resource.data.currentStock is number && request.resource.data.currentStock >= 0)
         ) && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['packageConversionFactor']) ||
           !('packageConversionFactor' in request.resource.data) ||
           (request.resource.data.packageConversionFactor is number && request.resource.data.packageConversionFactor > 0)
         ) && (
@@ -1369,11 +1401,13 @@ service cloud.firestore {
                           hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') &&
                           !isDepartmentStaffRestrictedToOtherDept(restaurantId, resource.data.get('departmentId', '')) &&
                           !isDepartmentStaffRestrictedToOtherDept(restaurantId, request.resource.data.get('departmentId', '')) &&
-                          (!('issueDate' in request.resource.data) || isValidIssueDateNotFuture(request.resource.data.issueDate)) &&
                           (
-                            !('issueDate' in request.resource.data) ||
-                            request.resource.data.issueDate == resource.data.get('issueDate', request.resource.data.issueDate) ||
-                            isRestaurantManager(restaurantId)
+                            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['issueDate']) ||
+                            request.resource.data.get('issueDate', '') == resource.data.get('issueDate', '') ||
+                            (
+                              isValidIssueDateNotFuture(request.resource.data.issueDate) &&
+                              isRestaurantManager(restaurantId)
+                            )
                           ) &&
                           (
                             !('originalIssueDate' in resource.data) ||
