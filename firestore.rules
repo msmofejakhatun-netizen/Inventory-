@@ -147,7 +147,7 @@ service cloud.firestore {
              data.correctionReason.size() >= 5 &&
              data.correctionReason.size() <= 500 &&
              data.actorUid == request.auth.uid &&
-             data.actorRole in ['OWNER', 'SUPER_ADMIN'] &&
+             data.actorRole in ['OWNER', 'MANAGER', 'SUPER_ADMIN'] &&
              data.idempotencyKey is string &&
              data.idempotencyKey.size() >= 6 &&
              data.idempotencyKey.size() <= 120 &&
@@ -1159,67 +1159,71 @@ service cloud.firestore {
                        (request.resource.data.barcode is string && request.resource.data.barcode.size() <= 500)) &&
                       (!('barcodeFormat' in request.resource.data) ||
                        request.resource.data.barcodeFormat in ['EAN13', 'EAN8', 'UPCA', 'CODE128', 'QR']);
-        allow update: if hasActiveEntitlement(restaurantId) && (
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['currentItemRate']) ||
-          !('currentItemRate' in request.resource.data) ||
-          (request.resource.data.currentItemRate is number && request.resource.data.currentItemRate >= 0)
-        ) && (
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['currentStock']) ||
-          !('currentStock' in request.resource.data) ||
-          (request.resource.data.currentStock is number && request.resource.data.currentStock >= 0)
-        ) && (
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['packageConversionFactor']) ||
-          !('packageConversionFactor' in request.resource.data) ||
-          (request.resource.data.packageConversionFactor is number && request.resource.data.packageConversionFactor > 0)
-        ) && (
-          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') ||
-          (
+        allow update: if (
+          hasActiveEntitlement(restaurantId) && (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['currentItemRate']) ||
+            !('currentItemRate' in request.resource.data) ||
+            (request.resource.data.currentItemRate is number && request.resource.data.currentItemRate >= 0)
+          ) && (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['currentStock']) ||
+            !('currentStock' in request.resource.data) ||
+            (request.resource.data.currentStock is number && request.resource.data.currentStock >= 0)
+          ) && (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['packageConversionFactor']) ||
+            !('packageConversionFactor' in request.resource.data) ||
+            (request.resource.data.packageConversionFactor is number && request.resource.data.packageConversionFactor > 0)
+          ) && (
+            hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') ||
             (
-              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_barcodes') ||
-              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward')
-            ) &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'barcode', 'barcodeFormat', 'internalItemCode', 'packageUnitLabel',
-              'packageConversionFactor', 'secondaryBarcodes',
-              'barcodeAssignedAt', 'barcodeAssignedByUid', 'barcodeAssignedByName', 'updatedAt'
-            ]) &&
+              (
+                hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_barcodes') ||
+                hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward')
+              ) &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'barcode', 'barcodeFormat', 'internalItemCode', 'packageUnitLabel',
+                'packageConversionFactor', 'secondaryBarcodes',
+                'barcodeAssignedAt', 'barcodeAssignedByUid', 'barcodeAssignedByName', 'updatedAt'
+              ]) &&
+              (
+                !request.resource.data.diff(resource.data).affectedKeys().hasAny(['barcode']) ||
+                !('barcode' in resource.data) ||
+                resource.data.barcode == '' ||
+                resource.data.barcode == null
+              ) &&
+              (!('barcode' in request.resource.data) ||
+               (request.resource.data.barcode is string && request.resource.data.barcode.size() <= 500)) &&
+              (!('barcodeFormat' in request.resource.data) ||
+               request.resource.data.barcodeFormat in ['EAN13', 'EAN8', 'UPCA', 'CODE128', 'QR'])
+            ) ||
             (
-              !request.resource.data.diff(resource.data).affectedKeys().hasAny(['barcode']) ||
-              !('barcode' in resource.data) ||
-              resource.data.barcode == '' ||
-              resource.data.barcode == null
-            ) &&
-            (!('barcode' in request.resource.data) ||
-             (request.resource.data.barcode is string && request.resource.data.barcode.size() <= 500)) &&
-            (!('barcodeFormat' in request.resource.data) ||
-             request.resource.data.barcodeFormat in ['EAN13', 'EAN8', 'UPCA', 'CODE128', 'QR'])
-          ) ||
-          (
+              (
+                isRestaurantManager(restaurantId) ||
+                hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
+                hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po')
+              ) &&
+              request.resource.data.get('status', 'active') == resource.data.get('status', 'active') &&
+              request.resource.data.get('currentItemRate', null) == resource.data.get('currentItemRate', null) &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'currentStock', 'averageStockRate', 'lastPurchaseRate', 'updatedAt'
+              ])
+            ) ||
             (
-              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
-              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po')
-            ) &&
-            request.resource.data.get('status', 'active') == resource.data.get('status', 'active') &&
-            request.resource.data.get('currentItemRate', null) == resource.data.get('currentItemRate', null) &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'currentStock', 'averageStockRate', 'lastPurchaseRate', 'updatedAt'
-            ])
-          ) ||
-          (
-            (
-              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'adjust_stock') ||
-              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') ||
-              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'], 'create_emergency_issue') ||
-              hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_wastage')
-            ) &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currentStock', 'updatedAt'])
-          ) ||
-          (
-            isPlatformAdmin() &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'currentStock', 'averageStockRate', 'lastPurchaseRate', 'updatedAt'
-            ])
+              (
+                hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'adjust_stock') ||
+                hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') ||
+                hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'], 'create_emergency_issue') ||
+                hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_wastage')
+              ) &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currentStock', 'updatedAt'])
+            )
           )
+        ) || (
+          isPlatformAdmin() &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'currentStock', 'averageStockRate', 'lastPurchaseRate', 'updatedAt'
+          ]) &&
+          (!('currentStock' in request.resource.data) ||
+           (request.resource.data.currentStock is number && request.resource.data.currentStock >= 0))
         );
         allow delete: if (hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_inventory') &&
                          hasActiveEntitlement(restaurantId)) ||
@@ -1304,6 +1308,7 @@ service cloud.firestore {
           hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_vendors') ||
           (
             (
+              isRestaurantManager(restaurantId) ||
               hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'create_inward') ||
               hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'receive_po') ||
               hasTenantPerm(restaurantId, ['OWNER', 'MANAGER'], 'manage_vendor_payments')
@@ -1335,12 +1340,46 @@ service cloud.firestore {
             'paidAmount', 'remainingAmount', 'paymentStatus', 'updatedAt'
           ])
         ) || (
-          // 2. Authorized OWNER or STOQO SUPER ADMIN post-receiving correction summary metadata ONLY
-          //    Original items, billNumber, billDate, vendor, totalAmount, netAmount, and lock status remain 100% immutable
-          (isRestaurantOwner(restaurantId) || isPlatformAdmin()) &&
+          // 2. Authorized OWNER, MANAGER, or STOQO SUPER ADMIN audited complete bill edit
+          //    Preserves originalTotalAmount, originalSnapshot (immutable once set), lock flags, PO links,
+          //    creator metadata, and original invoice attachment URLs/metadata.
+          ((isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId)) || isPlatformAdmin()) &&
+          request.resource.data.restaurantId == resource.data.restaurantId &&
+          (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
+          (!('recordedByUid' in resource.data) || request.resource.data.recordedByUid == resource.data.recordedByUid) &&
+          (!('originalTotalAmount' in resource.data) || request.resource.data.originalTotalAmount == resource.data.originalTotalAmount) &&
+          (!('originalSnapshot' in resource.data) || !(resource.data.originalSnapshot is map) || request.resource.data.originalSnapshot == resource.data.originalSnapshot) &&
+          (!('isLocked' in resource.data) || request.resource.data.isLocked == resource.data.isLocked) &&
+          (!('billStatus' in resource.data) || request.resource.data.billStatus == resource.data.billStatus) &&
+          (!('poId' in resource.data) || request.resource.data.poId == resource.data.poId) &&
+          (!('poNumber' in resource.data) || request.resource.data.poNumber == resource.data.poNumber) &&
+          (!('source' in resource.data) || request.resource.data.source == resource.data.source) &&
+          (!('invoiceImageUrl' in resource.data) || request.resource.data.invoiceImageUrl == resource.data.invoiceImageUrl) &&
+          (!('billPhotoUrl' in resource.data) || request.resource.data.billPhotoUrl == resource.data.billPhotoUrl) &&
+          request.resource.data.billNumber is string &&
+          request.resource.data.billNumber.size() > 0 &&
+          request.resource.data.billNumber.size() <= 100 &&
+          request.resource.data.vendorId is string &&
+          request.resource.data.vendorId.size() > 0 &&
+          request.resource.data.vendorId.size() <= 128 &&
+          request.resource.data.netAmount is number &&
+          request.resource.data.netAmount >= 0 &&
+          request.resource.data.totalAmount is number &&
+          request.resource.data.totalAmount >= 0 &&
+          (!('notes' in request.resource.data) || (request.resource.data.notes is string && request.resource.data.notes.size() <= 1000)) &&
+          (!('items' in request.resource.data) || request.resource.data.items is list) &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'vendorId', 'vendorName', 'billNumber', 'billDate', 'supplyType',
+            'overallDiscountAmount', 'roundOffMode', 'roundOff',
+            'grossSubtotal', 'totalDiscount', 'taxableValue',
+            'cgstTotal', 'sgstTotal', 'igstTotal', 'totalGst', 'taxAmount',
+            'stockPurchaseSubtotal', 'nonStockPurchaseSubtotal',
+            'items', 'itemsCount', 'totalQuantity', 'netAmount', 'totalAmount',
+            'originalTotalAmount', 'originalSnapshot',
             'correctedTotalAmount', 'correctionAdjustmentTotal', 'correctionCount',
-            'lastCorrectionAt', 'lastCorrectionId', 'remainingAmount', 'paymentStatus', 'updatedAt'
+            'lastCorrectionAt', 'lastCorrectionId',
+            'paidAmount', 'remainingAmount', 'paymentStatus', 'paymentMode', 'paymentReference',
+            'notes', 'updatedAt'
           ])
         ) || (
           // 3. Unlocked non-PO bills only
@@ -1356,11 +1395,12 @@ service cloud.firestore {
                          hasActiveEntitlement(restaurantId);
       }
 
-      // Immutable Post-Receiving Bill Corrections (OWNER or STOQO SUPER ADMIN only)
+      // Immutable Post-Receiving Bill Corrections (OWNER, MANAGER, or STOQO SUPER ADMIN only)
       match /billCorrections/{correctionId} {
         allow get, list: if isActiveMemberOfRestaurant(restaurantId) || isPlatformAdmin();
         allow create: if isValidBillCorrection(request.resource.data, restaurantId, correctionId) && (
           (request.resource.data.actorRole == 'OWNER' && isRestaurantOwner(restaurantId) && hasActiveEntitlement(restaurantId)) ||
+          (request.resource.data.actorRole == 'MANAGER' && isRestaurantManager(restaurantId) && hasActiveEntitlement(restaurantId)) ||
           (request.resource.data.actorRole == 'SUPER_ADMIN' && isPlatformAdmin())
         );
         allow update, delete: if false;
@@ -1377,7 +1417,8 @@ service cloud.firestore {
                           hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'issue_stock') ||
                           hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER', 'DEPARTMENT_STAFF'], 'create_emergency_issue') ||
                           hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'manage_wastage') ||
-                          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'adjust_stock')
+                          hasTenantPerm(restaurantId, ['OWNER', 'MANAGER', 'STOREKEEPER'], 'adjust_stock') ||
+                          (isRestaurantManager(restaurantId) && request.resource.data.get('type', '') == 'BILL_CORRECTION_ADJUSTMENT')
                         )
                       ) || (
                         isPlatformAdmin() &&

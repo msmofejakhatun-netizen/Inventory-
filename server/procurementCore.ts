@@ -18,6 +18,7 @@ import {
   getAuthoritativeAverageRate,
 } from '../src/services/calculations.js';
 import {
+  computeDocumentTotalsWithOverallDiscount,
   computePoVsInvoiceReconciliation,
   computePurchaseDocumentFromInputs,
   computePurchaseDocumentTotals,
@@ -27,6 +28,7 @@ import {
   normalizeSupplyType,
   resolveLegacySafeLineTaxDiscount,
   roundCurrency,
+  roundQuantity,
   sanitizeHsnSac,
   validatePurchaseLineTaxDiscountInput,
   type DiscountType,
@@ -41,9 +43,11 @@ import {
 import { hasEffectivePermission } from '../src/utils/rbac.js';
 import {
   expandCompactInvoicePayload,
+  findDuplicatePurchaseBill,
   normalizeRawAiInvoicePayload,
 } from '../src/utils/invoiceScannerUtils.js';
 import type {
+  BillCorrectionHeaderChange,
   BillCorrectionItemDelta,
   BillCorrectionRecord,
   Issue,
@@ -54,6 +58,7 @@ import type {
   PurchaseOrder,
   PurchaseOrderItem,
   PurchaseOrderRevisionEntry,
+  PurchaseOriginalSnapshot,
   PurchaseStockTreatment,
   StockTransaction,
   UserRole,
@@ -1078,13 +1083,16 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
   router.post('/bill-delete', handleDirectBillMutation);
 
   // ============================================================================
-  // 3. POST /bill-corrections — Authorized Post-Receiving Correction Workflow
-  //    Allowed roles: Restaurant OWNER or STOQO SUPER ADMIN ONLY
-  //    - Never overwrites original bill items, billNumber, billDate, vendor, or original amount
-  //    - Creates immutable BillCorrectionRecord with mandatory reason & actor audit
-  //    - Idempotent via deterministic correctionId (prevents duplicate stock adjustments)
-  //    - Adjusts stock via separate BILL_CORRECTION_ADJUSTMENT stockTransaction
-  //    - Adjusts vendor balance safely when differenceAmount !== 0
+  // 3. POST /bill-corrections — Authorized Complete Bill Edit & Correction Audit
+  //    Allowed roles: Restaurant OWNER, MANAGER, or STOQO SUPER ADMIN
+  //    - Preserves originalSnapshot (immutable once saved), originalTotalAmount,
+  //      attachments, lock flags, PO references, and creator metadata
+  //    - Prevents duplicate invoice numbers for the same vendor (excl. edited bill)
+  //    - Creates immutable BillCorrectionRecord with full header + item deltas
+  //    - Idempotent via deterministic correctionId (prevents duplicate stock txns)
+  //    - Adjusts stock ONLY by delta (never touches qty on rate-only edits; skips
+  //      BILL_RECORD_ONLY / custom items completely)
+  //    - Adjusts vendor balance safely (including vendor reassignment & paid delta)
   // ============================================================================
   router.post('/bill-corrections', async (req: Request, res: Response) => {
     try {
@@ -1096,6 +1104,16 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       const {
         restaurantId,
         billId,
+        vendorId: rawVendorId,
+        vendorName: rawVendorName,
+        billNumber: rawBillNumber,
+        billDate: rawBillDate,
+        overallDiscountAmount: rawOverallDiscountAmount,
+        paymentStatus: rawPaymentStatus,
+        paidAmount: rawPaidAmount,
+        paymentMode: rawPaymentMode,
+        paymentReference: rawPaymentReference,
+        notes: rawNotes,
         correctedItems: rawCorrectedItems,
         supplyType: rawSupplyType,
         roundOffMode: rawRoundOffMode,
@@ -1116,14 +1134,14 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       if (correctionReason.length < 5 || correctionReason.length > 500) {
         return res.status(400).json({
           code: 'REASON_REQUIRED',
-          error: 'A clear correction reason (5 to 500 characters) is mandatory.',
+          error: 'A clear reason for editing (5 to 500 characters) is mandatory.',
         });
       }
 
       if (confirmCorrection !== true) {
         return res.status(400).json({
           code: 'CONFIRMATION_REQUIRED',
-          error: 'Explicit confirmation is required before applying a bill correction.',
+          error: 'Explicit confirmation is required before saving bill changes.',
         });
       }
 
@@ -1131,14 +1149,14 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       if (idempotencyKey.length < 6 || idempotencyKey.length > 120) {
         return res.status(400).json({
           code: 'IDEMPOTENCY_KEY_REQUIRED',
-          error: 'A valid idempotencyKey is required to prevent duplicate corrections.',
+          error: 'A valid idempotencyKey is required to prevent duplicate edits.',
         });
       }
 
       if (!Array.isArray(rawCorrectedItems) || rawCorrectedItems.length === 0) {
         return res.status(400).json({
           code: 'CORRECTION_ITEMS_REQUIRED',
-          error: 'At least one corrected bill item must be provided.',
+          error: 'At least one bill item must be provided.',
         });
       }
 
@@ -1147,18 +1165,21 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         return res.status(404).json({ code: 'RESTAURANT_NOT_FOUND', error: 'Restaurant not found.' });
       }
 
-      // STRICT RBAC: ONLY Restaurant OWNER or STOQO SUPER ADMIN
-      if (!ctx.isOwner && !ctx.isSuperAdmin) {
+      // STRICT RBAC: Restaurant OWNER, MANAGER, or STOQO SUPER ADMIN
+      if (!ctx.isManagerOrOwner && !ctx.isSuperAdmin) {
         return res.status(403).json({
           code: 'CORRECTION_FORBIDDEN',
           error:
-            'Only an authorized Restaurant Owner or STOQO Super Admin can apply post-receiving corrections to locked bills.',
+            'Only an authorized Restaurant Owner, Manager, or STOQO Super Admin can edit purchase bills.',
         });
       }
 
-      // If acting as Restaurant Owner (not Super Admin), require active entitlement
-      const actorRole: 'OWNER' | 'SUPER_ADMIN' = ctx.isSuperAdmin && !ctx.isOwner ? 'SUPER_ADMIN' : ctx.isOwner ? 'OWNER' : 'SUPER_ADMIN';
-      if (actorRole === 'OWNER' && !ctx.isEntitled) {
+      const actorRole: 'OWNER' | 'MANAGER' | 'SUPER_ADMIN' = ctx.isOwner
+        ? 'OWNER'
+        : ctx.isManagerOrOwner
+        ? 'MANAGER'
+        : 'SUPER_ADMIN';
+      if (actorRole !== 'SUPER_ADMIN' && !ctx.isEntitled) {
         return res.status(402).json({
           code: 'SUBSCRIPTION_REQUIRED',
           error: 'Active STOQO subscription or trial is required.',
@@ -1190,15 +1211,15 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       if (originalItems.length === 0) {
         return res.status(400).json({
           code: 'BILL_HAS_NO_ITEMS',
-          error: 'Cannot apply item-level correction because the original bill has no line items.',
+          error: 'Cannot edit line items because the bill has no line items.',
         });
       }
 
-      // Determine latest effective items (original bill or most recent prior correction)
-      // so sequential corrections compute exact incremental deltas without double-adjusting stock!
-      const allCorrectionsEntries = await auth.db.listCollection(
-        `restaurants/${restaurantId}/billCorrections`
-      );
+      // Determine latest effective state (from latest prior correction or current bill doc)
+      const [allCorrectionsEntries, allPurchasesEntries] = await Promise.all([
+        auth.db.listCollection(`restaurants/${restaurantId}/billCorrections`),
+        auth.db.listCollection(`restaurants/${restaurantId}/purchases`),
+      ]);
       const priorCorrectionsForBill = allCorrectionsEntries
         .map((e) => e.data as BillCorrectionRecord)
         .filter((c) => c.originalBillId === bill.id)
@@ -1214,11 +1235,168 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
           ? latestCorrection.correctedItems
           : originalItems;
 
-      const previousEffectiveAmount = round2(
+      const prevBillNumber = String(latestCorrection?.correctedBillNumber ?? bill.billNumber ?? '').trim();
+      const prevBillDate = String(
+        latestCorrection?.correctedBillDate ?? bill.billDate ?? bill.createdAt?.slice(0, 10) ?? ''
+      ).trim().slice(0, 10);
+      const prevVendorId = String(latestCorrection?.correctedVendorId ?? bill.vendorId ?? '').trim();
+      const prevVendorName = String(latestCorrection?.correctedVendorName ?? bill.vendorName ?? '').trim();
+      const rawPrevOverallDiscount = roundCurrency(
+        Math.max(0, Number(latestCorrection?.correctedOverallDiscount ?? bill.overallDiscountAmount ?? 0) || 0)
+      );
+      const prevSupplyType: GstSupplyType = normalizeSupplyType(
+        latestCorrection?.supplyType ?? bill.supplyType
+      );
+      const prevBaselineHasExplicitOverallShares = baselineItems.some(
+        (it) => it.overallDiscountShare !== undefined
+      );
+      const prevBaselineLineDiscountSum = roundCurrency(
+        baselineItems.reduce(
+          (sum, it) => sum + resolveLegacySafeLineTaxDiscount(it, prevSupplyType).discountAmount,
+          0
+        )
+      );
+      // Legacy AI-scanned bills baked overallDiscountAmount into item discountAmount without overallDiscountShare.
+      // Avoid applying it a second time when editing such bills.
+      const prevOverallDiscount =
+        rawPrevOverallDiscount > 0 &&
+        !latestCorrection &&
+        !prevBaselineHasExplicitOverallShares &&
+        prevBaselineLineDiscountSum >= rawPrevOverallDiscount - 0.05
+          ? 0
+          : rawPrevOverallDiscount;
+      const prevRoundOffValue = roundCurrency(
+        Number(latestCorrection?.correctedRoundOff ?? bill.roundOff ?? 0) || 0
+      );
+      const prevRoundOffMode: RoundOffMode = bill.roundOffMode
+        ? normalizeRoundOffMode(bill.roundOffMode)
+        : Math.abs(prevRoundOffValue) > 0
+        ? 'MANUAL'
+        : 'NONE';
+
+      const prevEffectiveAmount = round2(
         latestCorrection
           ? Number(latestCorrection.correctedAmount)
           : Number(bill.correctedTotalAmount ?? bill.netAmount ?? bill.totalAmount ?? 0)
       );
+      const prevPaidAmount = roundCurrency(
+        Math.max(
+          0,
+          latestCorrection?.correctedPaidAmount !== undefined
+            ? Number(latestCorrection.correctedPaidAmount) || 0
+            : bill.paidAmount !== undefined
+            ? Number(bill.paidAmount) || 0
+            : String(bill.paymentStatus || '').toUpperCase() === 'PAID'
+            ? prevEffectiveAmount
+            : 0
+        )
+      );
+      const prevRemainingAmount = roundCurrency(Math.max(0, prevEffectiveAmount - prevPaidAmount));
+      const prevPaymentStatus: 'UNPAID' | 'PARTIALLY_PAID' | 'PAID' =
+        prevRemainingAmount <= 0.01 && prevEffectiveAmount > 0
+          ? 'PAID'
+          : prevPaidAmount > 0
+          ? 'PARTIALLY_PAID'
+          : 'UNPAID';
+      const prevPaymentMode = String(latestCorrection?.correctedPaymentMode ?? bill.paymentMode ?? '').trim();
+      const prevPaymentReference = String(latestCorrection?.correctedPaymentReference ?? bill.paymentReference ?? '').trim();
+      const prevNotes = String(latestCorrection?.correctedNotes ?? bill.notes ?? '').trim();
+
+      // Validate edited header fields
+      const nextBillNumber =
+        rawBillNumber !== undefined ? String(rawBillNumber).trim().slice(0, 100) : prevBillNumber;
+      if (!nextBillNumber) {
+        return res.status(400).json({
+          code: 'INVALID_BILL_NUMBER',
+          error: 'Bill / Invoice number cannot be empty.',
+        });
+      }
+
+      const nextBillDate =
+        rawBillDate !== undefined ? String(rawBillDate).trim().slice(0, 10) : prevBillDate;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(nextBillDate)) {
+        return res.status(400).json({
+          code: 'INVALID_BILL_DATE',
+          error: 'Invoice date must be in YYYY-MM-DD format.',
+        });
+      }
+      const parsedDate = new Date(`${nextBillDate}T00:00:00Z`);
+      if (Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== nextBillDate) {
+        return res.status(400).json({
+          code: 'INVALID_BILL_DATE',
+          error: 'Invoice date is not a valid calendar date.',
+        });
+      }
+
+      let nextVendorId =
+        rawVendorId !== undefined ? String(rawVendorId).trim().slice(0, 128) : prevVendorId;
+      let nextVendorName =
+        rawVendorName !== undefined ? String(rawVendorName).trim().slice(0, 150) : prevVendorName;
+      if (!nextVendorId) {
+        return res.status(400).json({
+          code: 'INVALID_VENDOR',
+          error: 'A valid vendor must be selected.',
+        });
+      }
+      if (nextVendorId !== prevVendorId) {
+        const nextVendorDoc = await auth.db.getDocument(`restaurants/${restaurantId}/vendors/${nextVendorId}`);
+        if (!nextVendorDoc) {
+          return res.status(404).json({
+            code: 'VENDOR_NOT_FOUND',
+            error: 'Selected vendor was not found in this restaurant.',
+          });
+        }
+        if (!nextVendorName && typeof nextVendorDoc.name === 'string') {
+          nextVendorName = nextVendorDoc.name.trim().slice(0, 150);
+        }
+      }
+      if (!nextVendorName) {
+        nextVendorName = prevVendorName || 'Vendor';
+      }
+
+      // Duplicate invoice number check for the same vendor (excluding the bill being edited)
+      const allPurchases = allPurchasesEntries.map((e) => ({
+        ...(e.data as Purchase),
+        id: e.id,
+      }));
+      const dupCheck = findDuplicatePurchaseBill({
+        billNumber: nextBillNumber,
+        vendorId: nextVendorId,
+        vendorName: nextVendorName,
+        purchases: allPurchases,
+        excludePurchaseId: bill.id,
+      });
+      if (dupCheck.isDuplicate) {
+        return res.status(409).json({
+          code: 'DUPLICATE_INVOICE_NUMBER',
+          error: dupCheck.reason,
+        });
+      }
+
+      const correctionSupplyType: GstSupplyType = normalizeSupplyType(rawSupplyType || prevSupplyType);
+      const correctionRoundOffMode: RoundOffMode = rawRoundOffMode
+        ? normalizeRoundOffMode(rawRoundOffMode)
+        : prevRoundOffMode;
+
+      const requestedOverallDiscount =
+        rawOverallDiscountAmount !== undefined
+          ? Number(rawOverallDiscountAmount)
+          : prevOverallDiscount;
+      if (!Number.isFinite(requestedOverallDiscount) || requestedOverallDiscount < 0) {
+        return res.status(400).json({
+          code: 'INVALID_OVERALL_DISCOUNT',
+          error: 'Overall bill discount cannot be negative.',
+        });
+      }
+
+      const nextPaymentMode =
+        rawPaymentMode !== undefined ? String(rawPaymentMode).trim().slice(0, 50) : prevPaymentMode;
+      const nextPaymentReference =
+        rawPaymentReference !== undefined
+          ? String(rawPaymentReference).trim().slice(0, 120)
+          : prevPaymentReference;
+      const nextNotes =
+        rawNotes !== undefined ? String(rawNotes).trim().slice(0, 1000) : prevNotes;
 
       // Map incoming corrected values by itemId (or index fallback)
       const incomingMap = new Map<string, CorrectionItemInput>();
@@ -1229,38 +1407,80 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
 
       const nowIso = new Date(nowMs()).toISOString();
       const actorName = String(
-        ctx.member?.name || auth.user.displayName || auth.user.email || (actorRole === 'SUPER_ADMIN' ? 'STOQO Super Admin' : 'Owner')
+        ctx.member?.name ||
+          auth.user.displayName ||
+          auth.user.email ||
+          (actorRole === 'SUPER_ADMIN' ? 'STOQO Super Admin' : actorRole === 'MANAGER' ? 'Manager' : 'Owner')
       ).trim();
 
-      const correctionSupplyType: GstSupplyType = normalizeSupplyType(
-        rawSupplyType || latestCorrection?.supplyType || bill.supplyType
+      // Baseline computed lines & totals (preserve legacy-safe overallDiscountShare)
+      const prevBaselineResolved = baselineItems.map((baseRow) =>
+        resolveLegacySafeLineTaxDiscount(baseRow, prevSupplyType)
       );
-      const correctionRoundOffMode: RoundOffMode = rawRoundOffMode
-        ? normalizeRoundOffMode(rawRoundOffMode)
-        : bill.roundOffMode
-        ? normalizeRoundOffMode(bill.roundOffMode)
-        : 'NONE';
-
-      const prevComputedLines = baselineItems.map((baseRow) =>
-        resolveLegacySafeLineTaxDiscount(baseRow, correctionSupplyType)
+      const prevDocCalc = computeDocumentTotalsWithOverallDiscount(
+        prevBaselineResolved.map((l) => ({
+          quantity: l.quantity,
+          rate: l.rate,
+          discountEnabled: l.discountEnabled,
+          discountType: l.discountType,
+          discountValue: l.discountValue,
+          gstEnabled: l.gstEnabled,
+          gstPercent: l.gstPercent,
+          hsnSac: l.hsnSac,
+        })),
+        {
+          supplyType: prevSupplyType,
+          roundOffMode: prevRoundOffMode,
+          manualRoundOff: prevRoundOffValue,
+          overallDiscountAmount: prevOverallDiscount,
+        }
       );
-      const prevDocTotals = computePurchaseDocumentTotals(prevComputedLines, {
-        supplyType: correctionSupplyType,
-        roundOffMode: bill.roundOffMode ? normalizeRoundOffMode(bill.roundOffMode) : 'NONE',
-        manualRoundOff: Number(latestCorrection?.correctedRoundOff ?? bill.roundOff ?? 0),
-      });
 
-      const correctedItems: PurchaseItemRow[] = [];
-      const nextComputedLines = [];
-      const itemDeltas: BillCorrectionItemDelta[] = [];
-      let hasAnyChange = false;
+      // Prepare next raw lines and validate every item
+      const nextRawInputs: Array<{
+        baseRow: PurchaseItemRow;
+        prevLine: ReturnType<typeof computePurchaseLineTaxDiscount> & { overallDiscountShare: number };
+        itemName: string;
+        unit: string;
+        stockTreatment: PurchaseStockTreatment;
+        quantity: number;
+        rate: number;
+        discountEnabled: boolean;
+        discountType: DiscountType;
+        discountValue: number;
+        gstEnabled: boolean;
+        gstPercent: number;
+        hsnSac: string;
+      }> = [];
 
       for (let i = 0; i < baselineItems.length; i++) {
         const baseRow = baselineItems[i];
-        const prevLine = prevComputedLines[i];
-        const matchInput = incomingMap.get(baseRow.itemId) || (rawCorrectedItems[i] as CorrectionItemInput | undefined);
+        const prevLine = prevDocCalc.lines[i];
+        const matchInput =
+          incomingMap.get(baseRow.itemId) || (rawCorrectedItems[i] as CorrectionItemInput | undefined);
 
-        const nextQty = matchInput ? round2(Number(matchInput.quantity)) : prevLine.quantity;
+        const nextItemName =
+          matchInput?.itemName !== undefined
+            ? String(matchInput.itemName).trim().slice(0, 150)
+            : String(baseRow.itemName || '').trim();
+        if (!nextItemName) {
+          return res.status(400).json({
+            code: 'INVALID_ITEM_NAME',
+            error: `Item #${i + 1}: Item name cannot be empty.`,
+          });
+        }
+        const nextUnit =
+          matchInput?.unit !== undefined
+            ? String(matchInput.unit).trim().slice(0, 30)
+            : String(baseRow.unit || 'Unit').trim();
+        if (!nextUnit) {
+          return res.status(400).json({
+            code: 'INVALID_ITEM_UNIT',
+            error: `${nextItemName}: Unit cannot be empty.`,
+          });
+        }
+
+        const nextQty = matchInput ? roundQuantity(Number(matchInput.quantity)) : prevLine.quantity;
         const nextRate = matchInput ? round2(Number(matchInput.rate)) : prevLine.rate;
         const nextDiscountEnabled =
           matchInput?.discountEnabled !== undefined
@@ -1299,7 +1519,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
             hsnSac: nextHsnSac,
             supplyType: correctionSupplyType,
           },
-          baseRow.itemName
+          nextItemName
         );
         if (!lineValidation.valid) {
           return res.status(400).json({
@@ -1308,7 +1528,17 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
           });
         }
 
-        const nextLine = computePurchaseLineTaxDiscount({
+        const stockTreatment: PurchaseStockTreatment =
+          baseRow.stockTreatment === 'BILL_RECORD_ONLY' || baseRow.isCustomItem
+            ? 'BILL_RECORD_ONLY'
+            : 'ADD_TO_INVENTORY';
+
+        nextRawInputs.push({
+          baseRow,
+          prevLine,
+          itemName: nextItemName,
+          unit: nextUnit,
+          stockTreatment,
           quantity: nextQty,
           rate: nextRate,
           discountEnabled: nextDiscountEnabled,
@@ -1317,15 +1547,54 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
           gstEnabled: nextGstEnabled,
           gstPercent: nextGstPercent,
           hsnSac: nextHsnSac,
-          supplyType: correctionSupplyType,
         });
-        nextComputedLines.push(nextLine);
+      }
 
-        const quantityDelta = roundCurrency(nextLine.quantity - prevLine.quantity);
+      const nextDocCalc = computeDocumentTotalsWithOverallDiscount(
+        nextRawInputs.map((n) => ({
+          quantity: n.quantity,
+          rate: n.rate,
+          discountEnabled: n.discountEnabled,
+          discountType: n.discountType,
+          discountValue: n.discountValue,
+          gstEnabled: n.gstEnabled,
+          gstPercent: n.gstPercent,
+          hsnSac: n.hsnSac,
+        })),
+        {
+          supplyType: correctionSupplyType,
+          roundOffMode: correctionRoundOffMode,
+          manualRoundOff: Number(manualRoundOff ?? prevRoundOffValue ?? 0),
+          overallDiscountAmount: requestedOverallDiscount,
+        }
+      );
+
+      if (requestedOverallDiscount > nextDocCalc.preOverallTaxableSubtotal + 0.01) {
+        return res.status(400).json({
+          code: 'INVALID_OVERALL_DISCOUNT',
+          error: `Overall bill discount (₹${requestedOverallDiscount.toFixed(2)}) cannot exceed subtotal after item discounts (₹${nextDocCalc.preOverallTaxableSubtotal.toFixed(2)}).`,
+        });
+      }
+
+      const correctedItems: PurchaseItemRow[] = [];
+      const itemDeltas: BillCorrectionItemDelta[] = [];
+      let hasLineChange = false;
+      let stockPurchaseSubtotal = 0;
+      let nonStockPurchaseSubtotal = 0;
+
+      for (let i = 0; i < nextRawInputs.length; i++) {
+        const meta = nextRawInputs[i];
+        const prevLine = meta.prevLine;
+        const nextLine = nextDocCalc.lines[i];
+        const baseRow = meta.baseRow;
+
+        const quantityDelta = roundQuantity(nextLine.quantity - prevLine.quantity);
         const rateDelta = roundCurrency(nextLine.rate - prevLine.rate);
         const amountDelta = roundCurrency(nextLine.finalAmount - prevLine.finalAmount);
 
         if (
+          meta.itemName !== String(baseRow.itemName || '').trim() ||
+          meta.unit !== String(baseRow.unit || 'Unit').trim() ||
           quantityDelta !== 0 ||
           rateDelta !== 0 ||
           amountDelta !== 0 ||
@@ -1336,16 +1605,19 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
           nextLine.gstPercent !== prevLine.gstPercent ||
           nextLine.hsnSac !== prevLine.hsnSac
         ) {
-          hasAnyChange = true;
+          hasLineChange = true;
         }
 
-        const stockTreatment: PurchaseStockTreatment =
-          baseRow.stockTreatment === 'BILL_RECORD_ONLY' || baseRow.isCustomItem
-            ? 'BILL_RECORD_ONLY'
-            : 'ADD_TO_INVENTORY';
+        if (meta.stockTreatment === 'BILL_RECORD_ONLY') {
+          nonStockPurchaseSubtotal = roundCurrency(nonStockPurchaseSubtotal + nextLine.finalAmount);
+        } else {
+          stockPurchaseSubtotal = roundCurrency(stockPurchaseSubtotal + nextLine.finalAmount);
+        }
 
         correctedItems.push({
           ...baseRow,
+          itemName: meta.itemName,
+          unit: meta.unit,
           quantity: nextLine.quantity,
           rate: nextLine.rate,
           purchaseRate: nextLine.rate,
@@ -1359,6 +1631,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
           discountType: nextLine.discountType,
           discountValue: nextLine.discountValue,
           discountAmount: nextLine.discountAmount,
+          overallDiscountShare: nextLine.overallDiscountShare,
           taxableAmount: nextLine.taxableAmount,
           gstEnabled: nextLine.gstEnabled,
           gstPercent: nextLine.gstPercent,
@@ -1372,14 +1645,18 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
           gstAmount: nextLine.gstAmount,
           finalAmount: nextLine.finalAmount,
           effectiveUnitCost: nextLine.effectiveUnitCost,
-          stockTreatment,
+          stockTreatment: meta.stockTreatment,
         });
 
         itemDeltas.push({
           itemId: baseRow.itemId,
-          itemName: baseRow.itemName,
-          unit: baseRow.unit,
-          stockTreatment,
+          itemName: meta.itemName,
+          previousItemName: baseRow.itemName,
+          correctedItemName: meta.itemName,
+          unit: meta.unit,
+          previousUnit: baseRow.unit,
+          correctedUnit: meta.unit,
+          stockTreatment: meta.stockTreatment,
           isCustomItem: Boolean(baseRow.isCustomItem),
           previousQuantity: prevLine.quantity,
           correctedQuantity: nextLine.quantity,
@@ -1407,35 +1684,151 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
           previousTaxableAmount: prevLine.taxableAmount,
           correctedTaxableAmount: nextLine.taxableAmount,
           hsnSac: nextLine.hsnSac,
+          previousHsnSac: prevLine.hsnSac,
+          correctedHsnSac: nextLine.hsnSac,
           stockAdjusted: false,
         });
       }
 
-      const nextDocTotals = computePurchaseDocumentTotals(nextComputedLines, {
-        supplyType: correctionSupplyType,
-        roundOffMode: correctionRoundOffMode,
-        manualRoundOff: Number(manualRoundOff ?? prevDocTotals.roundOff ?? 0),
-      });
+      const nextDocTotals = nextDocCalc.totals;
+      const correctedAmount = nextDocTotals.finalTotal;
+      const differenceAmount = roundCurrency(correctedAmount - prevEffectiveAmount);
 
-      if (!hasAnyChange && roundCurrency(nextDocTotals.finalTotal - previousEffectiveAmount) === 0) {
+      // Compute validated payment status & paid amount
+      let nextPaidAmount = prevPaidAmount;
+      const normalizedReqStatus = String(rawPaymentStatus || '').trim().toUpperCase();
+      if (rawPaidAmount !== undefined && Number.isFinite(Number(rawPaidAmount))) {
+        nextPaidAmount = roundCurrency(Math.max(0, Number(rawPaidAmount)));
+      } else if (normalizedReqStatus === 'PAID') {
+        nextPaidAmount = correctedAmount;
+      } else if (normalizedReqStatus === 'UNPAID') {
+        nextPaidAmount = 0;
+      }
+      if (nextPaidAmount > correctedAmount + 0.01) {
         return res.status(400).json({
-          code: 'NO_CHANGES_DETECTED',
-          error: 'No quantity, rate, discount, GST, or round-off changes were detected. Modify at least one field before submitting a correction.',
+          code: 'INVALID_PAID_AMOUNT',
+          error: `Paid amount (₹${nextPaidAmount.toFixed(2)}) cannot exceed the revised bill total (₹${correctedAmount.toFixed(2)}).`,
+        });
+      }
+      nextPaidAmount = Math.min(nextPaidAmount, correctedAmount);
+      const nextRemaining = roundCurrency(Math.max(0, correctedAmount - nextPaidAmount));
+      const nextPaymentStatus: 'UNPAID' | 'PARTIALLY_PAID' | 'PAID' =
+        nextRemaining <= 0.01 && correctedAmount > 0
+          ? 'PAID'
+          : nextPaidAmount > 0
+          ? 'PARTIALLY_PAID'
+          : 'UNPAID';
+
+      // Build human-readable header & metadata change log
+      const headerChanges: BillCorrectionHeaderChange[] = [];
+      if (nextVendorId !== prevVendorId || nextVendorName !== prevVendorName) {
+        headerChanges.push({
+          field: 'vendor',
+          label: 'Vendor',
+          oldValue: prevVendorName || prevVendorId,
+          newValue: nextVendorName || nextVendorId,
+        });
+      }
+      if (nextBillNumber !== prevBillNumber) {
+        headerChanges.push({
+          field: 'billNumber',
+          label: 'Invoice #',
+          oldValue: prevBillNumber || '—',
+          newValue: nextBillNumber,
+        });
+      }
+      if (nextBillDate !== prevBillDate) {
+        headerChanges.push({
+          field: 'billDate',
+          label: 'Invoice Date',
+          oldValue: prevBillDate || '—',
+          newValue: nextBillDate,
+        });
+      }
+      if (correctionSupplyType !== prevSupplyType) {
+        headerChanges.push({
+          field: 'supplyType',
+          label: 'GST Regime',
+          oldValue: prevSupplyType === 'INTER_STATE' ? 'Inter-State (IGST)' : 'Intra-State (CGST+SGST)',
+          newValue: correctionSupplyType === 'INTER_STATE' ? 'Inter-State (IGST)' : 'Intra-State (CGST+SGST)',
+        });
+      }
+      if (roundCurrency(nextDocCalc.appliedOverallDiscount - prevOverallDiscount) !== 0) {
+        headerChanges.push({
+          field: 'overallDiscountAmount',
+          label: 'Overall Discount',
+          oldValue: `₹${prevOverallDiscount.toFixed(2)}`,
+          newValue: `₹${nextDocCalc.appliedOverallDiscount.toFixed(2)}`,
+        });
+      }
+      if (roundCurrency(nextDocTotals.roundOff - prevDocCalc.totals.roundOff) !== 0) {
+        headerChanges.push({
+          field: 'roundOff',
+          label: 'Round-Off',
+          oldValue: `₹${prevDocCalc.totals.roundOff.toFixed(2)}`,
+          newValue: `₹${nextDocTotals.roundOff.toFixed(2)}`,
+        });
+      }
+      if (nextPaymentStatus !== prevPaymentStatus) {
+        headerChanges.push({
+          field: 'paymentStatus',
+          label: 'Payment Status',
+          oldValue: prevPaymentStatus,
+          newValue: nextPaymentStatus,
+        });
+      }
+      if (roundCurrency(nextPaidAmount - prevPaidAmount) !== 0) {
+        headerChanges.push({
+          field: 'paidAmount',
+          label: 'Paid Amount',
+          oldValue: `₹${prevPaidAmount.toFixed(2)}`,
+          newValue: `₹${nextPaidAmount.toFixed(2)}`,
+        });
+      }
+      if (nextPaymentMode !== prevPaymentMode) {
+        headerChanges.push({
+          field: 'paymentMode',
+          label: 'Payment Mode',
+          oldValue: prevPaymentMode || '—',
+          newValue: nextPaymentMode || '—',
+        });
+      }
+      if (nextPaymentReference !== prevPaymentReference) {
+        headerChanges.push({
+          field: 'paymentReference',
+          label: 'Payment Reference',
+          oldValue: prevPaymentReference || '—',
+          newValue: nextPaymentReference || '—',
+        });
+      }
+      if (nextNotes !== prevNotes) {
+        headerChanges.push({
+          field: 'notes',
+          label: 'Notes',
+          oldValue: prevNotes || '—',
+          newValue: nextNotes || '—',
         });
       }
 
-      const correctedAmount = nextDocTotals.finalTotal;
-      const differenceAmount = roundCurrency(correctedAmount - previousEffectiveAmount);
+      if (!hasLineChange && headerChanges.length === 0 && differenceAmount === 0) {
+        return res.status(400).json({
+          code: 'NO_CHANGES_DETECTED',
+          error: 'No changes were detected. Modify at least one bill field or item before saving.',
+        });
+      }
 
-      // Apply Stock & Costing Adjustments (idempotent deterministic stock transaction IDs)
+      // Apply Stock & WAC Adjustments (idempotent deterministic stock transaction IDs)
+      // - Qty change: adjust currentStock ONLY by delta (never re-add full qty!)
+      // - Rate/discount/GST-only change: DO NOT alter currentStock; update WAC & lastPurchaseRate
+      // - BILL_RECORD_ONLY / custom items: never touch stock or stockTransactions
       const stockAdjustmentTransactionIds: string[] = [];
       let anyStockAdjusted = false;
 
       for (let i = 0; i < itemDeltas.length; i++) {
         const delta = itemDeltas[i];
-        const nextLine = nextComputedLines[i];
+        const nextLine = nextDocCalc.lines[i];
         if (delta.stockTreatment === 'BILL_RECORD_ONLY' || delta.isCustomItem) continue;
-        if (delta.quantityDelta === 0 && delta.amountDelta === 0) continue;
+        if (delta.quantityDelta === 0 && delta.amountDelta === 0 && delta.rateDelta === 0) continue;
 
         const itemPath = `restaurants/${restaurantId}/items/${delta.itemId}`;
         const itemDoc = (await auth.db.getDocument(itemPath)) as Item | null;
@@ -1443,10 +1836,12 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
 
         const currentStock = getAuthoritativeAvailableStock(itemDoc);
         const currentAvgRate = getAuthoritativeAverageRate(itemDoc) || delta.previousRate;
-        const newStock = round2(Math.max(0, currentStock + delta.quantityDelta));
+        const newStock =
+          delta.quantityDelta === 0
+            ? currentStock
+            : roundQuantity(Math.max(0, currentStock + delta.quantityDelta));
         const effectiveCorrectedUnitCost = nextLine.effectiveUnitCost;
 
-        // Recalculate valuation using existing WAC methodology without modifying calculateWeightedAverageCost or currentItemRate
         let updatedAverageRate = currentAvgRate;
         if (delta.quantityDelta > 0) {
           updatedAverageRate = calculateWeightedAverageCost(
@@ -1455,10 +1850,11 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
             delta.quantityDelta,
             effectiveCorrectedUnitCost
           );
+        } else if (delta.quantityDelta < 0 && newStock > 0) {
+          const adjustedValue = Math.max(0, currentStock * currentAvgRate + delta.amountDelta);
+          updatedAverageRate = round2(adjustedValue / newStock);
         } else if (delta.quantityDelta === 0 && delta.amountDelta !== 0 && currentStock > 0) {
-          // Pure rate/discount/GST cost correction on already-received quantity
-          const currentValue = currentStock * currentAvgRate;
-          const adjustedValue = Math.max(0, currentValue + delta.amountDelta);
+          const adjustedValue = Math.max(0, currentStock * currentAvgRate + delta.amountDelta);
           updatedAverageRate = round2(adjustedValue / currentStock);
         }
 
@@ -1468,10 +1864,12 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
 
         if (!existingTxn) {
           const itemPatch: Record<string, unknown> = {
-            currentStock: newStock,
             averageStockRate: updatedAverageRate,
             updatedAt: nowIso,
           };
+          if (delta.quantityDelta !== 0) {
+            itemPatch.currentStock = newStock;
+          }
           if ((delta.rateDelta !== 0 || delta.amountDelta !== 0) && effectiveCorrectedUnitCost > 0) {
             itemPatch.lastPurchaseRate = effectiveCorrectedUnitCost;
           }
@@ -1493,7 +1891,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
             staffUid: auth.user.uid,
             staffName: actorName,
             referenceId: correctionId,
-            reason: `Bill Correction for Bill #${bill.billNumber}${
+            reason: `Bill Edit for Bill #${nextBillNumber}${
               bill.poNumber ? ` (PO #${bill.poNumber})` : ''
             }: ${correctionReason}`,
             restaurantId,
@@ -1511,19 +1909,57 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         anyStockAdjusted = true;
       }
 
-      // Apply Vendor Balance Impact if net bill amount changed
+      // Apply Vendor Balance Impact (handles both net amount/paid edits and vendor reassignment)
       let vendorBalanceAdjusted = false;
-      if (differenceAmount !== 0 && bill.vendorId) {
-        const vendorPath = `restaurants/${restaurantId}/vendors/${bill.vendorId}`;
+      const vendorChanged = nextVendorId !== prevVendorId;
+      const paidDiff = roundCurrency(nextPaidAmount - prevPaidAmount);
+      const dueDiff = roundCurrency(nextRemaining - prevRemainingAmount);
+
+      if (vendorChanged) {
+        if (prevVendorId) {
+          const oldVendorPath = `restaurants/${restaurantId}/vendors/${prevVendorId}`;
+          const oldVendorDoc = await auth.db.getDocument(oldVendorPath);
+          if (oldVendorDoc) {
+            await auth.db.setDocument(
+              oldVendorPath,
+              {
+                totalPurchases: round2(Math.max(0, (Number(oldVendorDoc.totalPurchases) || 0) - prevEffectiveAmount)),
+                totalPaid: round2(Math.max(0, (Number(oldVendorDoc.totalPaid) || 0) - prevPaidAmount)),
+                currentDue: round2(Math.max(0, (Number(oldVendorDoc.currentDue) || 0) - prevRemainingAmount)),
+                updatedAt: nowIso,
+              },
+              true
+            );
+            vendorBalanceAdjusted = true;
+          }
+        }
+        if (nextVendorId) {
+          const newVendorPath = `restaurants/${restaurantId}/vendors/${nextVendorId}`;
+          const newVendorDoc = await auth.db.getDocument(newVendorPath);
+          if (newVendorDoc) {
+            await auth.db.setDocument(
+              newVendorPath,
+              {
+                totalPurchases: round2(Math.max(0, (Number(newVendorDoc.totalPurchases) || 0) + correctedAmount)),
+                totalPaid: round2(Math.max(0, (Number(newVendorDoc.totalPaid) || 0) + nextPaidAmount)),
+                currentDue: round2(Math.max(0, (Number(newVendorDoc.currentDue) || 0) + nextRemaining)),
+                updatedAt: nowIso,
+              },
+              true
+            );
+            vendorBalanceAdjusted = true;
+          }
+        }
+      } else if ((differenceAmount !== 0 || paidDiff !== 0 || dueDiff !== 0) && nextVendorId) {
+        const vendorPath = `restaurants/${restaurantId}/vendors/${nextVendorId}`;
         const vendorDoc = await auth.db.getDocument(vendorPath);
         if (vendorDoc) {
-          const nextTotalPurchases = round2(Math.max(0, (Number(vendorDoc.totalPurchases) || 0) + differenceAmount));
-          const nextCurrentDue = round2(Math.max(0, (Number(vendorDoc.currentDue) || 0) + differenceAmount));
           await auth.db.setDocument(
             vendorPath,
             {
-              totalPurchases: nextTotalPurchases,
-              currentDue: nextCurrentDue,
+              totalPurchases: round2(Math.max(0, (Number(vendorDoc.totalPurchases) || 0) + differenceAmount)),
+              totalPaid: round2(Math.max(0, (Number(vendorDoc.totalPaid) || 0) + paidDiff)),
+              currentDue: round2(Math.max(0, (Number(vendorDoc.currentDue) || 0) + dueDiff)),
               updatedAt: nowIso,
             },
             true
@@ -1532,30 +1968,51 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         }
       }
 
-      // Create immutable BillCorrectionRecord (original bill items & original amount remain completely intact!)
+      // Create immutable BillCorrectionRecord with full before/after audit details
       const correctionRecord: BillCorrectionRecord = {
         id: correctionId,
         restaurantId,
         originalBillId: bill.id,
-        billNumber: bill.billNumber,
+        billNumber: nextBillNumber,
+        previousBillNumber: prevBillNumber,
+        correctedBillNumber: nextBillNumber,
+        previousBillDate: prevBillDate,
+        correctedBillDate: nextBillDate,
         ...(bill.poId ? { originalPoId: bill.poId } : {}),
         ...(bill.poNumber ? { originalPoNumber: bill.poNumber } : {}),
-        vendorId: bill.vendorId,
-        vendorName: bill.vendorName,
+        vendorId: nextVendorId,
+        vendorName: nextVendorName,
+        previousVendorId: prevVendorId,
+        correctedVendorId: nextVendorId,
+        previousVendorName: prevVendorName,
+        correctedVendorName: nextVendorName,
+        previousOverallDiscount: prevOverallDiscount,
+        correctedOverallDiscount: nextDocCalc.appliedOverallDiscount,
+        previousPaymentStatus: prevPaymentStatus,
+        correctedPaymentStatus: nextPaymentStatus,
+        previousPaidAmount: prevPaidAmount,
+        correctedPaidAmount: nextPaidAmount,
+        previousPaymentMode: prevPaymentMode,
+        correctedPaymentMode: nextPaymentMode,
+        previousPaymentReference: prevPaymentReference,
+        correctedPaymentReference: nextPaymentReference,
+        previousNotes: prevNotes,
+        correctedNotes: nextNotes,
+        headerChanges,
         originalItems: baselineItems,
         correctedItems,
         itemDeltas,
-        previousAmount: previousEffectiveAmount,
+        previousAmount: prevEffectiveAmount,
         correctedAmount,
         differenceAmount,
         supplyType: correctionSupplyType,
-        previousTaxableValue: prevDocTotals.taxableValue,
+        previousTaxableValue: prevDocCalc.totals.taxableValue,
         correctedTaxableValue: nextDocTotals.taxableValue,
-        previousTotalDiscount: prevDocTotals.totalDiscount,
+        previousTotalDiscount: prevDocCalc.totals.totalDiscount,
         correctedTotalDiscount: nextDocTotals.totalDiscount,
-        previousTotalGst: prevDocTotals.totalGst,
+        previousTotalGst: prevDocCalc.totals.totalGst,
         correctedTotalGst: nextDocTotals.totalGst,
-        previousRoundOff: prevDocTotals.roundOff,
+        previousRoundOff: prevDocCalc.totals.roundOff,
         correctedRoundOff: nextDocTotals.roundOff,
         stockAdjusted: anyStockAdjusted,
         stockAdjustmentTransactionIds,
@@ -1571,38 +2028,91 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
 
       await auth.db.setDocument(correctionPath, correctionRecord as unknown as Record<string, unknown>);
 
-      // Update ONLY non-destructive correction summary & payment remaining balance on original bill
+      // Capture immutable originalSnapshot ONCE on the first edit of this bill
       const originalBillAmount = round2(Number(bill.originalTotalAmount ?? bill.netAmount ?? bill.totalAmount ?? 0));
-      const paidAmount = round2(
-        bill.paidAmount !== undefined
-          ? Number(bill.paidAmount) || 0
-          : bill.paymentStatus === 'paid' || bill.paymentStatus === 'PAID'
-          ? originalBillAmount
-          : 0
-      );
-      const nextRemaining = round2(Math.max(0, correctedAmount - paidAmount));
-      const nextPaymentStatus: 'UNPAID' | 'PARTIALLY_PAID' | 'PAID' =
-        nextRemaining <= 0.01 ? 'PAID' : paidAmount > 0 ? 'PARTIALLY_PAID' : 'UNPAID';
       const totalCumulativeDiff = round2(correctedAmount - originalBillAmount);
       const nextCorrectionCount = priorCorrectionsForBill.length + 1;
 
-      await auth.db.setDocument(
-        billPath,
-        {
-          correctedTotalAmount: correctedAmount,
-          correctionAdjustmentTotal: totalCumulativeDiff,
-          correctionCount: nextCorrectionCount,
-          lastCorrectionAt: nowIso,
-          lastCorrectionId: correctionId,
-          remainingAmount: nextRemaining,
-          paymentStatus: nextPaymentStatus,
-          updatedAt: nowIso,
-        },
-        true
-      );
+      const billUpdatePatch: Record<string, unknown> = {
+        vendorId: nextVendorId,
+        vendorName: nextVendorName,
+        billNumber: nextBillNumber,
+        billDate: nextBillDate,
+        supplyType: correctionSupplyType,
+        overallDiscountAmount: nextDocCalc.appliedOverallDiscount,
+        roundOffMode: correctionRoundOffMode,
+        roundOff: nextDocTotals.roundOff,
+        grossSubtotal: nextDocTotals.grossSubtotal,
+        totalDiscount: nextDocTotals.totalDiscount,
+        taxableValue: nextDocTotals.taxableValue,
+        cgstTotal: nextDocTotals.cgstTotal,
+        sgstTotal: nextDocTotals.sgstTotal,
+        igstTotal: nextDocTotals.igstTotal,
+        totalGst: nextDocTotals.totalGst,
+        taxAmount: nextDocTotals.totalGst,
+        stockPurchaseSubtotal,
+        nonStockPurchaseSubtotal,
+        items: correctedItems,
+        itemsCount: correctedItems.length,
+        totalQuantity: nextDocTotals.totalQuantity,
+        totalAmount: correctedAmount,
+        netAmount: correctedAmount,
+        correctedTotalAmount: correctedAmount,
+        correctionAdjustmentTotal: totalCumulativeDiff,
+        correctionCount: nextCorrectionCount,
+        lastCorrectionAt: nowIso,
+        lastCorrectionId: correctionId,
+        paidAmount: nextPaidAmount,
+        remainingAmount: nextRemaining,
+        paymentStatus: nextPaymentStatus,
+        paymentMode: nextPaymentMode,
+        paymentReference: nextPaymentReference,
+        notes: nextNotes,
+        updatedAt: nowIso,
+      };
+
+      if (bill.originalTotalAmount === undefined) {
+        billUpdatePatch.originalTotalAmount = originalBillAmount;
+      }
+
+      if (!bill.originalSnapshot || typeof bill.originalSnapshot !== 'object') {
+        const snapshot: PurchaseOriginalSnapshot = {
+          billNumber: prevBillNumber,
+          billDate: prevBillDate,
+          vendorId: prevVendorId,
+          vendorName: prevVendorName,
+          supplyType: prevSupplyType,
+          overallDiscountAmount: prevOverallDiscount,
+          grossSubtotal: prevDocCalc.totals.grossSubtotal,
+          totalDiscount: prevDocCalc.totals.totalDiscount,
+          taxableValue: prevDocCalc.totals.taxableValue,
+          cgstTotal: prevDocCalc.totals.cgstTotal,
+          sgstTotal: prevDocCalc.totals.sgstTotal,
+          igstTotal: prevDocCalc.totals.igstTotal,
+          totalGst: prevDocCalc.totals.totalGst,
+          roundOffMode: prevRoundOffMode,
+          roundOff: prevDocCalc.totals.roundOff,
+          totalAmount: originalBillAmount,
+          netAmount: originalBillAmount,
+          paymentStatus: prevPaymentStatus,
+          paidAmount: prevPaidAmount,
+          paymentMode: prevPaymentMode,
+          paymentReference: prevPaymentReference,
+          notes: prevNotes,
+          items: originalItems,
+          capturedAt: nowIso,
+        };
+        billUpdatePatch.originalSnapshot = snapshot;
+      }
+
+      await auth.db.setDocument(billPath, billUpdatePatch, true);
 
       // Immutable Audit Log
       const auditId = `audit_bcorr_${nowMs()}_${sha256Hex(`${correctionId}:${auth.user.uid}`).slice(0, 8)}`;
+      const headerSummary =
+        headerChanges.length > 0
+          ? ` Header changes: ${headerChanges.map((h) => `${h.label} (${h.oldValue} -> ${h.newValue})`).join(', ')}.`
+          : '';
       await auth.db.setDocument(`restaurants/${restaurantId}/auditLogs/${auditId}`, {
         id: auditId,
         actorUid: auth.user.uid,
@@ -1611,13 +2121,13 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         action: 'BILL_CORRECTION_APPLIED',
         entity: 'BillCorrection',
         entityId: correctionId,
-        details: `Applied authorized bill correction (${correctionId}) on locked Bill #${bill.billNumber}${
+        details: `Edited Bill #${nextBillNumber}${
           bill.poNumber ? ` (PO #${bill.poNumber})` : ''
-        } for ${bill.vendorName}. Amount: ₹${previousEffectiveAmount.toFixed(2)} -> ₹${correctedAmount.toFixed(
+        } for ${nextVendorName}. Amount: ₹${prevEffectiveAmount.toFixed(2)} -> ₹${correctedAmount.toFixed(
           2
         )} (Diff: ${differenceAmount >= 0 ? '+' : ''}₹${differenceAmount.toFixed(
           2
-        )}). Stock adjusted: ${anyStockAdjusted ? `Yes (${stockAdjustmentTransactionIds.length} txn)` : 'No'}. Reason: ${correctionReason}`,
+        )}). Stock adjusted: ${anyStockAdjusted ? `Yes (${stockAdjustmentTransactionIds.length} txn)` : 'No'}.${headerSummary} Reason: ${correctionReason}`,
         restaurantId,
         createdAt: nowIso,
       });
@@ -1640,7 +2150,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       console.error('POST /api/procurement/bill-corrections error:', err);
       return res.status(500).json({
         code: 'BILL_CORRECTION_FAILED',
-        error: err instanceof Error ? err.message : 'Failed to apply bill correction.',
+        error: err instanceof Error ? err.message : 'Failed to save bill changes.',
       });
     }
   });

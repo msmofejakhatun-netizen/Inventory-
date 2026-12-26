@@ -386,6 +386,195 @@ export function computePurchaseDocumentFromInputs(
 }
 
 /**
+ * Deterministic 3-decimal quantity rounding for weight/volume units (Kg, Ltr, etc.).
+ */
+export function roundQuantity(value: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || Object.is(num, -0)) return 0;
+  const epsilon = num >= 0 ? 1e-9 : -1e-9;
+  const rounded = Math.round((num + epsilon) * 1000) / 1000;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+export interface ComputedLineWithOverallDiscount extends ComputedTaxDiscountLine {
+  overallDiscountShare: number;
+}
+
+export interface DocumentTotalsWithOverallDiscountResult {
+  lines: ComputedLineWithOverallDiscount[];
+  totals: ComputedDocumentTotals;
+  itemDiscountTotal: number;
+  appliedOverallDiscount: number;
+  preOverallTaxableSubtotal: number;
+}
+
+/**
+ * Computes bill line totals and document totals when an optional overall bill-level
+ * discount is applied proportionally across taxable lines BEFORE GST.
+ *
+ * Keeps each line's `discountAmount` strictly equal to its own item-level discount
+ * while recording the distributed bill-level portion in `overallDiscountShare`.
+ * Re-opening an edited bill therefore never double-counts the overall discount.
+ */
+export function computeDocumentTotalsWithOverallDiscount(
+  rawLines: TaxDiscountLineInput[],
+  options: DocumentTotalsOptions & { overallDiscountAmount?: number } = {}
+): DocumentTotalsWithOverallDiscountResult {
+  const supplyType = normalizeSupplyType(options.supplyType);
+  const roundOffMode = normalizeRoundOffMode(options.roundOffMode);
+  const requestedOverallDiscount = roundCurrency(
+    Math.max(0, Number.isFinite(Number(options.overallDiscountAmount)) ? Number(options.overallDiscountAmount) : 0)
+  );
+
+  // Pass 1: compute baseline lines (item-level discount only, before overall bill discount)
+  const baseLines = rawLines.map((item) =>
+    computePurchaseLineTaxDiscount({
+      ...item,
+      supplyType: item.supplyType ? normalizeSupplyType(item.supplyType) : supplyType,
+    })
+  );
+
+  const preOverallBases = baseLines.map((l) => l.taxableAmount);
+  const preOverallTaxableSubtotal = roundCurrency(
+    preOverallBases.reduce((sum, val) => sum + val, 0)
+  );
+  const itemDiscountTotal = roundCurrency(
+    baseLines.reduce((sum, l) => sum + l.discountAmount, 0)
+  );
+
+  const appliedOverallDiscount =
+    requestedOverallDiscount > 0 && preOverallTaxableSubtotal > 0
+      ? roundCurrency(Math.min(requestedOverallDiscount, preOverallTaxableSubtotal))
+      : 0;
+
+  // Distribute overall discount proportionally; largest base absorbs rounding remainder
+  const shares: number[] = baseLines.map(() => 0);
+  if (appliedOverallDiscount > 0 && preOverallTaxableSubtotal > 0) {
+    let largestIdx = 0;
+    for (let i = 1; i < preOverallBases.length; i += 1) {
+      if (preOverallBases[i] > preOverallBases[largestIdx]) largestIdx = i;
+    }
+    let remaining = appliedOverallDiscount;
+    for (let i = 0; i < preOverallBases.length; i += 1) {
+      if (i === largestIdx) continue;
+      const share = Math.min(
+        preOverallBases[i],
+        roundCurrency((preOverallBases[i] / preOverallTaxableSubtotal) * appliedOverallDiscount)
+      );
+      shares[i] = share;
+      remaining = roundCurrency(remaining - share);
+    }
+    shares[largestIdx] = Math.min(preOverallBases[largestIdx], Math.max(0, roundCurrency(remaining)));
+  }
+
+  // Pass 2: compute GST and final amounts after overall discount share
+  const lines: ComputedLineWithOverallDiscount[] = baseLines.map((base, idx) => {
+    const share = shares[idx];
+    if (share <= 0) {
+      return { ...base, overallDiscountShare: 0 };
+    }
+
+    const taxableAmount = roundCurrency(Math.max(0, base.taxableAmount - share));
+    let cgstAmount = 0;
+    let sgstAmount = 0;
+    let igstAmount = 0;
+    let gstAmount = 0;
+
+    if (base.gstEnabled && base.gstPercent > 0 && taxableAmount > 0) {
+      if (supplyType === 'INTER_STATE') {
+        igstAmount = roundCurrency((taxableAmount * base.gstPercent) / 100);
+        gstAmount = igstAmount;
+      } else {
+        const halfRate = Number((base.gstPercent / 2).toFixed(4));
+        cgstAmount = roundCurrency((taxableAmount * halfRate) / 100);
+        sgstAmount = roundCurrency((taxableAmount * halfRate) / 100);
+        gstAmount = roundCurrency(cgstAmount + sgstAmount);
+      }
+    }
+
+    const finalAmount = roundCurrency(taxableAmount + gstAmount);
+    const taxableUnitCost = base.quantity > 0 ? roundCurrency(taxableAmount / base.quantity) : roundCurrency(base.rate);
+    const effectiveUnitCost = base.quantity > 0 ? roundCurrency(finalAmount / base.quantity) : roundCurrency(base.rate);
+
+    return {
+      ...base,
+      overallDiscountShare: share,
+      taxableAmount,
+      cgstAmount,
+      sgstAmount,
+      igstAmount,
+      gstAmount,
+      finalAmount,
+      taxableUnitCost,
+      effectiveUnitCost,
+    };
+  });
+
+  // Compute document totals cleanly (including appliedOverallDiscount inside totalDiscount)
+  let totalQuantity = 0;
+  let grossSubtotal = 0;
+  let taxableValue = 0;
+  let cgstTotal = 0;
+  let sgstTotal = 0;
+  let igstTotal = 0;
+
+  for (const line of lines) {
+    totalQuantity += Number(line.quantity) || 0;
+    grossSubtotal += Number(line.grossAmount) || 0;
+    taxableValue += Number(line.taxableAmount) || 0;
+    cgstTotal += Number(line.cgstAmount) || 0;
+    sgstTotal += Number(line.sgstAmount) || 0;
+    igstTotal += Number(line.igstAmount) || 0;
+  }
+
+  totalQuantity = roundQuantity(totalQuantity);
+  grossSubtotal = roundCurrency(grossSubtotal);
+  const totalDiscount = roundCurrency(itemDiscountTotal + appliedOverallDiscount);
+  taxableValue = roundCurrency(taxableValue);
+  cgstTotal = roundCurrency(cgstTotal);
+  sgstTotal = roundCurrency(sgstTotal);
+  igstTotal = roundCurrency(igstTotal);
+  const totalGst = roundCurrency(cgstTotal + sgstTotal + igstTotal);
+  const exactTotalBeforeRoundOff = roundCurrency(taxableValue + totalGst);
+
+  let roundOff = 0;
+  let finalTotal = exactTotalBeforeRoundOff;
+  if (roundOffMode === 'AUTO') {
+    const nearestRupee = Math.round(exactTotalBeforeRoundOff);
+    roundOff = roundCurrency(nearestRupee - exactTotalBeforeRoundOff);
+    finalTotal = roundCurrency(exactTotalBeforeRoundOff + roundOff);
+  } else if (roundOffMode === 'MANUAL') {
+    const manualVal = Number(options.manualRoundOff ?? 0);
+    roundOff = Number.isFinite(manualVal)
+      ? roundCurrency(Math.max(-100, Math.min(100, manualVal)))
+      : 0;
+    finalTotal = roundCurrency(Math.max(0, exactTotalBeforeRoundOff + roundOff));
+  }
+
+  return {
+    lines,
+    totals: {
+      supplyType,
+      totalQuantity,
+      grossSubtotal,
+      totalDiscount,
+      taxableValue,
+      cgstTotal,
+      sgstTotal,
+      igstTotal,
+      totalGst,
+      exactTotalBeforeRoundOff,
+      roundOffMode,
+      roundOff,
+      finalTotal,
+    },
+    itemDiscountTotal,
+    appliedOverallDiscount,
+    preOverallTaxableSubtotal,
+  };
+}
+
+/**
  * Compute Receive Order PO vs Actual Supplier Invoice reconciliation summary.
  */
 export function computePoVsInvoiceReconciliation(params: {

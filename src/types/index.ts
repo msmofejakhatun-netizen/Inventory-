@@ -321,6 +321,8 @@ export interface PurchaseItemRow {
   scannedPackCount?: number;
   packageUnitLabel?: string;
   packageConversionFactor?: number;
+  // Optional proportional share of bill-level overall discount deducted before GST
+  overallDiscountShare?: number;
 }
 
 export type PurchasePaymentStatus = 'UNPAID' | 'PARTIALLY_PAID' | 'PAID' | 'unpaid' | 'partially_paid' | 'paid';
@@ -430,6 +432,10 @@ export interface Purchase {
   invoiceFileName?: string;
   invoiceMimeType?: string;
   overallDiscountAmount?: number;
+  paymentMode?: string;
+  paymentReference?: string;
+  notes?: string;
+  originalSnapshot?: PurchaseOriginalSnapshot;
   aiScanUsed?: boolean;
   aiScanConfidence?: 'HIGH' | 'MEDIUM' | 'LOW';
   recordedByUid: string;
@@ -439,10 +445,48 @@ export interface Purchase {
   updatedAt?: string;
 }
 
+export interface PurchaseOriginalSnapshot {
+  billNumber: string;
+  billDate: string;
+  vendorId: string;
+  vendorName: string;
+  supplyType?: GstSupplyType;
+  overallDiscountAmount?: number;
+  grossSubtotal?: number;
+  totalDiscount?: number;
+  taxableValue?: number;
+  cgstTotal?: number;
+  sgstTotal?: number;
+  igstTotal?: number;
+  totalGst?: number;
+  roundOffMode?: RoundOffMode;
+  roundOff?: number;
+  totalAmount: number;
+  netAmount: number;
+  paymentStatus?: PurchasePaymentStatus;
+  paidAmount?: number;
+  paymentMode?: string;
+  paymentReference?: string;
+  notes?: string;
+  items: PurchaseItemRow[];
+  capturedAt: string;
+}
+
+export interface BillCorrectionHeaderChange {
+  field: string;
+  label: string;
+  oldValue: string;
+  newValue: string;
+}
+
 export interface BillCorrectionItemDelta {
   itemId: string;
   itemName: string;
+  previousItemName?: string;
+  correctedItemName?: string;
   unit: string;
+  previousUnit?: string;
+  correctedUnit?: string;
   stockTreatment: PurchaseStockTreatment;
   isCustomItem?: boolean;
   previousQuantity: number;
@@ -471,6 +515,8 @@ export interface BillCorrectionItemDelta {
   previousTaxableAmount?: number;
   correctedTaxableAmount?: number;
   hsnSac?: string;
+  previousHsnSac?: string;
+  correctedHsnSac?: string;
   stockAdjusted: boolean;
   previousItemStock?: number;
   newItemStock?: number;
@@ -482,10 +528,31 @@ export interface BillCorrectionRecord {
   restaurantId: string;
   originalBillId: string;
   billNumber: string;
+  previousBillNumber?: string;
+  correctedBillNumber?: string;
+  previousBillDate?: string;
+  correctedBillDate?: string;
   originalPoId?: string;
   originalPoNumber?: string;
   vendorId: string;
   vendorName: string;
+  previousVendorId?: string;
+  correctedVendorId?: string;
+  previousVendorName?: string;
+  correctedVendorName?: string;
+  previousOverallDiscount?: number;
+  correctedOverallDiscount?: number;
+  previousPaymentStatus?: string;
+  correctedPaymentStatus?: string;
+  previousPaidAmount?: number;
+  correctedPaidAmount?: number;
+  previousPaymentMode?: string;
+  correctedPaymentMode?: string;
+  previousPaymentReference?: string;
+  correctedPaymentReference?: string;
+  previousNotes?: string;
+  correctedNotes?: string;
+  headerChanges?: BillCorrectionHeaderChange[];
   originalItems: PurchaseItemRow[];
   correctedItems: PurchaseItemRow[];
   itemDeltas: BillCorrectionItemDelta[];
@@ -508,7 +575,7 @@ export interface BillCorrectionRecord {
   actorUid: string;
   actorName: string;
   actorEmail?: string;
-  actorRole: 'OWNER' | 'SUPER_ADMIN';
+  actorRole: 'OWNER' | 'MANAGER' | 'SUPER_ADMIN';
   idempotencyKey: string;
   createdAt: string;
 }

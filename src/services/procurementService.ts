@@ -243,6 +243,16 @@ export interface BillCorrectionItemPayload {
 export interface ApplyBillCorrectionRequest {
   restaurantId: string;
   billId: string;
+  vendorId?: string;
+  vendorName?: string;
+  billNumber?: string;
+  billDate?: string;
+  overallDiscountAmount?: number;
+  paymentStatus?: 'UNPAID' | 'PARTIALLY_PAID' | 'PAID';
+  paidAmount?: number;
+  paymentMode?: string;
+  paymentReference?: string;
+  notes?: string;
   correctedItems: BillCorrectionItemPayload[];
   supplyType?: GstSupplyType;
   roundOffMode?: RoundOffMode;
