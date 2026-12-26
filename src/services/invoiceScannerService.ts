@@ -1,9 +1,31 @@
 import { auth } from '../firebase/config';
 import type { AiScannedInvoice } from '../utils/invoiceScannerUtils';
 
+import { mergeExtractedInvoicePages } from '../utils/invoiceScannerUtils';
+
 export type InvoiceScanMode = 'PURCHASE_INWARD' | 'PO_RECEIVE';
 
-export type InvoiceScanPhase = 'PREPARING' | 'UPLOADING' | 'EXTRACTING';
+export type InvoiceScanPhase = 'PREPARING' | 'UPLOADING' | 'EXTRACTING' | 'DONE';
+
+export type InvoicePageSource = 'TEXT' | 'IMAGE';
+
+export type InvoicePageStatus = 'PENDING' | 'PROCESSING' | 'DONE' | 'FAILED';
+
+export interface InvoicePageJobState {
+  pageIndex: number; // 0-based
+  totalPages: number;
+  source: InvoicePageSource;
+  status: InvoicePageStatus;
+  itemCount: number;
+  error?: string;
+  code?: string;
+  durationMs?: number;
+  model?: string;
+  // Kept in memory only so failed pages can be retried instantly without re-uploading/re-rendering
+  pageText?: string;
+  imageBlob?: Blob;
+  invoice?: AiScannedInvoice;
+}
 
 export interface InvoiceScanProgress {
   phase: InvoiceScanPhase;
@@ -12,7 +34,35 @@ export interface InvoiceScanProgress {
   totalBytes?: number;
   chunkIndex?: number;
   totalChunks?: number;
+  currentPage?: number; // 1-based
+  completedPages?: number;
+  totalPages?: number;
+  extractedItemCount?: number;
+  textPagesCount?: number;
+  ocrPagesCount?: number;
+  failedPageNumbers?: number[];
+  pageStatuses?: Array<{
+    pageIndex: number;
+    source: InvoicePageSource;
+    status: InvoicePageStatus;
+    itemCount: number;
+    error?: string;
+    durationMs?: number;
+  }>;
+  elapsedMs?: number;
   statusText: string;
+}
+
+export interface InvoiceScanResult {
+  invoice: AiScannedInvoice;
+  model: string;
+  totalPages?: number;
+  textPagesCount?: number;
+  ocrPagesCount?: number;
+  elapsedMs?: number;
+  partialFailure?: boolean;
+  failedPageNumbers?: number[];
+  pageJobs?: InvoicePageJobState[];
 }
 
 export interface PreparedInvoiceFile {
@@ -492,22 +542,22 @@ async function uploadInvoiceViaMultipart(params: {
         signal: params.signal,
         onUploadProgress: (loaded, total) => {
           const ratio = total > 0 ? Math.min(1, loaded / total) : 0;
-          const pct = Math.max(5, Math.min(98, Math.round(ratio * 100)));
+          const pct = Math.max(5, Math.min(42, Math.round(ratio * 42)));
           params.onProgress?.({
             phase: 'UPLOADING',
             percent: pct,
             uploadedBytes: Math.min(totalBytes, loaded),
             totalBytes,
-            statusText: `Uploading invoice (${pct}% · ${formatFileSizeHuman(Math.min(totalBytes, loaded))} / ${formatFileSizeHuman(totalBytes)})`,
+            statusText: `Uploading invoice (${formatFileSizeHuman(Math.min(totalBytes, loaded))} / ${formatFileSizeHuman(totalBytes)})...`,
           });
         },
         onUploadComplete: () => {
           params.onProgress?.({
             phase: 'EXTRACTING',
-            percent: 100,
+            percent: 48,
             uploadedBytes: totalBytes,
             totalBytes,
-            statusText: 'Upload complete — AI is reading line items, HSN codes & GST rates...',
+            statusText: 'Upload complete — reading line items, HSN codes & GST rates...',
           });
         },
       });
@@ -532,7 +582,7 @@ async function uploadInvoiceViaMultipart(params: {
 
       return {
         invoice: parsed.data.invoice as AiScannedInvoice,
-        model: String(parsed.data.model || 'gemini-helium'),
+        model: String(parsed.data.model || 'gemini-3.5-flash-lite'),
       };
     } catch (err: any) {
       if (
@@ -610,7 +660,7 @@ async function uploadInvoiceViaChunks(params: {
           signal: params.signal,
           onUploadProgress: (loaded) => {
             const totalLoaded = Math.min(totalBytes, uploadedBeforeChunk + loaded);
-            const pct = Math.max(2, Math.min(99, Math.round((totalLoaded / totalBytes) * 100)));
+            const pct = Math.max(4, Math.min(42, Math.round((totalLoaded / totalBytes) * 42)));
             params.onProgress?.({
               phase: 'UPLOADING',
               percent: pct,
@@ -618,7 +668,7 @@ async function uploadInvoiceViaChunks(params: {
               totalBytes,
               chunkIndex: chunkIndex + 1,
               totalChunks,
-              statusText: `Uploading part ${chunkIndex + 1} of ${totalChunks} (${pct}% · ${formatFileSizeHuman(totalLoaded)} / ${formatFileSizeHuman(totalBytes)})`,
+              statusText: `Uploading part ${chunkIndex + 1} of ${totalChunks} (${formatFileSizeHuman(totalLoaded)} / ${formatFileSizeHuman(totalBytes)})`,
             });
           },
         });
@@ -647,12 +697,12 @@ async function uploadInvoiceViaChunks(params: {
 
   params.onProgress?.({
     phase: 'EXTRACTING',
-    percent: 100,
+    percent: 48,
     uploadedBytes: totalBytes,
     totalBytes,
     chunkIndex: totalChunks,
     totalChunks,
-    statusText: 'All parts uploaded — AI is reading pages, HSN codes & GST rates...',
+    statusText: 'All parts uploaded — reading pages, HSN codes & GST rates...',
   });
 
   const completeAttempts = 2;
@@ -714,7 +764,7 @@ async function uploadInvoiceViaChunks(params: {
 
       return {
         invoice: parsed.data.invoice as AiScannedInvoice,
-        model: String(parsed.data.model || 'gemini-helium'),
+        model: String(parsed.data.model || 'gemini-3.5-flash-lite'),
       };
     } catch (err: any) {
       if (params.signal?.aborted) {
@@ -752,6 +802,608 @@ async function uploadInvoiceViaChunks(params: {
   throw lastCompleteErr || new Error('Could not extract invoice data automatically.');
 }
 
+let cachedPdfjsModule: Promise<any> | null = null;
+
+async function loadPdfjs(): Promise<any> {
+  if (!cachedPdfjsModule) {
+    cachedPdfjsModule = Promise.all([
+      import('pdfjs-dist'),
+      import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+    ]).then(([pdfjsLib, workerModule]) => {
+      const workerSrc = (workerModule as any)?.default || workerModule;
+      if (pdfjsLib.GlobalWorkerOptions && workerSrc) {
+        pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc;
+      }
+      return pdfjsLib;
+    });
+  }
+  return cachedPdfjsModule;
+}
+
+/**
+ * Reconstructs structured invoice lines from PDF.js text items so table columns
+ * (Item | HSN | Qty | Unit | Rate | Disc | GST% | Amount) remain aligned for AI extraction.
+ */
+function buildStructuredTextFromPdfItems(items: any[]): string {
+  const positioned: Array<{ str: string; x: number; y: number; w: number }> = [];
+  for (const raw of items || []) {
+    const str = String(raw?.str || '').replace(/\s+/g, ' ').trim();
+    if (!str) continue;
+    const transform = Array.isArray(raw?.transform) ? raw.transform : [1, 0, 0, 1, 0, 0];
+    const x = Number(transform[4] || 0);
+    const y = Number(transform[5] || 0);
+    const w = Number(raw?.width || 0);
+    positioned.push({ str, x, y, w });
+  }
+  if (positioned.length === 0) return '';
+
+  // Sort top-to-bottom (descending PDF Y), then left-to-right (ascending X)
+  positioned.sort((a, b) => {
+    if (Math.abs(a.y - b.y) > 4.5) return b.y - a.y;
+    return a.x - b.x;
+  });
+
+  const rows: Array<Array<{ str: string; x: number; w: number }>> = [];
+  let currentRow: Array<{ str: string; x: number; w: number }> = [];
+  let currentY = positioned[0].y;
+
+  for (const item of positioned) {
+    if (Math.abs(item.y - currentY) > 4.5) {
+      if (currentRow.length > 0) rows.push(currentRow);
+      currentRow = [{ str: item.str, x: item.x, w: item.w }];
+      currentY = item.y;
+    } else {
+      currentRow.push({ str: item.str, x: item.x, w: item.w });
+    }
+  }
+  if (currentRow.length > 0) rows.push(currentRow);
+
+  return rows
+    .map((row) => {
+      row.sort((a, b) => a.x - b.x);
+      let line = '';
+      let prevEnd = -1;
+      for (const cell of row) {
+        if (prevEnd >= 0) {
+          const gap = cell.x - prevEnd;
+          line += gap > 14 ? ' | ' : ' ';
+        }
+        line += cell.str;
+        prevEnd = cell.x + cell.w;
+      }
+      return line.trim();
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+function isEmbeddedPageTextUsable(text: string): boolean {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (cleaned.length < 45) return false;
+  const digitCount = (cleaned.match(/\d/g) || []).length;
+  const alphaCount = (cleaned.match(/[a-zA-Z]/g) || []).length;
+  // Require both readable words and numeric amounts/codes so cover watermarks fall back to OCR
+  return alphaCount >= 18 && digitCount >= 3;
+}
+
+const MAX_FAST_PDF_PAGES = 20;
+
+async function preparePdfPageJobs(params: {
+  file: File;
+  signal?: AbortSignal;
+  onProgress?: (progress: InvoiceScanProgress) => void;
+}): Promise<InvoicePageJobState[] | null> {
+  try {
+    const pdfjsLib = await loadPdfjs();
+    const arrayBuffer = await params.file.arrayBuffer();
+    if (params.signal?.aborted) throw createAbortError();
+
+    const loadingTask = pdfjsLib.getDocument({
+      data: new Uint8Array(arrayBuffer),
+      useSystemFonts: true,
+      disableFontFace: true,
+    });
+    const pdfDoc = await loadingTask.promise;
+    const totalPages = Number(pdfDoc?.numPages || 0);
+
+    if (totalPages < 1 || totalPages > MAX_FAST_PDF_PAGES) {
+      await pdfDoc?.destroy?.();
+      return null;
+    }
+
+    const jobs: InvoicePageJobState[] = [];
+    let textCount = 0;
+    let ocrCount = 0;
+
+    for (let p = 1; p <= totalPages; p += 1) {
+      if (params.signal?.aborted) {
+        await pdfDoc?.destroy?.();
+        throw createAbortError();
+      }
+
+      const prepPct = Math.max(4, Math.min(20, Math.round((p / totalPages) * 18) + 2));
+      params.onProgress?.({
+        phase: 'PREPARING',
+        percent: prepPct,
+        currentPage: p,
+        completedPages: 0,
+        totalPages,
+        textPagesCount: textCount,
+        ocrPagesCount: ocrCount,
+        statusText: `Inspecting page ${p} of ${totalPages}...`,
+      });
+
+      const page = await pdfDoc.getPage(p);
+      let extractedText = '';
+      try {
+        const textContent = await page.getTextContent();
+        extractedText = buildStructuredTextFromPdfItems(textContent?.items || []);
+      } catch {
+        extractedText = '';
+      }
+
+      if (isEmbeddedPageTextUsable(extractedText)) {
+        textCount += 1;
+        jobs.push({
+          pageIndex: p - 1,
+          totalPages,
+          source: 'TEXT',
+          status: 'PENDING',
+          itemCount: 0,
+          pageText: extractedText,
+        });
+      } else {
+        // Scanned / image-based page: render only this page at crisp OCR resolution
+        const baseViewport = page.getViewport({ scale: 1 });
+        const maxDim = Math.max(baseViewport.width, baseViewport.height, 1);
+        const targetMaxPx = 1550;
+        const scale = Math.min(2.2, Math.max(1.0, targetMaxPx / maxDim));
+        const viewport = page.getViewport({ scale });
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(viewport.width));
+        canvas.height = Math.max(1, Math.round(viewport.height));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          throw new Error('Could not initialize PDF page renderer.');
+        }
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        await page.render({ canvasContext: ctx, viewport }).promise;
+        const jpegBlob = await new Promise<Blob>((resolve, reject) => {
+          canvas.toBlob(
+            (b) => (b ? resolve(b) : reject(new Error(`Failed to render page ${p}.`))),
+            'image/jpeg',
+            0.78
+          );
+        });
+        canvas.width = 0;
+        canvas.height = 0;
+
+        ocrCount += 1;
+        jobs.push({
+          pageIndex: p - 1,
+          totalPages,
+          source: 'IMAGE',
+          status: 'PENDING',
+          itemCount: 0,
+          imageBlob: jpegBlob,
+        });
+      }
+
+      try {
+        page.cleanup?.();
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+
+    await pdfDoc?.destroy?.();
+    return jobs;
+  } catch (err: any) {
+    if (err?.name === 'AbortError') throw err;
+    console.warn('PDF.js client page preprocessing skipped; falling back to direct PDF upload:', err);
+    return null;
+  }
+}
+
+async function callScanInvoicePageEndpoint(params: {
+  token: string;
+  restaurantId: string;
+  job: InvoicePageJobState;
+  fileName: string;
+  mode: InvoiceScanMode;
+  expectedVendorName?: string;
+  poNumber?: string;
+  signal?: AbortSignal;
+}): Promise<{ invoice: AiScannedInvoice; model: string; durationMs: number }> {
+  const t0 = Date.now();
+  const maxAttempts = 2;
+  let lastErr: Error | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (params.signal?.aborted) throw createAbortError();
+
+    const timeoutController = new AbortController();
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      timeoutController.abort();
+    }, params.job.source === 'TEXT' ? 32_000 : 42_000);
+
+    const onCallerAbort = () => timeoutController.abort();
+    params.signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+    try {
+      let res: Response;
+      if (params.job.source === 'TEXT' && params.job.pageText) {
+        res = await fetch('/api/procurement/scan-invoice-page', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${params.token}`,
+          },
+          signal: timeoutController.signal,
+          body: JSON.stringify({
+            restaurantId: params.restaurantId,
+            fileName: params.fileName,
+            mode: params.mode,
+            expectedVendorName: params.expectedVendorName || '',
+            poNumber: params.poNumber || '',
+            pageIndex: params.job.pageIndex,
+            totalPages: params.job.totalPages,
+            pageText: params.job.pageText,
+          }),
+        });
+      } else if (params.job.imageBlob) {
+        res = await fetch('/api/procurement/scan-invoice-page', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            Authorization: `Bearer ${params.token}`,
+            'X-Restaurant-Id': params.restaurantId,
+            'X-Mime-Type': params.job.imageBlob.type || 'image/jpeg',
+            'X-File-Name': encodeURIComponent(`${params.fileName}-p${params.job.pageIndex + 1}.jpg`),
+            'X-Scan-Mode': params.mode,
+            'X-Expected-Vendor': encodeURIComponent(params.expectedVendorName || ''),
+            'X-Po-Number': encodeURIComponent(params.poNumber || ''),
+            'X-Page-Index': String(params.job.pageIndex),
+            'X-Total-Pages': String(params.job.totalPages),
+          },
+          signal: timeoutController.signal,
+          body: params.job.imageBlob,
+        });
+      } else {
+        throw new Error(`Page ${params.job.pageIndex + 1} has no text or image content.`);
+      }
+
+      const rawText = await res.text().catch(() => '');
+      const parsed = parseServerResponseSafe(res.status, rawText);
+      if (parsed.errorMessage || !parsed.data?.invoice) {
+        const err = new Error(
+          parsed.errorMessage || `Could not read page ${params.job.pageIndex + 1}.`
+        ) as Error & { code?: string; status?: number };
+        err.code = parsed.code;
+        err.status = res.status;
+
+        const nonRetryable =
+          res.status === 400 ||
+          res.status === 401 ||
+          res.status === 402 ||
+          res.status === 403 ||
+          parsed.code === 'AI_KEY_MISSING' ||
+          parsed.code === 'AI_CREDITS_DEPLETED' ||
+          parsed.code === 'AI_KEY_INVALID';
+
+        if (!nonRetryable && attempt < maxAttempts) {
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 450 * attempt));
+          continue;
+        }
+        throw err;
+      }
+
+      return {
+        invoice: parsed.data.invoice as AiScannedInvoice,
+        model: String(parsed.data.model || 'gemini-3.5-flash-lite'),
+        durationMs: Date.now() - t0,
+      };
+    } catch (err: any) {
+      if (params.signal?.aborted) throw createAbortError();
+      const nonRetryable =
+        err?.status === 400 ||
+        err?.status === 401 ||
+        err?.status === 402 ||
+        err?.status === 403 ||
+        err?.code === 'AI_KEY_MISSING' ||
+        err?.code === 'AI_CREDITS_DEPLETED' ||
+        err?.code === 'AI_KEY_INVALID';
+      if (timedOut) {
+        const tErr = new Error(
+          `Page ${params.job.pageIndex + 1} timed out while extracting. You can retry just this page.`
+        ) as Error & { code?: string; status?: number };
+        tErr.code = 'AI_TIMEOUT';
+        tErr.status = 504;
+        lastErr = tErr;
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+        throw tErr;
+      }
+      if (nonRetryable || attempt >= maxAttempts) {
+        throw err;
+      }
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 450 * attempt));
+    } finally {
+      clearTimeout(timeoutId);
+      params.signal?.removeEventListener('abort', onCallerAbort);
+    }
+  }
+
+  throw lastErr || new Error(`Failed to extract page ${params.job.pageIndex + 1}.`);
+}
+
+function buildPublicPageStatuses(jobs: InvoicePageJobState[]) {
+  return jobs.map((j) => ({
+    pageIndex: j.pageIndex,
+    source: j.source,
+    status: j.status,
+    itemCount: j.itemCount,
+    error: j.error,
+    durationMs: j.durationMs,
+  }));
+}
+
+async function runInvoicePageJobsInParallel(params: {
+  token: string;
+  restaurantId: string;
+  jobs: InvoicePageJobState[];
+  targetIndices: number[];
+  fileName: string;
+  mode: InvoiceScanMode;
+  expectedVendorName?: string;
+  poNumber?: string;
+  signal?: AbortSignal;
+  startTimeMs: number;
+  onProgress?: (progress: InvoiceScanProgress) => void;
+  onPartialInvoice?: (partialInvoice: AiScannedInvoice, jobs: InvoicePageJobState[]) => void;
+}): Promise<InvoiceScanResult> {
+  const totalPages = params.jobs.length;
+  const textPagesCount = params.jobs.filter((j) => j.source === 'TEXT').length;
+  const ocrPagesCount = params.jobs.filter((j) => j.source === 'IMAGE').length;
+  const concurrency = ocrPagesCount > 0 ? 3 : 4;
+
+  let nextCursor = 0;
+  let lastModel = 'gemini-3.5-flash-lite';
+
+  const emitProgress = (statusText: string, forceDone = false) => {
+    const completedPages = params.jobs.filter((j) => j.status === 'DONE').length;
+    const failedPages = params.jobs.filter((j) => j.status === 'FAILED');
+    const processingPages = params.jobs.filter((j) => j.status === 'PROCESSING');
+    const doneOrFailed = completedPages + failedPages.length;
+    const extractedItemCount = params.jobs.reduce((s, j) => s + j.itemCount, 0);
+    const activePageNum =
+      processingPages.length > 0
+        ? processingPages[0].pageIndex + 1
+        : Math.min(totalPages, doneOrFailed + 1);
+
+    // Strictly cap below 100% until ALL pages are done!
+    const rawPct =
+      totalPages > 0 ? Math.round(22 + (doneOrFailed / totalPages) * 76) : 50;
+    const percent = forceDone ? 100 : Math.max(22, Math.min(98, rawPct));
+
+    params.onProgress?.({
+      phase: forceDone ? 'DONE' : 'EXTRACTING',
+      percent,
+      currentPage: activePageNum,
+      completedPages,
+      totalPages,
+      extractedItemCount,
+      textPagesCount,
+      ocrPagesCount,
+      failedPageNumbers: failedPages.map((j) => j.pageIndex + 1),
+      pageStatuses: buildPublicPageStatuses(params.jobs),
+      elapsedMs: Date.now() - params.startTimeMs,
+      statusText,
+    });
+  };
+
+  // Emit initial extraction state
+  const modeSummary =
+    ocrPagesCount === 0
+      ? 'direct PDF text'
+      : textPagesCount === 0
+        ? 'OCR scan'
+        : `${textPagesCount} text + ${ocrPagesCount} OCR`;
+  emitProgress(
+    `Reading ${totalPages} ${totalPages === 1 ? 'page' : 'pages'} (${modeSummary})...`
+  );
+
+  // Heartbeat timer keeps elapsed time live without falsely advancing progress to 100%
+  const heartbeat = setInterval(() => {
+    if (params.signal?.aborted) return;
+    const done = params.jobs.filter((j) => j.status === 'DONE').length;
+    const active = params.jobs.filter((j) => j.status === 'PROCESSING');
+    const totalItems = params.jobs.reduce((s, j) => s + j.itemCount, 0);
+    const activeLabel =
+      active.length > 1
+        ? `pages ${active.map((a) => a.pageIndex + 1).join(', ')}`
+        : active.length === 1
+          ? `page ${active[0].pageIndex + 1}`
+          : `page ${Math.min(totalPages, done + 1)}`;
+    emitProgress(
+      `Reading ${activeLabel} of ${totalPages}${totalItems > 0 ? ` · ${totalItems} items found so far` : ''}...`
+    );
+  }, 1200);
+
+  const worker = async () => {
+    while (true) {
+      if (params.signal?.aborted) throw createAbortError();
+      const cursor = nextCursor;
+      nextCursor += 1;
+      if (cursor >= params.targetIndices.length) return;
+
+      const idx = params.targetIndices[cursor];
+      const job = params.jobs[idx];
+      if (!job) continue;
+
+      job.status = 'PROCESSING';
+      job.error = undefined;
+      job.code = undefined;
+
+      emitProgress(
+        `Reading page ${job.pageIndex + 1} of ${totalPages} (${job.source === 'TEXT' ? 'direct text' : 'OCR'})...`
+      );
+
+      try {
+        const res = await callScanInvoicePageEndpoint({
+          token: params.token,
+          restaurantId: params.restaurantId,
+          job,
+          fileName: params.fileName,
+          mode: params.mode,
+          expectedVendorName: params.expectedVendorName,
+          poNumber: params.poNumber,
+          signal: params.signal,
+        });
+
+        job.status = 'DONE';
+        job.invoice = res.invoice;
+        job.itemCount = res.invoice.items.length;
+        job.durationMs = res.durationMs;
+        job.model = res.model;
+        lastModel = res.model;
+
+        const completedPages = params.jobs
+          .filter((j) => j.status === 'DONE' && j.invoice)
+          .map((j) => ({ pageIndex: j.pageIndex, invoice: j.invoice! }));
+        const mergedSoFar = mergeExtractedInvoicePages(completedPages, totalPages);
+        params.onPartialInvoice?.(mergedSoFar, params.jobs);
+
+        emitProgress(
+          `Finished page ${job.pageIndex + 1} of ${totalPages} · ${mergedSoFar.items.length} items extracted`
+        );
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || params.signal?.aborted) {
+          throw createAbortError();
+        }
+        job.status = 'FAILED';
+        job.error = err?.message || `Failed to read page ${job.pageIndex + 1}.`;
+        job.code = err?.code;
+        emitProgress(
+          `Page ${job.pageIndex + 1} failed — continuing remaining pages...`
+        );
+      }
+    }
+  };
+
+  try {
+    const workerCount = Math.max(1, Math.min(concurrency, params.targetIndices.length));
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  } finally {
+    clearInterval(heartbeat);
+  }
+
+  const succeeded = params.jobs.filter((j) => j.status === 'DONE' && j.invoice);
+  const failed = params.jobs.filter((j) => j.status === 'FAILED');
+
+  if (succeeded.length === 0) {
+    const firstFail = failed[0];
+    const err = new Error(
+      firstFail?.error || 'Could not extract any pages from this invoice. Please retry.'
+    ) as Error & { code?: string };
+    err.code = firstFail?.code || 'AI_EXTRACTION_FAILED';
+    throw err;
+  }
+
+  const mergedInvoice = mergeExtractedInvoicePages(
+    succeeded.map((j) => ({ pageIndex: j.pageIndex, invoice: j.invoice! })),
+    totalPages
+  );
+
+  const partialFailure = failed.length > 0;
+  const elapsedMs = Date.now() - params.startTimeMs;
+
+  if (!partialFailure) {
+    emitProgress(
+      `Extracted ${mergedInvoice.items.length} items from ${totalPages} ${totalPages === 1 ? 'page' : 'pages'} in ${(elapsedMs / 1000).toFixed(1)}s`,
+      true
+    );
+  } else {
+    emitProgress(
+      `Extracted ${mergedInvoice.items.length} items (${failed.length} ${failed.length === 1 ? 'page' : 'pages'} need retry)`,
+      false
+    );
+  }
+
+  return {
+    invoice: mergedInvoice,
+    model: lastModel,
+    totalPages,
+    textPagesCount,
+    ocrPagesCount,
+    elapsedMs,
+    partialFailure,
+    failedPageNumbers: failed.map((j) => j.pageIndex + 1),
+    pageJobs: params.jobs,
+  };
+}
+
+export async function retryFailedInvoicePages(params: {
+  restaurantId: string;
+  prepared: PreparedInvoiceFile;
+  pageJobs: InvoicePageJobState[];
+  mode: InvoiceScanMode;
+  expectedVendorName?: string;
+  poNumber?: string;
+  signal?: AbortSignal;
+  onProgress?: (progress: InvoiceScanProgress) => void;
+  onPartialInvoice?: (partialInvoice: AiScannedInvoice, jobs: InvoicePageJobState[]) => void;
+}): Promise<InvoiceScanResult> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('You must be signed in to scan invoices.');
+  }
+  const token = await user.getIdToken();
+
+  const failedIndices = params.pageJobs
+    .filter((j) => j.status === 'FAILED')
+    .map((j) => j.pageIndex);
+
+  if (failedIndices.length === 0) {
+    const succeeded = params.pageJobs
+      .filter((j) => j.status === 'DONE' && j.invoice)
+      .map((j) => ({ pageIndex: j.pageIndex, invoice: j.invoice! }));
+    const merged = mergeExtractedInvoicePages(succeeded, params.pageJobs.length);
+    return {
+      invoice: merged,
+      model: 'gemini-3.5-flash-lite',
+      totalPages: params.pageJobs.length,
+      partialFailure: false,
+      failedPageNumbers: [],
+      pageJobs: params.pageJobs,
+    };
+  }
+
+  return runInvoicePageJobsInParallel({
+    token,
+    restaurantId: params.restaurantId,
+    jobs: params.pageJobs,
+    targetIndices: failedIndices,
+    fileName: params.prepared.fileName,
+    mode: params.mode,
+    expectedVendorName: params.expectedVendorName,
+    poNumber: params.poNumber,
+    signal: params.signal,
+    startTimeMs: Date.now(),
+    onProgress: params.onProgress,
+    onPartialInvoice: params.onPartialInvoice,
+  });
+}
+
 export async function scanPurchaseInvoiceWithAi(params: {
   restaurantId: string;
   prepared: PreparedInvoiceFile;
@@ -760,34 +1412,117 @@ export async function scanPurchaseInvoiceWithAi(params: {
   poNumber?: string;
   signal?: AbortSignal;
   onProgress?: (progress: InvoiceScanProgress) => void;
-}): Promise<{ invoice: AiScannedInvoice; model: string }> {
+  onPartialInvoice?: (partialInvoice: AiScannedInvoice, jobs: InvoicePageJobState[]) => void;
+}): Promise<InvoiceScanResult> {
+  const startTimeMs = Date.now();
   const user = auth.currentUser;
   if (!user) {
     throw new Error('You must be signed in to scan invoices.');
   }
   const token = await user.getIdToken();
 
-  if (params.prepared.uploadStrategy === 'CHUNKED_BINARY') {
-    return uploadInvoiceViaChunks({
-      token,
-      restaurantId: params.restaurantId,
-      prepared: params.prepared,
-      mode: params.mode,
-      expectedVendorName: params.expectedVendorName,
-      poNumber: params.poNumber,
+  // FAST PATH for PDFs: Extract embedded text per page directly & only render scanned pages to JPEG,
+  // then process pages in parallel with real-time progress and per-page retry support.
+  if (params.prepared.isPdf) {
+    const jobs = await preparePdfPageJobs({
+      file: params.prepared.originalFile,
       signal: params.signal,
       onProgress: params.onProgress,
     });
+    if (jobs && jobs.length > 0) {
+      return runInvoicePageJobsInParallel({
+        token,
+        restaurantId: params.restaurantId,
+        jobs,
+        targetIndices: jobs.map((j) => j.pageIndex),
+        fileName: params.prepared.fileName,
+        mode: params.mode,
+        expectedVendorName: params.expectedVendorName,
+        poNumber: params.poNumber,
+        signal: params.signal,
+        startTimeMs,
+        onProgress: params.onProgress,
+        onPartialInvoice: params.onPartialInvoice,
+      });
+    }
   }
 
-  return uploadInvoiceViaMultipart({
-    token,
-    restaurantId: params.restaurantId,
-    prepared: params.prepared,
-    mode: params.mode,
-    expectedVendorName: params.expectedVendorName,
-    poNumber: params.poNumber,
-    signal: params.signal,
-    onProgress: params.onProgress,
-  });
+  // Image uploads (camera/gallery) or exotic PDF fallback: show honest extracting progress below 100%
+  let progressTicker: ReturnType<typeof setInterval> | null = null;
+  let lastPercent = 48;
+  const wrappedOnProgress = (p: InvoiceScanProgress) => {
+    lastPercent = p.percent;
+    params.onProgress?.({
+      ...p,
+      totalPages: 1,
+      currentPage: 1,
+      completedPages: p.phase === 'DONE' ? 1 : 0,
+      elapsedMs: Date.now() - startTimeMs,
+    });
+    if (p.phase === 'EXTRACTING' && !progressTicker) {
+      const extractStarted = Date.now();
+      progressTicker = setInterval(() => {
+        if (params.signal?.aborted) return;
+        const sec = (Date.now() - extractStarted) / 1000;
+        const nextPct = Math.min(94, Math.max(lastPercent, Math.round(50 + 44 * (1 - Math.exp(-sec / 5)))));
+        lastPercent = nextPct;
+        params.onProgress?.({
+          phase: 'EXTRACTING',
+          percent: nextPct,
+          currentPage: 1,
+          completedPages: 0,
+          totalPages: 1,
+          elapsedMs: Date.now() - startTimeMs,
+          statusText: `Reading items, HSN codes & GST rates... (${Math.round(sec)}s)`,
+        });
+      }, 900);
+    }
+  };
+
+  try {
+    const res =
+      params.prepared.uploadStrategy === 'CHUNKED_BINARY'
+        ? await uploadInvoiceViaChunks({
+            token,
+            restaurantId: params.restaurantId,
+            prepared: params.prepared,
+            mode: params.mode,
+            expectedVendorName: params.expectedVendorName,
+            poNumber: params.poNumber,
+            signal: params.signal,
+            onProgress: wrappedOnProgress,
+          })
+        : await uploadInvoiceViaMultipart({
+            token,
+            restaurantId: params.restaurantId,
+            prepared: params.prepared,
+            mode: params.mode,
+            expectedVendorName: params.expectedVendorName,
+            poNumber: params.poNumber,
+            signal: params.signal,
+            onProgress: wrappedOnProgress,
+          });
+
+    const elapsedMs = Date.now() - startTimeMs;
+    params.onProgress?.({
+      phase: 'DONE',
+      percent: 100,
+      currentPage: 1,
+      completedPages: 1,
+      totalPages: res.invoice.pageCount || 1,
+      extractedItemCount: res.invoice.items.length,
+      elapsedMs,
+      statusText: `Extracted ${res.invoice.items.length} items in ${(elapsedMs / 1000).toFixed(1)}s`,
+    });
+
+    return {
+      ...res,
+      totalPages: res.invoice.pageCount || 1,
+      elapsedMs,
+      partialFailure: false,
+      failedPageNumbers: [],
+    };
+  } finally {
+    if (progressTicker) clearInterval(progressTicker);
+  }
 }

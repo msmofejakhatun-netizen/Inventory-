@@ -52,11 +52,13 @@ import {
 import { COMMON_INWARD_UNITS } from '../../utils/billRecords';
 import { getAllActiveInventoryItems } from '../../utils/inwardItemSearch';
 import {
+  InvoicePageJobState,
   InvoiceScanMode,
   InvoiceScanProgress,
   PreparedInvoiceFile,
   formatFileSizeHuman,
   prepareInvoiceFileForAiScan,
+  retryFailedInvoicePages,
   scanPurchaseInvoiceWithAi,
 } from '../../services/invoiceScannerService';
 
@@ -188,6 +190,12 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanErrorCode, setScanErrorCode] = useState<string | null>(null);
   const [rawScanned, setRawScanned] = useState<AiScannedInvoice | null>(null);
+  const [partialScanned, setPartialScanned] = useState<AiScannedInvoice | null>(null);
+  const [pageJobs, setPageJobs] = useState<InvoicePageJobState[]>([]);
+  const [failedPageNumbers, setFailedPageNumbers] = useState<number[]>([]);
+  const [scanElapsedMs, setScanElapsedMs] = useState<number | null>(null);
+  const [scanSourceSummary, setScanSourceSummary] = useState<string | null>(null);
+  const [isRetryingPages, setIsRetryingPages] = useState<boolean>(false);
   const [showDocPreview, setShowDocPreview] = useState<boolean>(false);
 
   // Live browser camera fallback state
@@ -241,6 +249,12 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
     setScanError(null);
     setScanErrorCode(null);
     setRawScanned(null);
+    setPartialScanned(null);
+    setPageJobs([]);
+    setFailedPageNumbers([]);
+    setScanElapsedMs(null);
+    setScanSourceSummary(null);
+    setIsRetryingPages(false);
     setShowDocPreview(false);
     setSelectedVendorId(purchaseOrder?.vendorId || vendors[0]?.id || '');
     setInvoiceNumber('');
@@ -404,6 +418,12 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
       stopLiveCamera();
       setScanError(null);
       setScanErrorCode(null);
+      setPartialScanned(null);
+      setPageJobs([]);
+      setFailedPageNumbers([]);
+      setScanElapsedMs(null);
+      setScanSourceSummary(null);
+      setIsRetryingPages(false);
       setLastSelectedFile(file);
       if (preparedFile?.originalFile !== file) {
         setPreparedFile(null);
@@ -443,11 +463,33 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
           onProgress: (prog) => {
             if (!controller.signal.aborted) setScanProgress(prog);
           },
+          onPartialInvoice: (mergedSoFar, latestJobs) => {
+            if (controller.signal.aborted) return;
+            setPartialScanned(mergedSoFar);
+            setPageJobs([...latestJobs]);
+          },
         });
 
         if (controller.signal.aborted) return;
         scanAbortRef.current = null;
         setScanProgress(null);
+        setPageJobs(result.pageJobs || []);
+        setFailedPageNumbers(result.failedPageNumbers || []);
+        setScanElapsedMs(result.elapsedMs ?? null);
+        if (result.textPagesCount || result.ocrPagesCount) {
+          const t = result.textPagesCount || 0;
+          const o = result.ocrPagesCount || 0;
+          setScanSourceSummary(
+            o === 0
+              ? `${t} text ${t === 1 ? 'page' : 'pages'}`
+              : t === 0
+                ? `${o} OCR ${o === 1 ? 'page' : 'pages'}`
+                : `${t} text + ${o} OCR`
+          );
+        } else {
+          setScanSourceSummary(null);
+        }
+        setPartialScanned(null);
         populateEditableReview(result.invoice);
       } catch (err: any) {
         if (err?.name === 'AbortError' || controller.signal.aborted) {
@@ -466,6 +508,82 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
     },
     [stopLiveCamera, preparedFile, restaurantId, mode, purchaseOrder, populateEditableReview]
   );
+
+  const handleRetryFailedPages = useCallback(async () => {
+    if (!preparedFile || pageJobs.length === 0) return;
+    if (scanAbortRef.current) {
+      scanAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+
+    setIsRetryingPages(true);
+    setScanError(null);
+    setScanErrorCode(null);
+    setScanProgress({
+      phase: 'EXTRACTING',
+      percent: 25,
+      totalPages: pageJobs.length,
+      completedPages: pageJobs.filter((j) => j.status === 'DONE').length,
+      extractedItemCount: pageJobs.reduce((s, j) => s + j.itemCount, 0),
+      statusText: `Retrying ${failedPageNumbers.length} failed ${failedPageNumbers.length === 1 ? 'page' : 'pages'} only...`,
+    });
+    setStep('SCANNING');
+
+    try {
+      const result = await retryFailedInvoicePages({
+        restaurantId,
+        prepared: preparedFile,
+        pageJobs,
+        mode,
+        expectedVendorName: purchaseOrder?.vendorName,
+        poNumber: purchaseOrder?.poNumber,
+        signal: controller.signal,
+        onProgress: (prog) => {
+          if (!controller.signal.aborted) setScanProgress(prog);
+        },
+        onPartialInvoice: (mergedSoFar, latestJobs) => {
+          if (controller.signal.aborted) return;
+          setPartialScanned(mergedSoFar);
+          setPageJobs([...latestJobs]);
+        },
+      });
+      if (controller.signal.aborted) return;
+      scanAbortRef.current = null;
+      setScanProgress(null);
+      setIsRetryingPages(false);
+      setPageJobs(result.pageJobs || []);
+      setFailedPageNumbers(result.failedPageNumbers || []);
+      if (typeof result.elapsedMs === 'number') {
+        setScanElapsedMs((prev) => (prev || 0) + result.elapsedMs!);
+      }
+      setPartialScanned(null);
+      populateEditableReview(result.invoice);
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
+      scanAbortRef.current = null;
+      setScanProgress(null);
+      setIsRetryingPages(false);
+      // Keep previously extracted rows intact in REVIEW if any exist
+      if (rawScanned && draftRows.length > 0) {
+        setStep('REVIEW');
+      } else {
+        setScanErrorCode(err?.code ? String(err.code) : null);
+        setScanError(err?.message || 'Could not retry failed pages. Please try again.');
+        setStep('ERROR');
+      }
+    }
+  }, [
+    preparedFile,
+    pageJobs,
+    failedPageNumbers.length,
+    restaurantId,
+    mode,
+    purchaseOrder,
+    populateEditableReview,
+    rawScanned,
+    draftRows.length,
+  ]);
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -904,78 +1022,184 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
         </div>
       )}
 
-      {/* STEP 2: COMPRESSION, UPLOAD PROGRESS & AI EXTRACTION */}
-      {step === 'SCANNING' && (
-        <div className="py-8 px-4 text-center space-y-5 max-w-lg mx-auto">
-          <div className="w-14 h-14 mx-auto rounded-2xl bg-[#0D2149] text-white flex items-center justify-center shadow-md">
-            <Loader2 className="w-7 h-7 animate-spin text-[#FF5A1F]" />
-          </div>
+      {/* STEP 2: OPTIMIZATION, REAL-TIME PAGE EXTRACTION & LIVE PREVIEW */}
+      {step === 'SCANNING' && (() => {
+        const isDonePhase = scanProgress?.phase === 'DONE';
+        const displayPct = isDonePhase
+          ? 100
+          : Math.max(4, Math.min(98, Math.round(scanProgress?.percent ?? 8)));
+        const elapsedSec =
+          typeof scanProgress?.elapsedMs === 'number'
+            ? `${(scanProgress.elapsedMs / 1000).toFixed(1)}s`
+            : null;
+        const pageStatuses = scanProgress?.pageStatuses || [];
+        const livePreviewItems = partialScanned?.items || [];
 
-          <div className="space-y-1.5">
-            <h4 className="text-base font-bold text-stone-900">
-              {scanProgress?.phase === 'PREPARING'
-                ? 'Preparing & Optimizing Invoice File...'
-                : scanProgress?.phase === 'UPLOADING'
-                ? scanProgress.totalChunks && scanProgress.totalChunks > 1
-                  ? `Uploading Large Invoice (Part ${scanProgress.chunkIndex || 1} of ${scanProgress.totalChunks})...`
-                  : 'Uploading Invoice Document...'
-                : 'AI Is Reading Invoice & Line Items...'}
-            </h4>
-            <p className="text-xs text-stone-600">
-              {scanProgress?.statusText ||
-                `Processing ${preparedFile?.fileName || 'uploaded invoice'} — reading HSN/SAC codes, per-item GST rates, CGST/SGST vs IGST, and discounts.`}
-            </p>
-          </div>
-
-          {/* Native HTML5 progress bar (zero inline style props) */}
-          <div className="space-y-2 text-left bg-stone-50 border border-stone-200 rounded-xl p-3.5">
-            <div className="flex items-center justify-between text-[11px] font-semibold text-stone-700">
-              <span>
-                {scanProgress?.phase === 'PREPARING'
-                  ? 'Step 1 of 3 · Optimize'
-                  : scanProgress?.phase === 'UPLOADING'
-                  ? 'Step 2 of 3 · Secure Upload'
-                  : 'Step 3 of 3 · AI Extraction'}
-              </span>
-              <span className="font-mono text-[#0D2149]">
-                {scanProgress?.phase === 'EXTRACTING'
-                  ? 'AI Reading...'
-                  : `${Math.max(5, Math.min(100, scanProgress?.percent ?? 10))}%`}
-              </span>
+        return (
+          <div className="py-6 px-3 sm:px-4 space-y-4 max-w-2xl mx-auto">
+            <div className="text-center space-y-2">
+              <div className="w-12 h-12 mx-auto rounded-2xl bg-[#0D2149] text-white flex items-center justify-center shadow-md">
+                <Loader2 className="w-6 h-6 animate-spin text-[#FF5A1F]" />
+              </div>
+              <h4 className="text-base font-bold text-stone-900">
+                {isRetryingPages
+                  ? 'Retrying Failed Pages Only...'
+                  : scanProgress?.phase === 'PREPARING'
+                    ? 'Inspecting & Optimizing Invoice Pages...'
+                    : scanProgress?.phase === 'UPLOADING'
+                      ? scanProgress.totalChunks && scanProgress.totalChunks > 1
+                        ? `Uploading Large Invoice (Part ${scanProgress.chunkIndex || 1} of ${scanProgress.totalChunks})...`
+                        : 'Uploading Invoice Document...'
+                      : scanProgress?.totalPages && scanProgress.totalPages > 1
+                        ? `Reading Page ${scanProgress.currentPage || 1} of ${scanProgress.totalPages}...`
+                        : 'Extracting Line Items, HSN & GST...'}
+              </h4>
+              <p className="text-xs text-stone-600">
+                {scanProgress?.statusText ||
+                  `Processing ${preparedFile?.fileName || 'uploaded invoice'}...`}
+              </p>
             </div>
-            <progress
-              max={100}
-              value={
-                scanProgress?.phase === 'EXTRACTING'
-                  ? 100
-                  : Math.max(5, Math.min(100, scanProgress?.percent ?? 10))
-              }
-              className="w-full h-2.5 rounded-full overflow-hidden appearance-none bg-stone-200 [&::-webkit-progress-bar]:bg-stone-200 [&::-webkit-progress-value]:bg-[#FF5A1F] [&::-webkit-progress-value]:transition-all [&::-moz-progress-bar]:bg-[#FF5A1F]"
-            />
-            {preparedFile && (
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500 pt-0.5">
-                <span className="truncate max-w-[240px] font-mono">{preparedFile.fileName}</span>
+
+            {/* Honest progress bar (never shows 100% until extraction completes) */}
+            <div className="space-y-2.5 text-left bg-stone-50 border border-stone-200 rounded-xl p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-stone-700">
                 <span>
-                  {preparedFile.wasCompressed
-                    ? `Compressed ${formatFileSizeHuman(preparedFile.originalSizeBytes)} → ${formatFileSizeHuman(preparedFile.optimizedSizeBytes)}`
-                    : `Size: ${formatFileSizeHuman(preparedFile.optimizedSizeBytes)}`}
-                  {preparedFile.uploadStrategy === 'CHUNKED_BINARY' ? ' · Chunked Transfer' : ''}
+                  {scanProgress?.phase === 'PREPARING'
+                    ? 'Step 1 of 3 · Smart PDF Check'
+                    : scanProgress?.phase === 'UPLOADING'
+                      ? 'Step 2 of 3 · Fast Upload'
+                      : 'Step 3 of 3 · Fast AI Extraction'}
                 </span>
+                <div className="flex items-center gap-2 font-mono text-[#0D2149]">
+                  {typeof scanProgress?.extractedItemCount === 'number' &&
+                    scanProgress.extractedItemCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-sans font-bold text-[10px]">
+                        {scanProgress.extractedItemCount} items found
+                      </span>
+                    )}
+                  {elapsedSec && <span className="text-stone-500">{elapsedSec}</span>}
+                  <span>{displayPct}%</span>
+                </div>
+              </div>
+              <progress
+                max={100}
+                value={displayPct}
+                className="w-full h-2.5 rounded-full overflow-hidden appearance-none bg-stone-200 [&::-webkit-progress-bar]:bg-stone-200 [&::-webkit-progress-value]:bg-[#FF5A1F] [&::-webkit-progress-value]:transition-all [&::-moz-progress-bar]:bg-[#FF5A1F]"
+              />
+
+              {/* Per-page real-time status pills for multi-page invoices */}
+              {pageStatuses.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {pageStatuses.map((ps) => {
+                    const cls =
+                      ps.status === 'DONE'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : ps.status === 'FAILED'
+                          ? 'bg-rose-50 border-rose-200 text-rose-800'
+                          : ps.status === 'PROCESSING'
+                            ? 'bg-amber-50 border-amber-300 text-amber-900'
+                            : 'bg-white border-stone-200 text-stone-500';
+                    return (
+                      <span
+                        key={ps.pageIndex}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-semibold ${cls}`}
+                      >
+                        {ps.status === 'PROCESSING' && (
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        )}
+                        {ps.status === 'DONE' && <CheckCircle2 className="w-2.5 h-2.5" />}
+                        {ps.status === 'FAILED' && <AlertTriangle className="w-2.5 h-2.5" />}
+                        <span>
+                          P{ps.pageIndex + 1} · {ps.source === 'TEXT' ? 'Text' : 'OCR'}
+                          {ps.status === 'DONE' ? ` (${ps.itemCount})` : ''}
+                        </span>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
+              {preparedFile && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500 pt-0.5 border-t border-stone-200/70">
+                  <span className="truncate max-w-[260px] font-mono">{preparedFile.fileName}</span>
+                  <span>
+                    {preparedFile.wasCompressed
+                      ? `Optimized ${formatFileSizeHuman(preparedFile.originalSizeBytes)} → ${formatFileSizeHuman(preparedFile.optimizedSizeBytes)}`
+                      : `Size: ${formatFileSizeHuman(preparedFile.optimizedSizeBytes)}`}
+                    {typeof scanProgress?.completedPages === 'number' &&
+                    typeof scanProgress?.totalPages === 'number' &&
+                    scanProgress.totalPages > 1
+                      ? ` · ${scanProgress.completedPages}/${scanProgress.totalPages} pages done`
+                      : ''}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Progressive live item preview as pages complete */}
+            {livePreviewItems.length > 0 && (
+              <div className="border border-emerald-200 bg-emerald-50/40 rounded-xl overflow-hidden text-left">
+                <div className="px-3 py-2 bg-emerald-50 border-b border-emerald-200 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-emerald-900">
+                    Live Preview · {livePreviewItems.length} items extracted so far
+                  </span>
+                  <span className="text-[10px] text-emerald-700 font-medium">
+                    Remaining pages still reading…
+                  </span>
+                </div>
+                <div className="max-h-40 overflow-y-auto divide-y divide-emerald-100/80 bg-white">
+                  {livePreviewItems.slice(-8).map((it, idx) => (
+                    <div
+                      key={`${it.lineIndex}-${idx}`}
+                      className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                    >
+                      <span className="font-medium text-stone-800 truncate">{it.itemName}</span>
+                      <span className="font-mono text-stone-600 shrink-0">
+                        {it.quantity} {it.unit} · {currencySymbol}{it.rate.toFixed(2)} · {it.gstPercent}% GST
+                      </span>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
-          </div>
 
-          <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
-            <button
-              type="button"
-              onClick={startRescanPickSource}
-              className="px-4 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 rounded-lg border border-stone-200"
-            >
-              Cancel &amp; Choose Different File
-            </button>
+            <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
+              {partialScanned && partialScanned.items.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (scanAbortRef.current) {
+                      scanAbortRef.current.abort();
+                      scanAbortRef.current = null;
+                    }
+                    const failedNums = pageJobs
+                      .filter((j) => j.status === 'FAILED' || j.status === 'PENDING' || j.status === 'PROCESSING')
+                      .map((j) => j.pageIndex + 1);
+                    setPageJobs((prev) =>
+                      prev.map((j) =>
+                        j.status === 'DONE' ? j : { ...j, status: 'FAILED', error: 'Paused before finishing' }
+                      )
+                    );
+                    setFailedPageNumbers(failedNums);
+                    setScanProgress(null);
+                    populateEditableReview(partialScanned);
+                  }}
+                  className="px-4 py-2 text-xs font-bold text-[#0D2149] bg-emerald-50 hover:bg-emerald-100 rounded-lg border border-emerald-300"
+                >
+                  Review {partialScanned.items.length} Extracted Items Now
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={startRescanPickSource}
+                className="px-4 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 rounded-lg border border-stone-200"
+              >
+                Cancel &amp; Choose Different File
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* STEP 3: ERROR / FALLBACK */}
       {step === 'ERROR' && (
@@ -1083,7 +1307,13 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
               <ConfidenceBadge level={rawScanned.overallConfidence} />
               <span className="px-2 py-0.5 rounded bg-white border border-stone-200 font-semibold text-stone-700">
                 {rawScanned.pageCount} {rawScanned.pageCount === 1 ? 'Page' : 'Pages'} · {draftRows.length} Items
+                {scanElapsedMs !== null ? ` · ${(scanElapsedMs / 1000).toFixed(1)}s` : ''}
               </span>
+              {scanSourceSummary && (
+                <span className="px-2 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-800 font-semibold">
+                  {scanSourceSummary}
+                </span>
+              )}
               <span className="px-2 py-0.5 rounded bg-teal-50 border border-teal-200 text-teal-800 font-semibold">
                 {supplyType === 'INTER_STATE' ? 'IGST (Inter-State)' : 'CGST + SGST (Intra-State)'}
               </span>
@@ -1138,6 +1368,31 @@ export const AiInvoiceScannerModal: React.FC<AiInvoiceScannerModalProps> = ({
                   />
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Partial Page Retry Banner (preserves succeeded items, zero re-upload) */}
+          {failedPageNumbers.length > 0 && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="space-y-0.5">
+                <div className="font-bold flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>
+                    Page{failedPageNumbers.length > 1 ? 's' : ''} {failedPageNumbers.join(', ')} did not finish extracting
+                  </span>
+                </div>
+                <p className="text-[11px] text-rose-800">
+                  All {draftRows.length} items from completed pages are preserved below. Retry only the failed page{failedPageNumbers.length > 1 ? 's' : ''} without re-uploading.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleRetryFailedPages}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Retry Failed {failedPageNumbers.length === 1 ? 'Page' : `Pages (${failedPageNumbers.length})`}
+              </button>
             </div>
           )}
 

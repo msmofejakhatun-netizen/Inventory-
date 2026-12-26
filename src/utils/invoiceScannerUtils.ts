@@ -901,3 +901,336 @@ export function findDuplicatePurchaseBill(params: {
 
   return { isDuplicate: false, matchingBill: null, matchType: null, reason: '' };
 }
+
+/**
+ * Expands ultra-compact Gemini JSON extraction keys into the canonical raw payload
+ * shape consumed by `normalizeRawAiInvoicePayload`. Fully backward-compatible with
+ * verbose/legacy payloads so callers can safely pass either form.
+ */
+export function expandCompactInvoicePayload(raw: any): any {
+  if (!raw || typeof raw !== 'object') return {};
+
+  const expandConfidence = (val: unknown): string => {
+    const up = String(val || '').trim().toUpperCase();
+    if (up === 'H' || up === 'HIGH') return 'HIGH';
+    if (up === 'L' || up === 'LOW') return 'LOW';
+    return 'MEDIUM';
+  };
+
+  const expandSupplyType = (val: unknown): string => {
+    const up = String(val || '').trim().toUpperCase();
+    if (up === 'INTER' || up === 'INTER_STATE' || up === 'IGST') return 'INTER_STATE';
+    return 'INTRA_STATE';
+  };
+
+  const rawItems = Array.isArray(raw.items) ? raw.items : [];
+  const items = rawItems.map((it: any) => {
+    if (!it || typeof it !== 'object') return {};
+    // Preserve verbose item objects unchanged if already in long form
+    if (it.itemName !== undefined && it.n === undefined) {
+      return it;
+    }
+    const discPct = clampNonNeg(it.dp ?? it.discountPercent, 0);
+    const discAmt = clampNonNeg(it.da ?? it.discountAmount, 0);
+    const hasPercent = discPct > 0;
+    const hasFixed = !hasPercent && discAmt > 0;
+    const explicitType = String(it.dt || it.discountType || '').trim().toUpperCase();
+    const discountType: DiscountType =
+      explicitType === 'FIXED' || explicitType === 'F' || hasFixed ? 'FIXED' : 'PERCENT';
+    const discountValue = hasPercent
+      ? discPct
+      : hasFixed
+        ? discAmt
+        : clampNonNeg(it.discountValue, 0);
+    const gstPercent = clampNonNeg(it.g ?? it.gstPercent, 0);
+    const cgstPercent = clampNonNeg(it.cp ?? it.cgstPercent, 0);
+    const sgstPercent = clampNonNeg(it.sp ?? it.sgstPercent, 0);
+    const igstPercent = clampNonNeg(it.ip ?? it.igstPercent, 0);
+    const cgstAmount = clampNonNeg(it.ca ?? it.cgstAmount, 0);
+    const sgstAmount = clampNonNeg(it.sa ?? it.sgstAmount, 0);
+    const igstAmount = clampNonNeg(it.ia ?? it.igstAmount, 0);
+    const uncertainFields = Array.isArray(it.uf)
+      ? it.uf
+      : Array.isArray(it.uncertainFields)
+        ? it.uncertainFields
+        : [];
+
+    return {
+      itemName: it.n ?? it.itemName ?? '',
+      hsnSac: it.h ?? it.hsnSac ?? '',
+      quantity: it.q ?? it.quantity ?? 0,
+      unit: it.u ?? it.unit ?? '',
+      rate: it.r ?? it.rate ?? 0,
+      discountEnabled: hasPercent || hasFixed || Boolean(it.discountEnabled),
+      discountType,
+      discountValue,
+      discountAmount: discAmt,
+      taxableAmount: it.ta ?? it.taxableAmount ?? 0,
+      gstEnabled: gstPercent > 0 || cgstPercent > 0 || sgstPercent > 0 || igstPercent > 0,
+      gstPercent,
+      cgstPercent,
+      sgstPercent,
+      igstPercent,
+      cgstAmount,
+      sgstAmount,
+      igstAmount,
+      gstAmount: it.ga ?? it.gstAmount ?? 0,
+      finalAmount: it.fa ?? it.finalAmount ?? 0,
+      confidence: expandConfidence(it.cf ?? it.confidence),
+      uncertainFields,
+      notes: it.nt ?? it.notes ?? undefined,
+    };
+  });
+
+  // If header already uses verbose keys, keep them with expanded items
+  const isVerboseHeader =
+    raw.vendorName !== undefined ||
+    raw.invoiceNumber !== undefined ||
+    raw.grandTotal !== undefined;
+
+  if (isVerboseHeader) {
+    return {
+      ...raw,
+      items,
+    };
+  }
+
+  return {
+    vendorName: raw.v ?? '',
+    vendorGstin: raw.vg ?? '',
+    invoiceNumber: raw.no ?? '',
+    invoiceDate: raw.dt ?? '',
+    supplyType: expandSupplyType(raw.st),
+    overallDiscountAmount: raw.od ?? 0,
+    overallDiscountPercent: raw.op ?? 0,
+    taxableTotal: raw.tt ?? 0,
+    cgstTotal: raw.ct ?? 0,
+    sgstTotal: raw.sgt ?? 0,
+    igstTotal: raw.it ?? 0,
+    totalGst: raw.tg ?? 0,
+    roundOff: raw.ro ?? 0,
+    grandTotal: raw.gt ?? 0,
+    pageCount: raw.pc ?? 1,
+    overallConfidence: expandConfidence(raw.cf),
+    uncertainFields: Array.isArray(raw.uf) ? raw.uf : [],
+    warnings: Array.isArray(raw.w) ? raw.w : [],
+    items,
+  };
+}
+
+const SUMMARY_PSEUDO_ROW_RE =
+  /^(sub[\s-]?total|grand[\s-]?total|invoice[\s-]?total|net[\s-]?total|bill[\s-]?total|page[\s-]?total|total(\s+(qty|quantity|amount|tax|gst|value|taxable))?|c\/?f|b\/?f|carried[\s-]?forward|brought[\s-]?forward|round[\s-]?off|cgst(\s+total)?|sgst(\s+total)?|igst(\s+total)?|total\s+cgst|total\s+sgst|total\s+igst|discount(\s+total)?)$/i;
+
+function buildItemBoundarySignature(it: AiScannedInvoiceItem): string {
+  const normName = String(it.itemName || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  const normHsn = String(it.hsnSac || '').replace(/\s+/g, '').toUpperCase();
+  return `${normName}|${normHsn}|${Number(it.quantity).toFixed(3)}|${Number(it.rate).toFixed(2)}|${Number(it.finalAmount).toFixed(2)}`;
+}
+
+/**
+ * Safely combines page-by-page extracted invoice results into one canonical invoice.
+ * - Prefers header metadata (vendor/invoice#/date/GSTIN) from the earliest page that has it.
+ * - Prefers printed document summary totals (grandTotal/roundOff/tax totals) from the latest page.
+ * - Filters accidental summary/carried-forward pseudo-rows and cross-page boundary duplicates
+ *   while preserving legitimate repeated items within the same page.
+ */
+export function mergeExtractedInvoicePages(
+  pages: Array<{ pageIndex: number; invoice: AiScannedInvoice }>,
+  declaredTotalPages?: number
+): AiScannedInvoice {
+  const sorted = [...pages]
+    .filter((p) => p && p.invoice)
+    .sort((a, b) => a.pageIndex - b.pageIndex);
+
+  if (sorted.length === 0) {
+    return normalizeRawAiInvoicePayload({ items: [], pageCount: declaredTotalPages || 1 });
+  }
+
+  if (sorted.length === 1) {
+    const single = sorted[0].invoice;
+    const filteredItems = single.items
+      .filter((it) => !SUMMARY_PSEUDO_ROW_RE.test(String(it.itemName || '').trim()))
+      .map((it, idx) => ({ ...it, lineIndex: idx }));
+    return {
+      ...single,
+      pageCount: Math.max(single.pageCount || 1, declaredTotalPages || 1),
+      items: filteredItems,
+    };
+  }
+
+  const pickFirst = <K extends keyof AiScannedInvoice>(key: K): AiScannedInvoice[K] => {
+    for (const p of sorted) {
+      const val = p.invoice[key];
+      if (typeof val === 'string' && val.trim()) return val;
+    }
+    return sorted[0].invoice[key];
+  };
+
+  const vendorName = pickFirst('vendorName');
+  const vendorGstin = pickFirst('vendorGstin');
+  const invoiceNumber = pickFirst('invoiceNumber');
+  const invoiceDate = pickFirst('invoiceDate');
+
+  // If any page detected INTER_STATE with IGST > 0, keep INTER_STATE
+  const hasInterState = sorted.some(
+    (p) =>
+      p.invoice.supplyType === 'INTER_STATE' ||
+      p.invoice.igstTotal > 0 ||
+      p.invoice.items.some((it) => it.igstAmount > 0 || it.igstPercent > 0)
+  );
+  const supplyType: GstSupplyType = hasInterState ? 'INTER_STATE' : 'INTRA_STATE';
+
+  const mergedItems: AiScannedInvoiceItem[] = [];
+  let prevPageTailSigs = new Set<string>();
+
+  for (let pIdx = 0; pIdx < sorted.length; pIdx += 1) {
+    const page = sorted[pIdx];
+    const cleanRows = page.invoice.items.filter((it) => {
+      const nameTrimmed = String(it.itemName || '').trim();
+      if (!nameTrimmed) return false;
+      if (SUMMARY_PSEUDO_ROW_RE.test(nameTrimmed)) return false;
+      return true;
+    });
+
+    const curPageSigs = new Set<string>();
+    const boundaryCheckWindow = Math.min(3, cleanRows.length);
+
+    for (let rIdx = 0; rIdx < cleanRows.length; rIdx += 1) {
+      const row = cleanRows[rIdx];
+      const sig = buildItemBoundarySignature(row);
+      // Skip exact duplicate only if it appears at the very top of a subsequent page
+      // AND matches one of the last few rows of the immediately preceding page (overlap carry-over)
+      if (pIdx > 0 && rIdx < boundaryCheckWindow && prevPageTailSigs.has(sig)) {
+        continue;
+      }
+      mergedItems.push({
+        ...row,
+        lineIndex: mergedItems.length,
+      });
+      curPageSigs.add(sig);
+    }
+
+    // Track last 3 rows of current page for overlap boundary deduplication on next page
+    prevPageTailSigs = new Set(cleanRows.slice(-3).map(buildItemBoundarySignature));
+  }
+
+  const sumTaxable = round2(mergedItems.reduce((s, it) => s + it.taxableAmount, 0));
+  const sumCgst = round2(mergedItems.reduce((s, it) => s + it.cgstAmount, 0));
+  const sumSgst = round2(mergedItems.reduce((s, it) => s + it.sgstAmount, 0));
+  const sumIgst = round2(mergedItems.reduce((s, it) => s + it.igstAmount, 0));
+  const sumGst = round2(mergedItems.reduce((s, it) => s + it.gstAmount, 0));
+  const sumLineFinals = round2(mergedItems.reduce((s, it) => s + it.finalAmount, 0));
+
+  // Prefer printed invoice summary from the latest page that has totals
+  let lastSummaryPage: AiScannedInvoice | null = null;
+  for (let i = sorted.length - 1; i >= 0; i -= 1) {
+    if (sorted[i].invoice.grandTotal > 0) {
+      lastSummaryPage = sorted[i].invoice;
+      break;
+    }
+  }
+
+  const lastDiscPage = [...sorted].reverse().find((p) => p.invoice.overallDiscountAmount > 0)?.invoice;
+  const overallDiscountAmount = round2(lastDiscPage?.overallDiscountAmount || 0);
+  const overallDiscountPercent = round2(lastDiscPage?.overallDiscountPercent || 0);
+
+  const lastRoundPage = [...sorted].reverse().find((p) => Math.abs(p.invoice.roundOff) > 0)?.invoice;
+  const roundOff = round2(lastRoundPage?.roundOff || 0);
+
+  const hasReliablePrintedTotals = Boolean(
+    lastSummaryPage &&
+      lastSummaryPage.grandTotal > 0 &&
+      // Guard against a page-1 subtotal accidentally masquerading as a full invoice grandTotal
+      lastSummaryPage.grandTotal >= Math.max(0, sumLineFinals - overallDiscountAmount - 20) * 0.85
+  );
+
+  const taxableTotal =
+    hasReliablePrintedTotals && lastSummaryPage && lastSummaryPage.taxableTotal >= sumTaxable * 0.85
+      ? round2(lastSummaryPage.taxableTotal)
+      : sumTaxable;
+
+  const totalGst =
+    hasReliablePrintedTotals && lastSummaryPage && lastSummaryPage.totalGst >= sumGst * 0.85
+      ? round2(lastSummaryPage.totalGst)
+      : sumGst;
+
+  const cgstTotal =
+    supplyType === 'INTRA_STATE'
+      ? hasReliablePrintedTotals && lastSummaryPage && lastSummaryPage.cgstTotal > 0
+        ? round2(lastSummaryPage.cgstTotal)
+        : sumCgst > 0
+          ? sumCgst
+          : round2(totalGst / 2)
+      : 0;
+  const sgstTotal =
+    supplyType === 'INTRA_STATE'
+      ? hasReliablePrintedTotals && lastSummaryPage && lastSummaryPage.sgstTotal > 0
+        ? round2(lastSummaryPage.sgstTotal)
+        : sumSgst > 0
+          ? sumSgst
+          : round2(totalGst / 2)
+      : 0;
+  const igstTotal =
+    supplyType === 'INTER_STATE'
+      ? hasReliablePrintedTotals && lastSummaryPage && lastSummaryPage.igstTotal > 0
+        ? round2(lastSummaryPage.igstTotal)
+        : sumIgst > 0
+          ? sumIgst
+          : totalGst
+      : 0;
+
+  const grandTotal =
+    hasReliablePrintedTotals && lastSummaryPage
+      ? round2(lastSummaryPage.grandTotal)
+      : round2(Math.max(0, taxableTotal + totalGst - overallDiscountAmount + roundOff));
+
+  const warningsSet = new Set<string>();
+  const uncertainSet = new Set<string>();
+  let lowCount = 0;
+  let medCount = 0;
+
+  for (const p of sorted) {
+    (p.invoice.warnings || []).forEach((w) => {
+      if (w) warningsSet.add(w);
+    });
+    (p.invoice.uncertainFields || []).forEach((u) => {
+      if (u) uncertainSet.add(u);
+    });
+    if (p.invoice.overallConfidence === 'LOW') lowCount += 1;
+    else if (p.invoice.overallConfidence === 'MEDIUM') medCount += 1;
+  }
+
+  const lowItems = mergedItems.filter((it) => it.confidence === 'LOW').length;
+  const overallConfidence: AiInvoiceConfidenceLevel =
+    lowCount > 0 || (mergedItems.length > 0 && lowItems / mergedItems.length > 0.25)
+      ? 'LOW'
+      : medCount > 0 || lowItems > 0
+        ? 'MEDIUM'
+        : 'HIGH';
+
+  return {
+    vendorName,
+    vendorGstin,
+    invoiceNumber,
+    invoiceDate,
+    supplyType,
+    overallDiscountAmount,
+    overallDiscountPercent,
+    taxableTotal,
+    cgstTotal,
+    sgstTotal,
+    igstTotal,
+    totalGst,
+    roundOff,
+    grandTotal,
+    pageCount: Math.max(declaredTotalPages || 0, sorted.length),
+    overallConfidence,
+    uncertainFields: Array.from(uncertainSet),
+    warnings: Array.from(warningsSet),
+    items: mergedItems,
+  };
+}
+

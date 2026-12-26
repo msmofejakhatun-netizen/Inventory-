@@ -39,7 +39,10 @@ import {
   type IssueEditLineInput,
 } from '../src/utils/issueCorrection.js';
 import { hasEffectivePermission } from '../src/utils/rbac.js';
-import { normalizeRawAiInvoicePayload } from '../src/utils/invoiceScannerUtils.js';
+import {
+  expandCompactInvoicePayload,
+  normalizeRawAiInvoicePayload,
+} from '../src/utils/invoiceScannerUtils.js';
 import type {
   BillCorrectionItemDelta,
   BillCorrectionRecord,
@@ -2256,11 +2259,13 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
     return { ok: true as const, user: auth.user };
   }
 
-  const INVOICE_PRIMARY_MODEL = 'gemini-helium';
-  const INVOICE_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
-  const INVOICE_TOTAL_BUDGET_MS = 50_000;
-  const INVOICE_PRIMARY_MAX_ATTEMPT_MS = 36_000;
-  const INVOICE_FALLBACK_MAX_ATTEMPT_MS = 18_000;
+  const INVOICE_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
+  const INVOICE_FALLBACK_MODEL = 'gemini-helium';
+  const INVOICE_TOTAL_BUDGET_MS = 48_000;
+  const INVOICE_PAGE_TEXT_BUDGET_MS = 22_000;
+  const INVOICE_PAGE_IMAGE_BUDGET_MS = 28_000;
+  const INVOICE_PRIMARY_MAX_ATTEMPT_MS = 26_000;
+  const INVOICE_FALLBACK_MAX_ATTEMPT_MS = 22_000;
 
   function getConfiguredGeminiApiKey(): string | null {
     const raw = (process.env.GEMINI_API_KEY || '').trim();
@@ -2567,14 +2572,83 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
     });
   }
 
+  const COMPACT_INVOICE_EXTRACTION_SCHEMA = {
+    type: 'object',
+    properties: {
+      v: { type: 'string', description: 'Vendor/supplier business name.' },
+      vg: { type: 'string', description: 'Supplier 15-char GSTIN if printed.' },
+      no: { type: 'string', description: 'Invoice/bill number.' },
+      dt: { type: 'string', description: 'Invoice date as YYYY-MM-DD (prefer DD/MM/YYYY).' },
+      st: {
+        type: 'string',
+        enum: ['INTRA', 'INTER'],
+        description: 'INTRA for CGST+SGST, INTER for IGST.',
+      },
+      od: { type: 'number', description: 'Overall invoice-level discount amount (0 if none).' },
+      op: { type: 'number', description: 'Overall invoice-level discount percent (0 if none).' },
+      tt: { type: 'number', description: 'Document taxable total before GST.' },
+      ct: { type: 'number', description: 'Document CGST total.' },
+      sgt: { type: 'number', description: 'Document SGST total.' },
+      it: { type: 'number', description: 'Document IGST total.' },
+      tg: { type: 'number', description: 'Document total GST.' },
+      ro: { type: 'number', description: 'Signed round-off adjustment (0 if none).' },
+      gt: { type: 'number', description: 'Final printed net grand total payable.' },
+      pc: { type: 'number', description: 'Pages read in this call.' },
+      cf: { type: 'string', enum: ['H', 'M', 'L'], description: 'Overall confidence.' },
+      uf: { type: 'array', items: { type: 'string' }, description: 'Uncertain header fields.' },
+      w: { type: 'array', items: { type: 'string' }, description: 'Warnings (blurry, inclusive tax, etc.).' },
+      items: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            n: { type: 'string', description: 'Product/service description.' },
+            h: { type: 'string', description: 'HSN or SAC code.' },
+            q: { type: 'number', description: 'Billed quantity.' },
+            u: { type: 'string', description: 'Unit (kg, g, ltr, pcs, pkt, box, bag, etc.).' },
+            r: { type: 'number', description: 'Pre-tax per-unit rate before line discount.' },
+            dp: { type: 'number', description: 'Line discount % if printed.' },
+            da: { type: 'number', description: 'Line discount amount if fixed/printed.' },
+            ta: { type: 'number', description: 'Line taxable value after discount before GST.' },
+            g: { type: 'number', description: 'Total GST % for THIS item (0, 5, 12, 18, 28, etc.).' },
+            cp: { type: 'number', description: 'Line CGST % only if needed.' },
+            sp: { type: 'number', description: 'Line SGST % only if needed.' },
+            ip: { type: 'number', description: 'Line IGST % only if needed.' },
+            ca: { type: 'number', description: 'Line CGST amount if printed.' },
+            sa: { type: 'number', description: 'Line SGST amount if printed.' },
+            ia: { type: 'number', description: 'Line IGST amount if printed.' },
+            fa: { type: 'number', description: 'Line final amount incl. GST.' },
+            cf: { type: 'string', enum: ['H', 'M', 'L'], description: 'Row confidence.' },
+            uf: { type: 'array', items: { type: 'string' }, description: 'Uncertain row fields.' },
+          },
+          required: ['n', 'q', 'u', 'r', 'g'],
+        },
+      },
+    },
+    required: ['items'],
+  };
+
+  const COMPACT_INVOICE_SYSTEM_INSTRUCTION =
+    'Extract Indian GST purchase invoice data into compact JSON. Return EVERY line item on the provided page(s) faithfully — never summarize, skip, invent, or emit subtotal/total/C-F/B-F rows as items. ' +
+    'Rules: (1) Per-item GST% (0%, 5%, 12%, 18%, 28%): NEVER force one GST rate across mixed-rate items; sum CGST%+SGST% into g (st=INTRA), or IGST% into g (st=INTER). If non-GST/exempt bill, set g=0, tg=0. ' +
+    '(2) Keep HSN/SAC (h), qty (q), unit (u), pre-tax unit rate (r). If printed rates are tax-inclusive, back-calculate pre-tax rate and note in w. ' +
+    '(3) Distinguish line discount (dp for %, da for fixed amount) from overall invoice discount (od/op). Extract signed round-off (ro) and printed grand total (gt) when visible on this page. ' +
+    '(4) Convert dates to YYYY-MM-DD (Indian DD/MM/YYYY). ' +
+    '(5) Omit zero/empty optional fields to stay concise. Set cf=L/M honestly if ink is faded/handwritten/cropped.';
+
   async function extractInvoiceWithGemini(params: {
-    fileBuffer: Buffer;
-    mimeType: string;
+    fileBuffer?: Buffer;
+    mimeType?: string;
+    pageText?: string;
+    pageIndex?: number;
+    totalPages?: number;
     fileName: string;
     mode?: string;
     expectedVendorName?: string;
     poNumber?: string;
+    budgetMs?: number;
   }) {
+    const tStart = Date.now();
     const geminiApiKey = getConfiguredGeminiApiKey();
     if (!geminiApiKey) {
       throw new UploadPayloadError(
@@ -2584,190 +2658,133 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       );
     }
 
-    const extractionDeadline = Date.now() + INVOICE_TOTAL_BUDGET_MS;
-    const isLargeDocument = params.fileBuffer.length > 4.5 * 1024 * 1024;
+    const isTextMode = typeof params.pageText === 'string' && params.pageText.trim().length > 0;
+    const isPageScoped = Number.isInteger(params.pageIndex) && Number.isInteger(params.totalPages) && (params.totalPages || 0) >= 1;
+    const sourceLabel: 'TEXT' | 'IMAGE' | 'PDF' = isTextMode
+      ? 'TEXT'
+      : params.mimeType === 'application/pdf'
+        ? 'PDF'
+        : 'IMAGE';
+
+    const effectiveBudgetMs =
+      params.budgetMs ||
+      (isTextMode
+        ? INVOICE_PAGE_TEXT_BUDGET_MS
+        : isPageScoped
+          ? INVOICE_PAGE_IMAGE_BUDGET_MS
+          : INVOICE_TOTAL_BUDGET_MS);
+
+    const extractionDeadline = Date.now() + effectiveBudgetMs;
+    const isLargeDocument =
+      !isTextMode && Boolean(params.fileBuffer && params.fileBuffer.length > 4.5 * 1024 * 1024);
     const filesClient = isLargeDocument ? createGeminiClient(geminiApiKey, 15_000) : null;
 
-    const INVOICE_EXTRACTION_SCHEMA = {
-      type: 'object',
-      properties: {
-        vendorName: { type: 'string', description: 'Supplier / vendor business name printed at top of invoice.' },
-        vendorGstin: { type: 'string', description: 'Supplier 15-character GSTIN if printed, else empty string.' },
-        invoiceNumber: { type: 'string', description: 'Tax invoice / bill number (e.g. INV-1024).' },
-        invoiceDate: { type: 'string', description: 'Invoice date normalized as YYYY-MM-DD, or empty string if unreadable.' },
-        supplyType: {
-          type: 'string',
-          enum: ['INTRA_STATE', 'INTER_STATE'],
-          description: 'INTRA_STATE when CGST+SGST apply or same state; INTER_STATE when IGST applies.',
-        },
-        overallDiscountAmount: {
-          type: 'number',
-          description: 'Overall invoice-level discount amount in currency (excluding line-item discounts). 0 if none.',
-        },
-        overallDiscountPercent: {
-          type: 'number',
-          description: 'Overall invoice discount percentage if explicitly printed. 0 if none.',
-        },
-        taxableTotal: { type: 'number', description: 'Total taxable value before GST.' },
-        cgstTotal: { type: 'number', description: 'Total CGST amount across invoice (0 if inter-state).' },
-        sgstTotal: { type: 'number', description: 'Total SGST amount across invoice (0 if inter-state).' },
-        igstTotal: { type: 'number', description: 'Total IGST amount across invoice (0 if intra-state).' },
-        totalGst: { type: 'number', description: 'Sum of all GST taxes (CGST+SGST or IGST).' },
-        roundOff: { type: 'number', description: 'Signed round-off adjustment printed on invoice (can be negative, 0 if none).' },
-        grandTotal: { type: 'number', description: 'Final printed net invoice payable amount.' },
-        pageCount: { type: 'number', description: 'Number of invoice pages read (1 for single image/page).' },
-        overallConfidence: {
-          type: 'string',
-          enum: ['HIGH', 'MEDIUM', 'LOW'],
-          description: 'Overall extraction certainty based on print clarity and total reconciliation.',
-        },
-        uncertainFields: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'List of header field names that were blurry, partially obscured, or inferred.',
-        },
-        warnings: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Human-readable notes about blurry lines, missing totals, or handwritten edits.',
-        },
-        items: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              itemName: { type: 'string', description: 'Exact product / ingredient / service description.' },
-              hsnSac: { type: 'string', description: 'HSN or SAC code for this line item, or empty string.' },
-              quantity: { type: 'number', description: 'Billed quantity.' },
-              unit: { type: 'string', description: 'Unit of measure (kg, g, ltr, ml, pcs, box, bag, etc.).' },
-              rate: { type: 'number', description: 'Pre-tax per-unit purchase rate before line discount.' },
-              discountEnabled: { type: 'boolean', description: 'True if this item has a line-level discount.' },
-              discountType: { type: 'string', enum: ['PERCENT', 'FIXED'] },
-              discountValue: { type: 'number', description: 'Discount percentage or fixed amount as printed.' },
-              discountAmount: { type: 'number', description: 'Line discount monetary amount.' },
-              taxableAmount: { type: 'number', description: 'Line taxable value after line discount, before GST.' },
-              gstEnabled: { type: 'boolean', description: 'True if GST > 0% applies to this specific item.' },
-              gstPercent: { type: 'number', description: 'Total GST % specifically for THIS item (e.g. 2.5+2.5=5, 9+9=18, or 0).' },
-              cgstPercent: { type: 'number', description: 'Line CGST % (0 if IGST or GST exempt).' },
-              sgstPercent: { type: 'number', description: 'Line SGST % (0 if IGST or GST exempt).' },
-              igstPercent: { type: 'number', description: 'Line IGST % (0 if CGST+SGST or GST exempt).' },
-              cgstAmount: { type: 'number', description: 'Line CGST monetary amount.' },
-              sgstAmount: { type: 'number', description: 'Line SGST monetary amount.' },
-              igstAmount: { type: 'number', description: 'Line IGST monetary amount.' },
-              gstAmount: { type: 'number', description: 'Total GST monetary amount for this line.' },
-              finalAmount: { type: 'number', description: 'Line net amount including GST.' },
-              confidence: { type: 'string', enum: ['HIGH', 'MEDIUM', 'LOW'] },
-              uncertainFields: {
-                type: 'array',
-                items: { type: 'string' },
-                description: 'Field names on this row that need user verification.',
-              },
-            },
-            required: ['itemName', 'quantity', 'unit', 'rate', 'gstPercent', 'finalAmount'],
-          },
-        },
-      },
-      required: [
-        'vendorName',
-        'invoiceNumber',
-        'invoiceDate',
-        'supplyType',
-        'taxableTotal',
-        'totalGst',
-        'grandTotal',
-        'pageCount',
-        'overallConfidence',
-        'items',
-      ],
-    };
+    const pageLabel = isPageScoped
+      ? `Page ${(params.pageIndex || 0) + 1} of ${params.totalPages}. Extract header fields (if visible) and ALL line items on THIS page.`
+      : 'Extract header fields, tax totals, discounts, round-off, and ALL line items across all pages.';
 
-    const systemInstruction =
-      'You are a high-precision Indian Purchase Invoice & Supplier Bill OCR extraction engine for STOQO restaurant procurement. ' +
-      'Extract EVERY line item across ALL pages accurately (even if the invoice spans 2-10 pages or contains 50-100+ items). Never summarize, truncate, skip, or invent items. ' +
-      'CRITICAL RULES: ' +
-      '1. Detect GST percentage PER INDIVIDUAL LINE ITEM (e.g. fresh milk/vegetables 0%, tea/oil/spices 5%, butter/cheese/ghee 12%, packaging/cleaning/equipment 18%). NEVER force one GST rate across all items when items have mixed rates. ' +
-      '2. For non-GST / composition / exempt bills where no GST is charged, set gstPercent: 0, gstEnabled: false, totalGst: 0, cgstTotal: 0, sgstTotal: 0, igstTotal: 0. ' +
-      '3. If the invoice prints CGST % + SGST %, sum them into gstPercent (e.g. 2.5% CGST + 2.5% SGST -> gstPercent: 5, supplyType: INTRA_STATE). If IGST is printed -> supplyType: INTER_STATE, gstPercent = igstPercent. ' +
-      '4. If a line prints GST amount or tax summary table by HSN/rate but omits line %, compute exact item gstPercent accurately and match the tax breakup. ' +
-      '5. Distinguish item-wise discounts from overall invoice-level discounts (overallDiscountAmount) and extract roundOff faithfully. Keep rate as unit price BEFORE tax and before discount whenever clear; if printed rates are tax-inclusive, back-calculate taxable unit rate cleanly and note it in warnings. ' +
-      '6. Convert dates to YYYY-MM-DD (prefer DD/MM/YYYY interpretation for Indian bills like 04/05/2026 -> 2026-05-04). ' +
-      '7. Mark confidence honestly as LOW or MEDIUM and list uncertainFields whenever handwriting, faded ink, cropped edges, or folded pages create ambiguity.';
-
-    const contextHint =
+    const poHint =
       params.mode === 'PO_RECEIVE' && (params.expectedVendorName || params.poNumber)
-        ? `Context: Matching against Purchase Order ${params.poNumber || ''} for vendor "${params.expectedVendorName || ''}". Still extract the ACTUAL values printed on the supplier invoice faithfully (including extra or mismatched items)—never overwrite actual invoice values with PO expectations.`
-        : `Context: Direct Purchase Inward invoice (${String(params.fileName || 'invoice')}).`;
+        ? `PO Context: ${params.poNumber || ''} (${params.expectedVendorName || ''}). Extract ACTUAL invoice values only.`
+        : '';
 
-    const contentKind: 'document' | 'image' =
-      params.mimeType === 'application/pdf' ? 'document' : 'image';
-
-    // For large files (> 4.5 MB, e.g. large multi-page PDFs), prefer Gemini Files API
-    // to avoid inflating large payloads in memory; fall back to inline data if needed.
     let uploadedGeminiFileName: string | null = null;
-    let mediaBlock: {
-      type: 'document' | 'image';
-      mime_type: any;
-      uri?: string;
-      data?: string;
-    };
+    let inputBlocks: any[] = [];
+    let payloadBytes = 0;
 
-    if (isLargeDocument && filesClient) {
-      try {
-        const blob = new Blob([new Uint8Array(params.fileBuffer)], { type: params.mimeType });
-        const uploaded = await filesClient.files.upload({
-          file: blob,
-          config: {
-            mimeType: params.mimeType,
-            displayName: String(params.fileName || 'invoice').slice(0, 100),
-          },
-        });
-        if (uploaded?.uri) {
-          uploadedGeminiFileName = uploaded.name || null;
-          if (uploadedGeminiFileName) {
-            const waitBudget = Math.min(10_000, Math.max(2_000, extractionDeadline - Date.now() - 25_000));
-            await waitForUploadedGeminiFileActive(filesClient, uploadedGeminiFileName, waitBudget);
+    if (isTextMode) {
+      const trimmedText = params.pageText!.trim().slice(0, 60_000);
+      payloadBytes = Buffer.byteLength(trimmedText, 'utf8');
+      inputBlocks = [
+        {
+          type: 'text',
+          text: `${pageLabel}${poHint ? ' ' + poHint : ''}\nFile: ${String(params.fileName || 'invoice')}\n\nINVOICE TEXT:\n${trimmedText}`,
+        },
+      ];
+    } else if (params.fileBuffer && params.mimeType) {
+      payloadBytes = params.fileBuffer.length;
+      const contentKind: 'document' | 'image' =
+        params.mimeType === 'application/pdf' ? 'document' : 'image';
+
+      let mediaBlock: {
+        type: 'document' | 'image';
+        mime_type: any;
+        uri?: string;
+        data?: string;
+      };
+
+      if (isLargeDocument && filesClient) {
+        try {
+          const blob = new Blob([new Uint8Array(params.fileBuffer)], { type: params.mimeType });
+          const uploaded = await filesClient.files.upload({
+            file: blob,
+            config: {
+              mimeType: params.mimeType,
+              displayName: String(params.fileName || 'invoice').slice(0, 100),
+            },
+          });
+          if (uploaded?.uri) {
+            uploadedGeminiFileName = uploaded.name || null;
+            if (uploadedGeminiFileName) {
+              const waitBudget = Math.min(8_000, Math.max(2_000, extractionDeadline - Date.now() - 18_000));
+              await waitForUploadedGeminiFileActive(filesClient, uploadedGeminiFileName, waitBudget);
+            }
+            mediaBlock = {
+              type: contentKind,
+              mime_type: params.mimeType as any,
+              uri: uploaded.uri,
+            };
+          } else {
+            mediaBlock = {
+              type: contentKind,
+              mime_type: params.mimeType as any,
+              data: params.fileBuffer.toString('base64'),
+            };
           }
-          mediaBlock = {
-            type: contentKind,
-            mime_type: params.mimeType as any,
-            uri: uploaded.uri,
-          };
-        } else {
+        } catch (filesErr) {
+          console.warn('Gemini Files API upload skipped; falling back to inline content:', filesErr);
           mediaBlock = {
             type: contentKind,
             mime_type: params.mimeType as any,
             data: params.fileBuffer.toString('base64'),
           };
         }
-      } catch (filesErr) {
-        console.warn('Gemini Files API upload skipped; falling back to inline content:', filesErr);
+      } else {
         mediaBlock = {
           type: contentKind,
           mime_type: params.mimeType as any,
           data: params.fileBuffer.toString('base64'),
         };
       }
+
+      inputBlocks = [
+        mediaBlock,
+        {
+          type: 'text',
+          text: `${pageLabel}${poHint ? ' ' + poHint : ''} Return strict compact JSON.`,
+        },
+      ];
     } else {
-      mediaBlock = {
-        type: contentKind,
-        mime_type: params.mimeType as any,
-        data: params.fileBuffer.toString('base64'),
-      };
+      throw new UploadPayloadError(400, 'MISSING_FILE', 'Invoice page text or file data is required.');
     }
 
+    const prepMs = Date.now() - tStart;
     const modelChain = [INVOICE_PRIMARY_MODEL, INVOICE_FALLBACK_MODEL];
     let lastClassified: ReturnType<typeof classifyGeminiExtractionError> | null = null;
 
     try {
       for (let mIdx = 0; mIdx < modelChain.length; mIdx += 1) {
         const modelName = modelChain[mIdx];
-        const maxAttempts = mIdx === 0 ? 1 : 2;
+        const maxAttempts = mIdx === 0 ? 2 : 1;
         const modelMaxTimeout =
           mIdx === 0 ? INVOICE_PRIMARY_MAX_ATTEMPT_MS : INVOICE_FALLBACK_MAX_ATTEMPT_MS;
+        const thinkingLevel: 'minimal' | 'low' =
+          modelName === 'gemini-3.5-flash-lite' ? 'minimal' : 'low';
+        const maxOutputTokens = isPageScoped ? 8192 : 24576;
 
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
           const remainingMs = extractionDeadline - Date.now();
-          if (remainingMs < 4_000) {
+          if (remainingMs < 3_500) {
             if (lastClassified) {
               throw new UploadPayloadError(
                 lastClassified.status,
@@ -2778,60 +2795,77 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
             throw new UploadPayloadError(
               504,
               'AI_TIMEOUT',
-              'AI invoice extraction timed out before finishing. Your file is still attached — please tap Retry Scan.'
+              'AI invoice extraction timed out before finishing. Your file is still attached — please retry.'
             );
           }
 
           const attemptTimeoutMs = Math.min(modelMaxTimeout, remainingMs);
           const aiAttemptClient = createGeminiClient(geminiApiKey, attemptTimeoutMs);
+          const tAiStart = Date.now();
 
           try {
             const interaction = await aiAttemptClient.interactions.create({
               model: modelName,
-              input: [
-                mediaBlock as any,
-                {
-                  type: 'text',
-                  text: `${contextHint}\nExtract all header fields, tax totals, discounts, round-off, and EVERY line item across all pages into strict JSON matching the schema.`,
-                },
-              ],
-              system_instruction: systemInstruction,
+              input: inputBlocks as any,
+              system_instruction: COMPACT_INVOICE_SYSTEM_INSTRUCTION,
               generation_config: {
-                thinking_level: 'low',
-                max_output_tokens: 32768,
+                thinking_level: thinkingLevel,
+                max_output_tokens: maxOutputTokens,
               },
               response_format: {
                 type: 'text',
                 mime_type: 'application/json',
-                schema: INVOICE_EXTRACTION_SCHEMA,
+                schema: COMPACT_INVOICE_EXTRACTION_SCHEMA,
               },
               store: false,
             });
 
+            const aiMs = Date.now() - tAiStart;
             const rawOutput = extractTextFromInteraction(interaction);
             if (!rawOutput) {
               throw new UploadPayloadError(
                 422,
                 'AI_EMPTY_EXTRACTION',
-                'Could not read text from this invoice. Please try a clearer image/PDF or enter details manually.'
+                'Could not read text from this invoice page. Please try a clearer image/PDF or retry.'
               );
             }
 
-            const parsedRaw = parseExtractedInvoiceJson(rawOutput);
+            const tParseStart = Date.now();
+            const parsedCompact = parseExtractedInvoiceJson(rawOutput);
+            const expandedRaw = expandCompactInvoicePayload(parsedCompact);
+            const normalizedInvoice = normalizeRawAiInvoicePayload(expandedRaw);
+            const parseMs = Date.now() - tParseStart;
+            const totalMs = Date.now() - tStart;
+
+            console.log(
+              `[InvoiceScanTiming] source=${sourceLabel} model=${modelName} think=${thinkingLevel} page=${isPageScoped ? `${(params.pageIndex || 0) + 1}/${params.totalPages}` : 'ALL'} bytes=${payloadBytes} prepMs=${prepMs} aiMs=${aiMs} parseMs=${parseMs} totalMs=${totalMs} items=${normalizedInvoice.items.length} outChars=${rawOutput.length}`
+            );
+
             return {
-              invoice: normalizeRawAiInvoicePayload(parsedRaw),
+              invoice: normalizedInvoice,
               model: modelName,
+              source: sourceLabel,
+              timings: {
+                prepMs,
+                aiMs,
+                parseMs,
+                totalMs,
+                outputChars: rawOutput.length,
+              },
             };
           } catch (attemptErr: any) {
+            const aiFailMs = Date.now() - tAiStart;
             const classified = classifyGeminiExtractionError(attemptErr);
             lastClassified = classified;
 
-            // Non-retryable billing/auth/validation errors fail immediately without wasted retries
+            console.warn(
+              `[InvoiceScanTiming] FAIL source=${sourceLabel} model=${modelName} attempt=${attempt} page=${isPageScoped ? `${(params.pageIndex || 0) + 1}/${params.totalPages}` : 'ALL'} aiMs=${aiFailMs} code=${classified.code}`
+            );
+
             if (!classified.retryable && !classified.tryFallbackModel) {
               throw new UploadPayloadError(classified.status, classified.code, classified.message);
             }
 
-            // Immediately switch models on quota/rate-limit, missing model, or rejected request
             const skipSameModelRetry =
               classified.code === 'AI_RATE_LIMITED' ||
               classified.code === 'AI_MODEL_NOT_FOUND' ||
@@ -2842,13 +2876,13 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
               !skipSameModelRetry &&
               classified.retryable &&
               attempt < maxAttempts &&
-              remainingAfterFail >= 10_000
+              remainingAfterFail >= 7_000
             ) {
-              await sleepMs(600 * attempt);
+              await sleepMs(350 * attempt);
               continue;
             }
 
-            if (classified.tryFallbackModel && mIdx < modelChain.length - 1 && remainingAfterFail >= 4_000) {
+            if (classified.tryFallbackModel && mIdx < modelChain.length - 1 && remainingAfterFail >= 5_000) {
               console.warn(
                 `Invoice extraction switching from ${modelName} to ${modelChain[mIdx + 1]} after ${classified.code}`
               );
@@ -2996,6 +3030,8 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       return res.json({
         ok: true,
         model: extracted.model,
+        source: extracted.source,
+        timings: extracted.timings,
         invoice: extracted.invoice,
       });
     } catch (err: any) {
@@ -3219,6 +3255,146 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       if (sessionDirToClean) {
         fs.promises.rm(sessionDirToClean, { recursive: true, force: true }).catch(() => {});
       }
+    }
+  });
+
+  // High-speed single-page invoice extraction route (direct embedded PDF text OR compressed page image/PDF)
+  router.post('/scan-invoice-page', async (req: Request, res: Response) => {
+    try {
+      const contentType = String(req.headers['content-type'] || '').toLowerCase();
+      let restaurantId = '';
+      let fileBuffer: Buffer | undefined;
+      let rawMimeType = '';
+      let pageText: string | undefined;
+      let pageIndex = 0;
+      let totalPages = 1;
+      let fileName = 'invoice';
+      let mode = 'PURCHASE_INWARD';
+      let expectedVendorName = '';
+      let poNumber = '';
+
+      if (contentType.includes('multipart/form-data')) {
+        const rawBody = await readRequestBinaryBuffer(req, 12 * 1024 * 1024);
+        const parsed = parseMultipartFormData(rawBody, String(req.headers['content-type'] || ''));
+        restaurantId = parsed.fields.restaurantId || '';
+        fileBuffer = parsed.fileBuffer || undefined;
+        rawMimeType = parsed.fields.mimeType || parsed.mimeType || '';
+        fileName = parsed.fields.fileName || parsed.fileName || 'invoice';
+        mode = parsed.fields.mode || 'PURCHASE_INWARD';
+        expectedVendorName = parsed.fields.expectedVendorName || '';
+        poNumber = parsed.fields.poNumber || '';
+        pageIndex = Math.max(0, Math.floor(Number(parsed.fields.pageIndex || 0)));
+        totalPages = Math.max(1, Math.floor(Number(parsed.fields.totalPages || 1)));
+        if (parsed.fields.pageText) {
+          pageText = String(parsed.fields.pageText);
+        }
+      } else if (contentType.includes('application/octet-stream')) {
+        fileBuffer = await readRequestBinaryBuffer(req, 12 * 1024 * 1024);
+        restaurantId = String(req.headers['x-restaurant-id'] || '').trim();
+        rawMimeType = String(req.headers['x-mime-type'] || 'image/jpeg').trim();
+        const safeDecode = (val: unknown, fallback = '') => {
+          try {
+            return decodeURIComponent(String(val || fallback));
+          } catch {
+            return String(val || fallback);
+          }
+        };
+        fileName = safeDecode(req.headers['x-file-name'], 'invoice');
+        mode = String(req.headers['x-scan-mode'] || 'PURCHASE_INWARD').trim();
+        expectedVendorName = safeDecode(req.headers['x-expected-vendor'], '');
+        poNumber = safeDecode(req.headers['x-po-number'], '');
+        pageIndex = Math.max(0, Math.floor(Number(req.headers['x-page-index'] || 0)));
+        totalPages = Math.max(1, Math.floor(Number(req.headers['x-total-pages'] || 1)));
+      } else {
+        let body: any = req.body;
+        if (!body || typeof body !== 'object' || Object.keys(body).length === 0) {
+          const rawBuf = await readRequestBinaryBuffer(req, 10 * 1024 * 1024).catch(() => Buffer.alloc(0));
+          if (rawBuf.length > 0) {
+            try {
+              body = JSON.parse(rawBuf.toString('utf8'));
+            } catch {
+              body = {};
+            }
+          } else {
+            body = {};
+          }
+        }
+        restaurantId = String(body.restaurantId || '');
+        fileName = String(body.fileName || 'invoice');
+        mode = String(body.mode || 'PURCHASE_INWARD');
+        expectedVendorName = String(body.expectedVendorName || '');
+        poNumber = String(body.poNumber || '');
+        pageIndex = Math.max(0, Math.floor(Number(body.pageIndex || 0)));
+        totalPages = Math.max(1, Math.floor(Number(body.totalPages || 1)));
+        if (typeof body.pageText === 'string' && body.pageText.trim()) {
+          pageText = body.pageText;
+        }
+        if (typeof body.fileBase64 === 'string' && body.fileBase64.trim()) {
+          const cleanB64 = body.fileBase64.replace(/^data:[^;]+;base64,/, '').trim();
+          fileBuffer = Buffer.from(cleanB64, 'base64');
+          rawMimeType = String(body.mimeType || 'image/jpeg');
+        }
+      }
+
+      const authCheck = await authorizeInvoiceScanRequest(req, restaurantId);
+      if (authCheck.ok === false) {
+        return res.status(authCheck.status).json({ code: authCheck.code, error: authCheck.error });
+      }
+
+      const hasText = Boolean(pageText && pageText.trim().length > 0);
+      const hasFile = Boolean(fileBuffer && fileBuffer.length > 0);
+      if (!hasText && !hasFile) {
+        return res.status(400).json({
+          ok: false,
+          code: 'MISSING_PAGE_DATA',
+          error: `Page ${pageIndex + 1} is missing extractable text or image data.`,
+        });
+      }
+
+      let normalizedMime: string | undefined;
+      if (!hasText && hasFile) {
+        normalizedMime = normalizeInvoiceMimeType(rawMimeType, fileName);
+        if (!ALLOWED_INVOICE_MIME_TYPES.has(normalizedMime)) {
+          return res.status(400).json({
+            ok: false,
+            code: 'UNSUPPORTED_FILE_TYPE',
+            error: 'Unsupported page format. Use PDF, JPG, PNG, or WEBP.',
+          });
+        }
+      }
+
+      const extracted = await extractInvoiceWithGemini({
+        pageText: hasText ? pageText : undefined,
+        fileBuffer: hasText ? undefined : fileBuffer,
+        mimeType: hasText ? undefined : normalizedMime,
+        pageIndex,
+        totalPages,
+        fileName,
+        mode,
+        expectedVendorName,
+        poNumber,
+      });
+
+      return res.json({
+        ok: true,
+        pageIndex,
+        totalPages,
+        model: extracted.model,
+        source: extracted.source,
+        timings: extracted.timings,
+        invoice: extracted.invoice,
+      });
+    } catch (err: any) {
+      console.error('POST /api/procurement/scan-invoice-page error:', err);
+      const status = Number(err?.status || err?.statusCode || 500);
+      const safeStatus = status >= 400 && status < 600 ? status : 500;
+      return res.status(safeStatus).json({
+        ok: false,
+        code: err?.code || 'AI_PAGE_SCAN_ERROR',
+        error:
+          err?.message ||
+          'Failed to extract this invoice page. You can retry just this page without re-uploading.',
+      });
     }
   });
 
