@@ -262,13 +262,36 @@ export function resolveSafeTimeZone(timeZone?: string | null): string {
   }
 }
 
+function toValidDateObject(dateInput: Date | string | { toDate?: () => Date; seconds?: number } | null | undefined): Date | null {
+  if (!dateInput) return null;
+  if (dateInput instanceof Date) {
+    return Number.isNaN(dateInput.getTime()) ? null : dateInput;
+  }
+  if (typeof dateInput === 'object') {
+    if (typeof dateInput.toDate === 'function') {
+      const converted = dateInput.toDate();
+      return converted instanceof Date && !Number.isNaN(converted.getTime()) ? converted : null;
+    }
+    if (typeof dateInput.seconds === 'number' && Number.isFinite(dateInput.seconds)) {
+      const converted = new Date(dateInput.seconds * 1000);
+      return Number.isNaN(converted.getTime()) ? null : converted;
+    }
+    return null;
+  }
+  const date = new Date(dateInput);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
 /**
  * Returns local calendar date key `YYYY-MM-DD` for an ISO timestamp or Date in the restaurant's timezone.
  */
-export function getLocalDateKey(dateInput: Date | string, timeZone?: string | null): string {
+export function getLocalDateKey(
+  dateInput: Date | string | { toDate?: () => Date; seconds?: number },
+  timeZone?: string | null
+): string {
   const tz = resolveSafeTimeZone(timeZone);
-  const date = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
-  if (Number.isNaN(date.getTime())) {
+  const date = toValidDateObject(dateInput);
+  if (!date) {
     return getLocalDateKey(new Date(), tz);
   }
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -286,10 +309,13 @@ export function getLocalDateKey(dateInput: Date | string, timeZone?: string | nu
 /**
  * Returns local 24h time string `HH:mm` in the restaurant's timezone.
  */
-export function getLocalTimeString(dateInput: Date | string, timeZone?: string | null): string {
+export function getLocalTimeString(
+  dateInput: Date | string | { toDate?: () => Date; seconds?: number },
+  timeZone?: string | null
+): string {
   const tz = resolveSafeTimeZone(timeZone);
-  const date = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
-  if (Number.isNaN(date.getTime())) return '00:00';
+  const date = toValidDateObject(dateInput);
+  if (!date) return '00:00';
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: tz,
     hour: '2-digit',

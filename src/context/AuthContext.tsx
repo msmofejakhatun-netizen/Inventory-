@@ -802,7 +802,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (!authSnap.empty) {
             const authDoc = authSnap.docs[0];
             const authData = authDoc.data() as StaffAuthorization;
-            if (authData.status === 'SUSPENDED' || authData.accountStatus === 'SUSPENDED') {
+            if (!isMembershipActiveForAccess(authData)) {
               return {
                 allowed: false,
                 role: null,
@@ -832,7 +832,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               };
               if (authData.email) linkPayload.email = authData.email;
               if (authData.phone) linkPayload.phone = authData.phone;
-              if (authData.permissions && typeof authData.permissions === 'object') {
+              if (
+                authData.permissions &&
+                typeof authData.permissions === 'object' &&
+                Object.keys(authData.permissions).length > 0
+              ) {
                 linkPayload.permissions = authData.permissions;
               }
               if (authData.departmentId) {
@@ -842,8 +846,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 linkPayload.departmentName = authData.departmentName;
               }
               await setDoc(userMemberRef, linkPayload);
-            } catch {
-              // Non-fatal: role still resolved from authorization fallback; rules enforce real ownership
+            } catch (linkErr) {
+              console.warn('[Auth] Failed to self-heal restaurant membership link:', {
+                restaurantId: restaurant.id,
+                uid,
+                authorizationId: authDoc.id,
+                error: linkErr instanceof Error ? linkErr.message : String(linkErr),
+              });
             }
 
             setActiveRole(role);

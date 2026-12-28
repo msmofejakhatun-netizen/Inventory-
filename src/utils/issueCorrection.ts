@@ -522,7 +522,29 @@ export function computeIssueEditPlan(input: ComputeIssueEditPlanInput): IssueEdi
     ? roundIssueCurrency(updatedItems.reduce((sum, it) => sum + (Number(it.value) || 0), 0))
     : originalTotalValue;
 
-  const createdLocalDateKey = String(session.createdAt || '').slice(0, 10);
+  const resolveCreatedDateKey = (raw: unknown): string => {
+    if (typeof raw === 'string') return raw.slice(0, 10);
+    if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+      return raw.toISOString().slice(0, 10);
+    }
+    if (raw && typeof raw === 'object') {
+      const maybeTs = raw as { toDate?: () => Date; seconds?: number };
+      if (typeof maybeTs.toDate === 'function') {
+        const d = maybeTs.toDate();
+        if (d instanceof Date && !Number.isNaN(d.getTime())) {
+          return d.toISOString().slice(0, 10);
+        }
+      }
+      if (typeof maybeTs.seconds === 'number' && Number.isFinite(maybeTs.seconds)) {
+        const d = new Date(maybeTs.seconds * 1000);
+        if (!Number.isNaN(d.getTime())) {
+          return d.toISOString().slice(0, 10);
+        }
+      }
+    }
+    return '';
+  };
+  const createdLocalDateKey = resolveCreatedDateKey(session.createdAt);
   const updatedIsBackdated = Boolean(
     isValidCalendarDateKeyLocal(cleanIssueDate) &&
       isValidCalendarDateKeyLocal(createdLocalDateKey) &&

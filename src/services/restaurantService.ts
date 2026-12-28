@@ -1786,12 +1786,30 @@ export async function editDepartmentIssueTransaction(
   let wasReplay = false;
   let computedPlan: IssueEditPlanResult | undefined;
   let lastStep = 'init';
+  let preparedWritePhase = 'none';
   let diagHasStockAdjustment = false;
   let diagIsSigned = false;
   let diagIssueDateChanged = false;
   let diagDepartmentChanged = false;
+  let diagItemCount = 0;
 
-  try {
+  const ensureAuthToken = async (forceRefresh: boolean) => {
+    try {
+      if (auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
+        await auth.currentUser.getIdToken(forceRefresh);
+      }
+    } catch {
+      // Proceed with existing token if refresh fails transiently (e.g. offline)
+    }
+  };
+
+  const executeTransaction = async () => {
+    savedCorrection = null;
+    wasReplay = false;
+    computedPlan = undefined;
+    lastStep = 'init';
+    preparedWritePhase = 'none';
+
     await runTransaction(db, async (transaction) => {
       // =====================================================================
       // PHASE 1: ALL READS FIRST (Firestore transaction requirement)
@@ -1838,7 +1856,7 @@ export async function editDepartmentIssueTransaction(
           throw new IssueEditValidationError('Original issued record was not found.');
         }
         legacyIssueDoc = { ...(legSnap.data() as Issue), id: legSnap.id };
-        if (legacyIssueDoc.restaurantId !== restaurantId) {
+        if (legacyIssueDoc.restaurantId && legacyIssueDoc.restaurantId !== restaurantId) {
           throw new IssueEditValidationError('You do not have permission to edit another restaurant’s issue record.');
         }
         const resolvedDate =
@@ -1891,10 +1909,12 @@ export async function editDepartmentIssueTransaction(
           ...(sessSnap.data() as import('../types').IssueSession),
           id: sessSnap.id,
         };
-        if (liveSession.restaurantId !== restaurantId) {
+        if (liveSession.restaurantId && liveSession.restaurantId !== restaurantId) {
           throw new IssueEditValidationError('You do not have permission to edit another restaurant’s issue record.');
         }
       }
+
+      diagItemCount = Array.isArray(liveSession.items) ? liveSession.items.length : 0;
 
       // Collect every unique itemId touched by original lines or edited lines
       const allItemIds = new Set<string>();
@@ -1913,7 +1933,7 @@ export async function editDepartmentIssueTransaction(
         const snap = await transaction.get(ref);
         if (snap.exists()) {
           const itemData = { ...(snap.data() as Item), id: snap.id };
-          if (itemData.restaurantId === restaurantId) {
+          if (!itemData.restaurantId || itemData.restaurantId === restaurantId) {
             itemsById.set(itemId, itemData);
           }
         }
@@ -1931,7 +1951,7 @@ export async function editDepartmentIssueTransaction(
             const snap = await transaction.get(ref);
             if (snap.exists()) {
               const linkedData = { ...(snap.data() as Issue), id: snap.id };
-              if (linkedData.restaurantId === restaurantId) {
+              if (!linkedData.restaurantId || linkedData.restaurantId === restaurantId) {
                 linkedIssueSnaps.set(origItem.issueRecordId, { ref, data: linkedData });
               }
             }
@@ -2009,6 +2029,12 @@ export async function editDepartmentIssueTransaction(
       const stripUndefined = <T,>(val: T): T => {
         if (Array.isArray(val)) return val.map((item) => stripUndefined(item)) as unknown as T;
         if (val !== null && typeof val === 'object') {
+          if (
+            val instanceof Date ||
+            typeof (val as { toDate?: unknown }).toDate === 'function'
+          ) {
+            return val;
+          }
           const out: Record<string, unknown> = {};
           for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
             if (v !== undefined) out[k] = stripUndefined(v);
@@ -2109,12 +2135,13 @@ export async function editDepartmentIssueTransaction(
         idempotencyKey: input.idempotencyKey.trim(),
         createdAt: nowIso,
       });
-      lastStep = `write:issueCorrections/${correctionId}`;
+      preparedWritePhase = `issueCorrections/${correctionId}`;
+      lastStep = 'commit:transaction';
       transaction.set(correctionRef, correctionRecord);
       savedCorrection = correctionRecord;
 
       // 2. Apply inventory stock deltas and immutable stock transaction ledger entries
-      lastStep = 'write:items+stockTransactions';
+      preparedWritePhase = 'items+stockTransactions';
       for (const entry of pendingStockTxns) {
         // Update ONLY currentStock & updatedAt (never alters WAC or lastPurchaseRate)
         transaction.update(entry.itemRef, {
@@ -2126,7 +2153,7 @@ export async function editDepartmentIssueTransaction(
 
       // 3. Update legacy issue or modern issueSession (+ linked item-level issues)
       if (isLegacy && legacyIssueRef) {
-        lastStep = `write:issues/${resolvedLegacyId}`;
+        preparedWritePhase = `issues/${resolvedLegacyId}`;
         const updatedLine = plan.updatedItems[0];
         const legacyUpdatePayload: Record<string, unknown> = {
           departmentId: plan.updatedDepartmentId,
@@ -2160,7 +2187,7 @@ export async function editDepartmentIssueTransaction(
         transaction.update(legacyIssueRef, stripUndefined(legacyUpdatePayload));
       } else if (sessionRef) {
         // Update linked item-level `issues` docs so reports & analytics stay 100% consistent
-        lastStep = 'write:linkedIssues';
+        preparedWritePhase = 'linkedIssues';
         for (let idx = 0; idx < plan.updatedItems.length; idx += 1) {
           const updatedLine = plan.updatedItems[idx];
           const delta = plan.itemDeltas[idx];
@@ -2202,7 +2229,7 @@ export async function editDepartmentIssueTransaction(
           }
         }
 
-        lastStep = `write:issueSessions/${input.sessionId}`;
+        preparedWritePhase = `issueSessions/${input.sessionId}`;
         const sessionUpdatePayload: Record<string, unknown> = {
           departmentId: plan.updatedDepartmentId,
           departmentName: plan.updatedDepartmentName,
@@ -2264,9 +2291,30 @@ export async function editDepartmentIssueTransaction(
         restaurantId,
         createdAt: nowIso,
       };
-      lastStep = `write:auditLogs/${auditRef.id}`;
+      preparedWritePhase = `auditLogs/${auditRef.id}`;
+      lastStep = 'commit:transaction';
       transaction.set(auditRef, audit);
     });
+  };
+
+  try {
+    await ensureAuthToken(false);
+    try {
+      await executeTransaction();
+    } catch (firstErr) {
+      const firstCode = (firstErr as { code?: string } | null)?.code;
+      const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      const isPermErr =
+        firstCode === 'permission-denied' ||
+        firstMsg.includes('Missing or insufficient permissions');
+      if (isPermErr) {
+        // Retry exactly once with a fresh ID token in case claims or membership were just updated
+        await ensureAuthToken(true);
+        await executeTransaction();
+      } else {
+        throw firstErr;
+      }
+    }
 
     if (!savedCorrection) {
       throw new Error('Failed to persist issue correction.');
@@ -2287,7 +2335,7 @@ export async function editDepartmentIssueTransaction(
       errCode === 'permission-denied' ||
       rawMsg.includes('Missing or insufficient permissions')
     ) {
-      // Read-only diagnostics to give the authorized user an exact reason without weakening rules
+      // Read-only diagnostics to give the authorized user an exact plain-language reason without weakening rules
       let diagnosticReason = '';
       try {
         const [restSnap, memberSnap, subSnap] = await Promise.all([
@@ -2299,29 +2347,68 @@ export async function editDepartmentIssueTransaction(
         const memberData = memberSnap?.exists() ? memberSnap.data() : null;
         const subData = subSnap?.exists() ? subSnap.data() : null;
         const isOwnerUid = restData?.ownerUid === activeAuthUid;
+        const authEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+        const isPlatformAdminEmail = authEmail === 'kjass7577@gmail.com';
         const memberRole = String(memberData?.role || '').trim().toUpperCase();
+        const memberRestId = String(memberData?.restaurantId || '').trim();
         const entitlement = restData
           ? evaluateSubscriptionEntitlement(restData as any, subData as any, Date.now())
           : null;
+
+        let hasPendingAuthLink = false;
+        if (!isPlatformAdminEmail && !isOwnerUid && !memberSnap?.exists()) {
+          const authCol = collection(db, 'restaurants', restaurantId, 'authorizations');
+          const authChecks: Array<Promise<any>> = [
+            getDocs(query(authCol, where('attachedUid', '==', activeAuthUid))).catch(() => null),
+          ];
+          if (authEmail) {
+            authChecks.push(getDocs(query(authCol, where('email', '==', authEmail))).catch(() => null));
+          }
+          const authPhone = auth.currentUser?.phoneNumber || '';
+          if (authPhone) {
+            authChecks.push(getDocs(query(authCol, where('phone', '==', authPhone))).catch(() => null));
+          }
+          const authSnaps = await Promise.all(authChecks);
+          hasPendingAuthLink = authSnaps.some(
+            (s) =>
+              s &&
+              !s.empty &&
+              s.docs.some((d: any) => isMembershipActiveForAccess(d.data()))
+          );
+        }
+
         if (!restSnap?.exists()) {
-          diagnosticReason = 'The selected restaurant record was not found.';
+          diagnosticReason = 'The selected restaurant record could not be found.';
         } else if (
           restData?.isDeleted === true ||
           String(restData?.accountStatus || '').trim().toUpperCase() === 'DELETED'
         ) {
           diagnosticReason = 'This restaurant account is currently deactivated.';
-        } else if (!isOwnerUid && !memberSnap?.exists()) {
-          diagnosticReason =
-            'Your staff membership record for this restaurant is missing. Please sign out and sign back in or ask the Owner to re-sync your access.';
+        } else if (!isPlatformAdminEmail && !isOwnerUid && !memberSnap?.exists()) {
+          diagnosticReason = hasPendingAuthLink
+            ? 'Your staff invitation is active, but your restaurant membership link has not finished syncing. Please sign out, sign back in, and retry.'
+            : 'Your staff membership record for this restaurant is missing. Please ask the Restaurant Owner to re-sync your access or sign in with the invited account.';
         } else if (
+          !isPlatformAdminEmail &&
+          memberRestId &&
+          memberRestId !== restaurantId
+        ) {
+          diagnosticReason =
+            'Your account is linked to a different restaurant workspace. Please switch to the correct restaurant and retry.';
+        } else if (
+          !isPlatformAdminEmail &&
           memberData &&
           (memberData.isActive === false || !isMembershipActiveForAccess(memberData))
         ) {
           diagnosticReason = 'Your user account is currently suspended or inactive for this restaurant.';
-        } else if (entitlement && !entitlement.isEntitled) {
+        } else if (!isPlatformAdminEmail && entitlement && !entitlement.isEntitled) {
           diagnosticReason =
             'Your restaurant subscription or free trial has expired. Please renew your plan to save issue corrections.';
+        } else if (diagItemCount > 50) {
+          diagnosticReason =
+            'This issue record contains more than 50 line items and cannot be updated in a single correction.';
         } else if (
+          !isPlatformAdminEmail &&
           !isOwnerUid &&
           memberRole !== 'OWNER' &&
           memberRole !== 'MANAGER' &&
@@ -2329,6 +2416,23 @@ export async function editDepartmentIssueTransaction(
         ) {
           diagnosticReason =
             'Only an authorized Restaurant Owner or Manager can change the issue date or edit a signed issue record.';
+        } else if (
+          !isPlatformAdminEmail &&
+          !isOwnerUid &&
+          memberRole !== 'OWNER' &&
+          memberRole !== 'MANAGER' &&
+          input.hasIssueStockPermission === false
+        ) {
+          diagnosticReason =
+            'Your role does not include permission to adjust issued stock. Please ask a Restaurant Owner or Manager to save this correction.';
+        } else if (
+          !isPlatformAdminEmail &&
+          !isOwnerUid &&
+          memberRole === 'DEPARTMENT_STAFF' &&
+          diagDepartmentChanged
+        ) {
+          diagnosticReason =
+            'Department staff cannot move issued items to another department. Please ask a Restaurant Owner or Manager to make this change.';
         }
       } catch {
         // Keep default message if diagnostic read fails
@@ -2336,6 +2440,7 @@ export async function editDepartmentIssueTransaction(
 
       console.error('editDepartmentIssueTransaction permission denied:', {
         step: lastStep,
+        preparedWritePhase,
         restaurantId,
         sessionId: input.sessionId,
         correctionId,
@@ -2350,13 +2455,14 @@ export async function editDepartmentIssueTransaction(
         issueDateChanged: diagIssueDateChanged,
         hasStockAdjustment: diagHasStockAdjustment,
         isSigned: diagIsSigned,
+        itemCount: diagItemCount,
         diagnosticReason: diagnosticReason || null,
         error: rawMsg,
       });
       throw new Error(
         diagnosticReason
-          ? `Missing or insufficient permissions to save this issue correction. ${diagnosticReason}`
-          : 'Missing or insufficient permissions to save this issue correction. Please confirm you are signed in as an active Restaurant Owner or Manager for this restaurant with an active subscription, then retry.'
+          ? `Unable to save this issue correction. ${diagnosticReason}`
+          : 'Unable to save this issue correction due to an account access check. Please verify you are signed in as an active Restaurant Owner or Manager for this restaurant, refresh the page, and retry.'
       );
     }
     handleFirestoreError(
@@ -6105,7 +6211,7 @@ export async function syncUserAuthorizations(user: {
           if (normalizedPhone && !existingMemberData.phone) {
             memberUpdates.phone = normalizedPhone;
           }
-          if (existingMemberData.status !== 'ACTIVE' && existingMemberData.status !== 'active') {
+          if (String(existingMemberData.status || '').trim().toUpperCase() !== 'ACTIVE') {
             memberUpdates.status = 'ACTIVE';
           }
           batch.update(userMemberRef, memberUpdates);
@@ -6116,8 +6222,10 @@ export async function syncUserAuthorizations(user: {
             ...(freshest.nameUpdatedAt ? { nameUpdatedAt: freshest.nameUpdatedAt } : {}),
             ...(normalizedEmail || authData.email ? { email: normalizedEmail || authData.email } : {}),
             ...(normalizedPhone || authData.phone ? { phone: normalizedPhone || authData.phone } : {}),
-            role: authData.role,
-            ...(authData.permissions && typeof authData.permissions === 'object'
+            role: String(authData.role || 'DEPARTMENT_STAFF').trim().toUpperCase() as UserRole,
+            ...(authData.permissions &&
+            typeof authData.permissions === 'object' &&
+            Object.keys(authData.permissions).length > 0
               ? { permissions: authData.permissions }
               : {}),
             departmentId: authData.departmentId ? authData.departmentId : null,
@@ -6138,13 +6246,18 @@ export async function syncUserAuthorizations(user: {
         const authUpdates: Partial<StaffAuthorization> = {
           lastLoginAt: now,
         };
-        if (authData.status !== 'ACTIVE') {
+        if (String(authData.status || '').trim().toUpperCase() !== 'ACTIVE') {
           authUpdates.status = 'ACTIVE';
         }
         if (authData.attachedUid !== user.uid) {
           authUpdates.attachedUid = user.uid;
         }
-        if (freshest.name && freshest.name !== authData.fullName && freshest.nameUpdatedAt) {
+        if (
+          freshest.name &&
+          freshest.name !== authData.fullName &&
+          freshest.nameUpdatedAt &&
+          validateDisplayName(freshest.name).valid
+        ) {
           authUpdates.fullName = freshest.name;
           authUpdates.nameUpdatedAt = freshest.nameUpdatedAt;
         }
@@ -6158,7 +6271,85 @@ export async function syncUserAuthorizations(user: {
           { merge: true }
         );
 
-        await batch.commit();
+        try {
+          await batch.commit();
+        } catch (combinedErr) {
+          // Do not let an authorization metadata update failure roll back the staff membership link
+          console.warn(
+            `[Staff Sync] Combined batch failed for ${authEntry.id} in ${rId}; syncing membership independently:`,
+            combinedErr
+          );
+          const memberBatch = writeBatch(db);
+          if (existingMemberData) {
+            const fallbackUpdates: Partial<RestaurantUser> = {
+              lastLoginAt: now,
+            };
+            if (existingMemberData.authorizationId !== authEntry.id) {
+              fallbackUpdates.authorizationId = authEntry.id;
+            }
+            if (normalizedEmail && !existingMemberData.email) {
+              fallbackUpdates.email = normalizedEmail;
+            }
+            if (normalizedPhone && !existingMemberData.phone) {
+              fallbackUpdates.phone = normalizedPhone;
+            }
+            if (String(existingMemberData.status || '').trim().toUpperCase() !== 'ACTIVE') {
+              fallbackUpdates.status = 'ACTIVE';
+            }
+            memberBatch.update(userMemberRef, fallbackUpdates);
+          } else {
+            const fallbackMember: RestaurantUser = {
+              uid: user.uid,
+              name: freshest.name || authData.fullName || user.displayName || 'Staff Member',
+              ...(freshest.nameUpdatedAt ? { nameUpdatedAt: freshest.nameUpdatedAt } : {}),
+              ...(normalizedEmail || authData.email ? { email: normalizedEmail || authData.email } : {}),
+              ...(normalizedPhone || authData.phone ? { phone: normalizedPhone || authData.phone } : {}),
+              role: String(authData.role || 'DEPARTMENT_STAFF').trim().toUpperCase() as UserRole,
+              ...(authData.permissions &&
+              typeof authData.permissions === 'object' &&
+              Object.keys(authData.permissions).length > 0
+                ? { permissions: authData.permissions }
+                : {}),
+              departmentId: authData.departmentId ? authData.departmentId : null,
+              departmentName: authData.departmentName ? authData.departmentName : null,
+              restaurantId: rId,
+              status: 'ACTIVE',
+              accountStatus: 'ACTIVE',
+              authorizedByUid: authData.authorizedByUid,
+              authorizedByName: authData.authorizedByName,
+              authorizedAt: authData.authorizedAt,
+              authorizationId: authEntry.id,
+              lastLoginAt: now,
+              createdAt: now,
+            };
+            memberBatch.set(userMemberRef, fallbackMember);
+          }
+          memberBatch.set(
+            rootUserRef,
+            {
+              restaurantIds: arrayUnion(rId),
+            },
+            { merge: true }
+          );
+          await memberBatch.commit();
+
+          // Best-effort update on authorization metadata (without optional fullName if that caused failure)
+          try {
+            const safeAuthUpdates: Partial<StaffAuthorization> = { lastLoginAt: now };
+            if (String(authData.status || '').trim().toUpperCase() !== 'ACTIVE') {
+              safeAuthUpdates.status = 'ACTIVE';
+            }
+            if (authData.attachedUid !== user.uid) {
+              safeAuthUpdates.attachedUid = user.uid;
+            }
+            await updateDoc(authEntry.ref, safeAuthUpdates);
+          } catch (authMetaErr) {
+            console.warn(
+              `[Staff Sync] Could not update authorization metadata ${authEntry.id} in ${rId}:`,
+              authMetaErr
+            );
+          }
+        }
         activatedRestaurantIds.push(rId);
       } catch (authLinkErr) {
         console.error(`[Staff Sync] Error linking authorization ${authEntry.id} in ${rId}:`, authLinkErr);

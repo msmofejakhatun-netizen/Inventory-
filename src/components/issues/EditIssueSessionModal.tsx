@@ -233,6 +233,7 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
   };
 
   const handleProceedToConfirm = async () => {
+    if (validatingServer) return;
     setErrorMsg(null);
     if (!livePlan.valid) {
       setErrorMsg(livePlan.errors[0] || 'Please fix the highlighted issues before continuing.');
@@ -332,7 +333,7 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
         idempotentReplay: result.idempotentReplay,
       });
     } catch (err) {
-      let friendlyMsg = 'Failed to save issue correction.';
+      let friendlyMsg = 'Unable to save this issue correction. Please try again.';
       if (err instanceof Error && err.message) {
         try {
           const parsed = JSON.parse(err.message) as { error?: string };
@@ -343,6 +344,10 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
         } catch {
           friendlyMsg = err.message;
         }
+      }
+      if (/^Missing or insufficient permissions\.?$/i.test(friendlyMsg.trim())) {
+        friendlyMsg =
+          'You do not have access to save this correction. Please confirm you are signed in as an active Restaurant Owner or Manager for this restaurant with an active subscription, then retry.';
       }
       setErrorMsg(friendlyMsg);
     } finally {

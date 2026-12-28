@@ -2202,32 +2202,30 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         });
       }
 
-      if (!ctx.role) {
+      if (!ctx.role && !ctx.isSuperAdmin) {
         return res.status(403).json({
           code: 'CROSS_TENANT_FORBIDDEN',
           error: 'You do not have access to this restaurant.',
         });
       }
 
-      if (!ctx.isEntitled) {
+      if (!ctx.isSuperAdmin && !ctx.isEntitled) {
         return res.status(403).json({
           code: 'SUBSCRIPTION_REQUIRED',
           error: 'An active subscription or trial is required to edit department issue records.',
         });
       }
 
-      const actorRole = ctx.role as UserRole;
+      const actorRole = (ctx.role || 'SUPER_ADMIN') as UserRole;
       const customPermissions =
         ctx.member?.permissions && typeof ctx.member.permissions === 'object'
           ? ctx.member.permissions
           : undefined;
-      const hasIssueStockPermission = hasEffectivePermission(
-        actorRole,
-        customPermissions,
-        'issue_stock'
-      );
+      const hasIssueStockPermission = ctx.isSuperAdmin
+        ? true
+        : hasEffectivePermission(actorRole, customPermissions, 'issue_stock');
 
-      if (!canUserEditDepartmentIssue({ role: actorRole, hasIssueStockPermission })) {
+      if (!ctx.isSuperAdmin && !canUserEditDepartmentIssue({ role: actorRole, hasIssueStockPermission })) {
         return res.status(403).json({
           code: 'FORBIDDEN_ROLE',
           error: 'You do not have permission to edit Department Issued records.',
@@ -2251,7 +2249,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         const legDoc = (await auth.db.getDocument(
           `restaurants/${restaurantId}/issues/${resolvedLegacyId}`
         )) as Issue | null;
-        if (!legDoc || legDoc.restaurantId !== restaurantId) {
+        if (!legDoc || (legDoc.restaurantId && legDoc.restaurantId !== restaurantId)) {
           return res.status(404).json({
             code: 'ISSUE_NOT_FOUND',
             error: 'Department issue record not found.',
@@ -2319,7 +2317,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         const sessDoc = (await auth.db.getDocument(
           `restaurants/${restaurantId}/issueSessions/${sessionId}`
         )) as IssueSession | null;
-        if (!sessDoc || sessDoc.restaurantId !== restaurantId) {
+        if (!sessDoc || (sessDoc.restaurantId && sessDoc.restaurantId !== restaurantId)) {
           return res.status(404).json({
             code: 'ISSUE_NOT_FOUND',
             error: 'Department issue session not found.',
@@ -2381,7 +2379,7 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         const itemDoc = (await auth.db.getDocument(
           `restaurants/${restaurantId}/items/${itemId}`
         )) as Item | null;
-        if (itemDoc && itemDoc.restaurantId === restaurantId) {
+        if (itemDoc && (!itemDoc.restaurantId || itemDoc.restaurantId === restaurantId)) {
           itemsById.set(itemId, itemDoc);
         }
       }
