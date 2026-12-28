@@ -121,9 +121,13 @@ export const BillCorrectionModal: React.FC<BillCorrectionModalProps> = ({
       Array.isArray(latestCorrection.correctedItems) &&
       latestCorrection.correctedItems.length > 0
     ) {
-      return latestCorrection.correctedItems;
+      return latestCorrection.correctedItems.filter(
+        (it): it is PurchaseItemRow => Boolean(it) && typeof it === 'object'
+      );
     }
-    return Array.isArray(bill.items) ? bill.items : [];
+    return Array.isArray(bill.items)
+      ? bill.items.filter((it): it is PurchaseItemRow => Boolean(it) && typeof it === 'object')
+      : [];
   }, [bill.items, latestCorrection]);
 
   const baselineSupplyType: GstSupplyType = useMemo(
@@ -477,6 +481,7 @@ export const BillCorrectionModal: React.FC<BillCorrectionModalProps> = ({
     rows.forEach((r, idx) => {
       const prevLine = prevDoc.lines[idx];
       const nextLine = nextDoc.lines[idx];
+      if (!prevLine || !nextLine) return;
       const qtyDelta = roundQuantity(r.correctedQty - r.previousQty);
       const rateDelta = roundCurrency(r.correctedRate - r.previousRate);
       const amountDelta = roundCurrency(nextLine.finalAmount - prevLine.finalAmount);
@@ -867,7 +872,7 @@ export const BillCorrectionModal: React.FC<BillCorrectionModalProps> = ({
           </span>
         </div>
 
-        <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto flex flex-col">
+        <form onSubmit={handleSubmit} className="flex-1 min-h-0 flex flex-col overflow-hidden">
           <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
             {errorMsg && (
               <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium flex items-start gap-2">
@@ -966,13 +971,16 @@ export const BillCorrectionModal: React.FC<BillCorrectionModalProps> = ({
 
                   <div className="pt-2 border-t border-stone-200 flex flex-wrap items-center justify-between gap-3">
                     <span className="text-xs font-bold text-stone-700">GST Tax Regime</span>
-                    <SupplyTypeSelector
-                      value={supplyType}
-                      onChange={(next) => {
-                        setErrorMsg(null);
-                        setSupplyType(next);
-                      }}
-                    />
+                    <div className="max-w-full overflow-x-auto">
+                      <SupplyTypeSelector
+                        idPrefix="edit-bill-supply-type"
+                        value={supplyType}
+                        onChange={(next) => {
+                          setErrorMsg(null);
+                          setSupplyType(next);
+                        }}
+                      />
+                    </div>
                   </div>
                 </section>
 
@@ -994,9 +1002,17 @@ export const BillCorrectionModal: React.FC<BillCorrectionModalProps> = ({
                     ))}
                   </datalist>
 
-                  {rows.map((row, idx) => {
+                  {rows.length === 0 ? (
+                    <div className="p-4 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-xs flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                      <span>
+                        This bill has no itemized line items available to edit. Close this dialog to view the original bill details.
+                      </span>
+                    </div>
+                  ) : rows.map((row, idx) => {
                     const prevLine = summary.prevDoc.lines[idx];
                     const nextLine = summary.nextDoc.lines[idx];
+                    if (!prevLine || !nextLine) return null;
                     const lineDiff = roundCurrency(nextLine.finalAmount - prevLine.finalAmount);
                     const qtyDelta = roundQuantity(row.correctedQty - row.previousQty);
                     const isStockItem = row.stockTreatment === 'ADD_TO_INVENTORY' && !row.isCustomItem;
@@ -1105,17 +1121,17 @@ export const BillCorrectionModal: React.FC<BillCorrectionModalProps> = ({
                         <ItemTaxDiscountControls
                           idPrefix={`edit-bill-row-${idx}`}
                           currencySymbol={currencySymbol}
-                          quantity={row.correctedQty}
-                          rate={row.correctedRate}
                           supplyType={supplyType}
-                          discountEnabled={row.discountEnabled}
-                          discountType={row.discountType}
-                          discountValue={row.discountValue}
-                          gstEnabled={row.gstEnabled}
-                          gstPercent={row.gstPercent}
-                          hsnSac={row.hsnSac}
+                          values={{
+                            discountEnabled: row.discountEnabled,
+                            discountType: row.discountType,
+                            discountValue: row.discountValue,
+                            gstEnabled: row.gstEnabled,
+                            gstPercent: row.gstPercent,
+                            hsnSac: row.hsnSac,
+                          }}
+                          computed={nextLine}
                           onChange={(patch) => updateRowTaxDiscount(idx, patch)}
-                          compact
                         />
                       </div>
                     );
@@ -1240,6 +1256,7 @@ export const BillCorrectionModal: React.FC<BillCorrectionModalProps> = ({
                     <PurchaseTotalsSummaryCard
                       currencySymbol={currencySymbol}
                       totals={summary.nextDoc.totals}
+                      editableRoundOff={true}
                       onRoundOffModeChange={(mode) => {
                         setErrorMsg(null);
                         setRoundOffMode(mode);
@@ -1525,8 +1542,9 @@ export const BillCorrectionModal: React.FC<BillCorrectionModalProps> = ({
               {step === 'EDIT' ? (
                 <button
                   type="button"
+                  disabled={rows.length === 0}
                   onClick={handleProceedToPreview}
-                  className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-[#0D2149] hover:bg-[#16336e] text-white text-xs font-bold shadow-xs"
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-[#0D2149] hover:bg-[#16336e] disabled:bg-stone-300 text-white text-xs font-bold shadow-xs"
                 >
                   <span>Preview Changes &amp; Confirm</span>
                   <ArrowRight className="w-3.5 h-3.5" />

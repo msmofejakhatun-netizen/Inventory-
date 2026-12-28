@@ -40,6 +40,7 @@ import {
 } from '../services/exportService';
 import { StatCard } from '../components/common/StatCard';
 import { Badge } from '../components/common/Badge';
+import { ErrorBoundary } from '../components/common/ErrorBoundary';
 import { Modal } from '../components/common/Modal';
 import {
   BillDatePreset,
@@ -1851,33 +1852,42 @@ export const BillRecordsView: React.FC = () => {
 
       {/* Authorized OWNER / MANAGER / STOQO SUPER ADMIN Complete Edit Bill Modal */}
       {activeRestaurantId && correctingBill && canApplyBillCorrection && (
-        <BillCorrectionModal
-          restaurantId={activeRestaurantId}
-          bill={correctingBill}
-          priorCorrections={correctionsByBillId.get(correctingBill.id) || []}
-          vendors={vendorsList}
-          purchases={allBills}
-          items={itemsListMaster}
-          timeZone={timeZone}
-          currencySymbol={currencySymbol}
-          actorRoleLabel={
-            activeRole === 'OWNER'
-              ? 'OWNER'
-              : activeRole === 'MANAGER'
-              ? 'MANAGER'
-              : 'SUPER_ADMIN'
-          }
-          onClose={() => setCorrectingBill(null)}
-          onSuccess={(record) => {
-            setCorrectingBill(null);
-            setViewingBillId(record.originalBillId);
-            setCorrectionSuccessMsg(
-              `Bill #${record.billNumber} updated (${record.id}). Net total change: ${
-                record.differenceAmount >= 0 ? '+' : ''
-              }${formatMoney(record.differenceAmount)}. Original bill snapshot & attachments preserved.`
-            );
-          }}
-        />
+        <ErrorBoundary
+          resetKey={correctingBill.id}
+          variant="modal"
+          fallbackTitle="Could not open Edit Bill"
+          fallbackDescription="An unexpected error occurred while loading this bill for editing. Your bill data has not been modified."
+          onDismiss={() => setCorrectingBill(null)}
+        >
+          <BillCorrectionModal
+            key={correctingBill.id}
+            restaurantId={activeRestaurantId}
+            bill={correctingBill}
+            priorCorrections={correctionsByBillId.get(correctingBill.id) || []}
+            vendors={vendorsList}
+            purchases={allBills}
+            items={itemsListMaster}
+            timeZone={timeZone}
+            currencySymbol={currencySymbol}
+            actorRoleLabel={
+              activeRole === 'OWNER'
+                ? 'OWNER'
+                : activeRole === 'MANAGER'
+                ? 'MANAGER'
+                : 'SUPER_ADMIN'
+            }
+            onClose={() => setCorrectingBill(null)}
+            onSuccess={(record) => {
+              setCorrectingBill(null);
+              setViewingBillId(record.originalBillId);
+              setCorrectionSuccessMsg(
+                `Bill #${record.billNumber} updated (${record.id}). Net total change: ${
+                  record.differenceAmount >= 0 ? '+' : ''
+                }${formatMoney(record.differenceAmount)}. Original bill snapshot & attachments preserved.`
+              );
+            }}
+          />
+        </ErrorBoundary>
       )}
 
       {/* Original Supplier Bill PDF / Photo Preview Modal */}

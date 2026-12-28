@@ -506,6 +506,7 @@
         "issueNumber": { "type": "string", "maxLength": 40 },
         "isLegacyIssue": { "type": "boolean" },
         "legacyIssueId": { "type": "string" },
+        "correctionType": { "type": "string", "enum": ["QUANTITY_OR_DETAILS", "PRICE_ONLY"] },
         "originalDepartmentId": { "type": "string" },
         "originalDepartmentName": { "type": "string" },
         "updatedDepartmentId": { "type": "string" },
@@ -527,7 +528,7 @@
         "correctionReason": { "type": "string", "maxLength": 400 },
         "editedByUid": { "type": "string" },
         "editedByName": { "type": "string" },
-        "editedByRole": { "type": "string", "enum": ["OWNER", "MANAGER", "STOREKEEPER", "DEPARTMENT_STAFF"] },
+        "editedByRole": { "type": "string", "enum": ["OWNER", "MANAGER", "STOREKEEPER", "DEPARTMENT_STAFF", "SUPER_ADMIN"] },
         "idempotencyKey": { "type": "string" },
         "createdAt": { "type": "string" }
       },

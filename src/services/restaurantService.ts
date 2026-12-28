@@ -1981,11 +1981,52 @@ export async function editDepartmentIssueTransaction(
         plan.updatedIssueDate !== String(liveSession.issueDate || '').trim();
 
       // =====================================================================
-      // PHASE 3: ATOMIC WRITES (Stock, Ledger, Issues, Session, Correction, Audit)
+      // PHASE 3: ATOMIC WRITES (Correction Record first, then Stock, Ledger,
+      // Issues, Session, and Audit — all committed atomically in 1 transaction)
       // =====================================================================
       lastStep = 'commit:transaction';
+      const safeActorName = input.actorName.trim().slice(0, 100);
+      const rawRoleUpper = String(input.actorRole || '').trim().toUpperCase();
+      const safeActorRole: UserRole =
+        rawRoleUpper === 'OWNER' ||
+        rawRoleUpper === 'MANAGER' ||
+        rawRoleUpper === 'STOREKEEPER' ||
+        rawRoleUpper === 'DEPARTMENT_STAFF'
+          ? rawRoleUpper
+          : 'MANAGER';
+      const rawEditCount = liveSession.editCount;
+      const nextEditCount =
+        typeof rawEditCount === 'number' && Number.isInteger(rawEditCount) && rawEditCount >= 0
+          ? rawEditCount + 1
+          : 1;
+      const safeOriginalIssueDate =
+        typeof liveSession.issueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(liveSession.issueDate.trim())
+          ? liveSession.issueDate.trim()
+          : getLocalDateKey(liveSession.createdAt, timezone);
+      const issueDateChanged = plan.updatedIssueDate !== safeOriginalIssueDate;
+
+      const stripUndefined = <T,>(val: T): T => {
+        if (Array.isArray(val)) return val.map((item) => stripUndefined(item)) as unknown as T;
+        if (val !== null && typeof val === 'object') {
+          const out: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+            if (v !== undefined) out[k] = stripUndefined(v);
+          }
+          return out as T;
+        }
+        return val;
+      };
+
+      // Pre-build deterministic stock transaction IDs & finalized adjustments so the
+      // immutable correction document is written BEFORE stock updates in the transaction.
       const stockTransactionIds: string[] = [];
       const finalizedStockAdjustments: import('../types').IssueCorrectionStockAdjustment[] = [];
+      const pendingStockTxns: Array<{
+        adj: import('../types').IssueCorrectionStockAdjustment;
+        itemRef: ReturnType<typeof getTenantDoc>;
+        txnRef: ReturnType<typeof getTenantDoc>;
+        stockTxn: StockTransaction;
+      }> = [];
 
       for (let idx = 0; idx < plan.stockAdjustments.length; idx += 1) {
         const adj = plan.stockAdjustments[idx];
@@ -1994,13 +2035,7 @@ export async function editDepartmentIssueTransaction(
           throw new IssueEditValidationError(`Inventory item reference missing for ${adj.itemName}.`);
         }
 
-        // Update ONLY currentStock & updatedAt (never alters WAC or lastPurchaseRate)
-        transaction.update(itemRef, {
-          currentStock: adj.newStock,
-          updatedAt: nowIso,
-        });
-
-        // Deterministic stock transaction ID prevents duplicate ledger entries
+        // Deterministic stock transaction ID prevents duplicate ledger entries on retries
         const txnId = `stxn_${correctionId}_${idx}`.slice(0, 120);
         const txnRef = getTenantDoc(restaurantId, 'stockTransactions', txnId);
         const movementLabel =
@@ -2024,43 +2059,73 @@ export async function editDepartmentIssueTransaction(
           staffUid: liveSession.receivedByUid || input.actorUid,
           staffName: liveSession.receivedByName,
           actorUid: input.actorUid,
-          actorName: input.actorName.trim(),
+          actorName: safeActorName,
           reason: `Issue #${liveSession.issueNumber} correction (${movementLabel}): ${plan.correctionReason}`,
           referenceId: correctionId,
           restaurantId,
           createdAt: nowIso,
         };
-        transaction.set(txnRef, stockTxn);
 
         stockTransactionIds.push(txnId);
         finalizedStockAdjustments.push({
           ...adj,
           stockTransactionId: txnId,
         });
+        pendingStockTxns.push({ adj, itemRef, txnRef, stockTxn });
       }
 
-      const safeActorName = input.actorName.trim().slice(0, 100);
-      const rawEditCount = liveSession.editCount;
-      const nextEditCount =
-        typeof rawEditCount === 'number' && Number.isInteger(rawEditCount) && rawEditCount >= 0
-          ? rawEditCount + 1
-          : 1;
-      const issueDateChanged =
-        plan.updatedIssueDate !== String(liveSession.issueDate || '').trim();
+      // 1. Write immutable correction record FIRST inside the atomic transaction
+      const correctionRecord: import('../types').IssueCorrectionRecord = stripUndefined({
+        id: correctionId,
+        restaurantId,
+        issueSessionId: liveSession.id,
+        issueNumber: String(liveSession.issueNumber || 'ISSUE').slice(0, 40),
+        isLegacyIssue: isLegacy,
+        ...(resolvedLegacyId ? { legacyIssueId: resolvedLegacyId } : {}),
+        correctionType: 'QUANTITY_OR_DETAILS',
+        originalDepartmentId: liveSession.departmentId || '',
+        originalDepartmentName: liveSession.departmentName || '',
+        updatedDepartmentId: plan.updatedDepartmentId,
+        updatedDepartmentName: plan.updatedDepartmentName,
+        originalIssueDate: safeOriginalIssueDate,
+        updatedIssueDate: plan.updatedIssueDate,
+        originalNotes: liveSession.notes || '',
+        updatedNotes: plan.updatedNotes,
+        originalItems: liveSession.items,
+        updatedItems: plan.updatedItems,
+        originalTotalValue: plan.originalTotalValue,
+        updatedTotalValue: plan.updatedTotalValue,
+        itemDeltas: plan.itemDeltas,
+        stockAdjustments: finalizedStockAdjustments,
+        stockAdjusted: finalizedStockAdjustments.length > 0,
+        stockTransactionIds,
+        hadHistoricalOrSignedWarning: combinedWarnings.length > 0,
+        warningReasons: combinedWarnings,
+        correctionReason: plan.correctionReason,
+        editedByUid: input.actorUid,
+        editedByName: safeActorName,
+        editedByRole: safeActorRole,
+        idempotencyKey: input.idempotencyKey.trim(),
+        createdAt: nowIso,
+      });
+      lastStep = `write:issueCorrections/${correctionId}`;
+      transaction.set(correctionRef, correctionRecord);
+      savedCorrection = correctionRecord;
 
-      const stripUndefined = <T,>(val: T): T => {
-        if (Array.isArray(val)) return val.map((item) => stripUndefined(item)) as unknown as T;
-        if (val !== null && typeof val === 'object') {
-          const out: Record<string, unknown> = {};
-          for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-            if (v !== undefined) out[k] = stripUndefined(v);
-          }
-          return out as T;
-        }
-        return val;
-      };
+      // 2. Apply inventory stock deltas and immutable stock transaction ledger entries
+      lastStep = 'write:items+stockTransactions';
+      for (const entry of pendingStockTxns) {
+        // Update ONLY currentStock & updatedAt (never alters WAC or lastPurchaseRate)
+        transaction.update(entry.itemRef, {
+          currentStock: entry.adj.newStock,
+          updatedAt: nowIso,
+        });
+        transaction.set(entry.txnRef, stripUndefined(entry.stockTxn));
+      }
 
+      // 3. Update legacy issue or modern issueSession (+ linked item-level issues)
       if (isLegacy && legacyIssueRef) {
+        lastStep = `write:issues/${resolvedLegacyId}`;
         const updatedLine = plan.updatedItems[0];
         const legacyUpdatePayload: Record<string, unknown> = {
           departmentId: plan.updatedDepartmentId,
@@ -2089,11 +2154,12 @@ export async function editDepartmentIssueTransaction(
           issueDateChanged &&
           (!legacyIssueDoc?.originalIssueDate || !legacyIssueDoc.originalIssueDate.trim())
         ) {
-          legacyUpdatePayload.originalIssueDate = liveSession.issueDate;
+          legacyUpdatePayload.originalIssueDate = safeOriginalIssueDate;
         }
         transaction.update(legacyIssueRef, stripUndefined(legacyUpdatePayload));
       } else if (sessionRef) {
         // Update linked item-level `issues` docs so reports & analytics stay 100% consistent
+        lastStep = 'write:linkedIssues';
         for (let idx = 0; idx < plan.updatedItems.length; idx += 1) {
           const updatedLine = plan.updatedItems[idx];
           const delta = plan.itemDeltas[idx];
@@ -2129,12 +2195,13 @@ export async function editDepartmentIssueTransaction(
               issueDateChanged &&
               (!linked.data.originalIssueDate || !linked.data.originalIssueDate.trim())
             ) {
-              linkedUpdatePayload.originalIssueDate = liveSession.issueDate;
+              linkedUpdatePayload.originalIssueDate = safeOriginalIssueDate;
             }
             transaction.update(linked.ref, stripUndefined(linkedUpdatePayload));
           }
         }
 
+        lastStep = `write:issueSessions/${input.sessionId}`;
         const sessionUpdatePayload: Record<string, unknown> = {
           departmentId: plan.updatedDepartmentId,
           departmentName: plan.updatedDepartmentName,
@@ -2159,7 +2226,7 @@ export async function editDepartmentIssueTransaction(
         // Capture immutable original baseline on the very first edit (or if existing value is null/non-object)
         if (!liveSession.originalSnapshot || typeof liveSession.originalSnapshot !== 'object') {
           sessionUpdatePayload.originalSnapshot = stripUndefined({
-            issueDate: liveSession.issueDate,
+            issueDate: safeOriginalIssueDate,
             departmentId: liveSession.departmentId,
             departmentName: liveSession.departmentName,
             notes: liveSession.notes || '',
@@ -2172,42 +2239,7 @@ export async function editDepartmentIssueTransaction(
         transaction.update(sessionRef, stripUndefined(sessionUpdatePayload));
       }
 
-      const correctionRecord: import('../types').IssueCorrectionRecord = stripUndefined({
-        id: correctionId,
-        restaurantId,
-        issueSessionId: liveSession.id,
-        issueNumber: String(liveSession.issueNumber || 'ISSUE').slice(0, 40),
-        isLegacyIssue: isLegacy,
-        ...(resolvedLegacyId ? { legacyIssueId: resolvedLegacyId } : {}),
-        correctionType: 'QUANTITY_OR_DETAILS',
-        originalDepartmentId: liveSession.departmentId,
-        originalDepartmentName: liveSession.departmentName,
-        updatedDepartmentId: plan.updatedDepartmentId,
-        updatedDepartmentName: plan.updatedDepartmentName,
-        originalIssueDate: liveSession.issueDate,
-        updatedIssueDate: plan.updatedIssueDate,
-        originalNotes: liveSession.notes || '',
-        updatedNotes: plan.updatedNotes,
-        originalItems: liveSession.items,
-        updatedItems: plan.updatedItems,
-        originalTotalValue: plan.originalTotalValue,
-        updatedTotalValue: plan.updatedTotalValue,
-        itemDeltas: plan.itemDeltas,
-        stockAdjustments: finalizedStockAdjustments,
-        stockAdjusted: finalizedStockAdjustments.length > 0,
-        stockTransactionIds,
-        hadHistoricalOrSignedWarning: combinedWarnings.length > 0,
-        warningReasons: combinedWarnings,
-        correctionReason: plan.correctionReason,
-        editedByUid: input.actorUid,
-        editedByName: safeActorName,
-        editedByRole: input.actorRole,
-        idempotencyKey: input.idempotencyKey.trim(),
-        createdAt: nowIso,
-      });
-      transaction.set(correctionRef, correctionRecord);
-      savedCorrection = correctionRecord;
-
+      // 4. Write immutable audit log entry
       const stockSummary =
         finalizedStockAdjustments.length > 0
           ? finalizedStockAdjustments
@@ -2223,14 +2255,15 @@ export async function editDepartmentIssueTransaction(
         id: auditRef.id,
         actorUid: input.actorUid,
         actorName: safeActorName,
-        actorRole: input.actorRole,
+        actorRole: safeActorRole,
         action: 'DEPARTMENT_ISSUE_EDITED',
         entity: 'IssueCorrection',
         entityId: correctionId,
-        details: `Edited Issue #${liveSession.issueNumber} (${liveSession.departmentName} -> ${plan.updatedDepartmentName}, Date: ${liveSession.issueDate} -> ${plan.updatedIssueDate}). Stock adjustments: ${stockSummary}. Reason: ${plan.correctionReason}`,
+        details: `Edited Issue #${liveSession.issueNumber} (${liveSession.departmentName} -> ${plan.updatedDepartmentName}, Date: ${safeOriginalIssueDate} -> ${plan.updatedIssueDate}). Stock adjustments: ${stockSummary}. Reason: ${plan.correctionReason}`,
         restaurantId,
         createdAt: nowIso,
       };
+      lastStep = `write:auditLogs/${auditRef.id}`;
       transaction.set(auditRef, audit);
     });
 
@@ -2253,6 +2286,36 @@ export async function editDepartmentIssueTransaction(
       errCode === 'permission-denied' ||
       rawMsg.includes('Missing or insufficient permissions')
     ) {
+      // Read-only diagnostics to give the authorized user an exact reason without weakening rules
+      let diagnosticReason = '';
+      try {
+        const [restSnap, memberSnap] = await Promise.all([
+          getDoc(doc(db, 'restaurants', restaurantId)).catch(() => null),
+          getDoc(doc(db, 'restaurants', restaurantId, 'users', activeAuthUid)).catch(() => null),
+        ]);
+        const restData = restSnap?.exists() ? restSnap.data() : null;
+        const memberData = memberSnap?.exists() ? memberSnap.data() : null;
+        const isOwnerUid = restData?.ownerUid === activeAuthUid;
+        if (!restSnap?.exists()) {
+          diagnosticReason = 'The selected restaurant record was not found.';
+        } else if (restData?.isDeleted === true || restData?.accountStatus === 'DELETED') {
+          diagnosticReason = 'This restaurant account is currently deactivated.';
+        } else if (!isOwnerUid && !memberSnap?.exists()) {
+          diagnosticReason =
+            'Your staff membership record for this restaurant is missing. Please sign out and sign back in or ask the Owner to re-sync your access.';
+        } else if (
+          memberData &&
+          (memberData.isActive === false ||
+            ['SUSPENDED', 'DELETED', 'REVOKED'].includes(
+              String(memberData.accountStatus || memberData.status || '').toUpperCase()
+            ))
+        ) {
+          diagnosticReason = 'Your user account is currently suspended or inactive for this restaurant.';
+        }
+      } catch {
+        // Keep default message if diagnostic read fails
+      }
+
       console.error('editDepartmentIssueTransaction permission denied:', {
         step: lastStep,
         restaurantId,
@@ -2269,10 +2332,13 @@ export async function editDepartmentIssueTransaction(
         issueDateChanged: diagIssueDateChanged,
         hasStockAdjustment: diagHasStockAdjustment,
         isSigned: diagIsSigned,
+        diagnosticReason: diagnosticReason || null,
         error: rawMsg,
       });
       throw new Error(
-        'Missing or insufficient permissions to save this issue correction. Please confirm you are signed in as an active Restaurant Owner or Manager for this restaurant with an active subscription, then retry.'
+        diagnosticReason
+          ? `Missing or insufficient permissions to save this issue correction. ${diagnosticReason}`
+          : 'Missing or insufficient permissions to save this issue correction. Please confirm you are signed in as an active Restaurant Owner or Manager for this restaurant with an active subscription, then retry.'
       );
     }
     handleFirestoreError(

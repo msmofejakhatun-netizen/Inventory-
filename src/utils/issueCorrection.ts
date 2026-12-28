@@ -136,18 +136,21 @@ function getSafeItemCurrentRate(
  */
 export function canUserEditDepartmentIssue(ctx: IssueEditPermissionContext): boolean {
   if (!ctx.role) return false;
-  if (ctx.role === 'OWNER') return true;
+  const normalizedRole = String(ctx.role).trim().toUpperCase();
+  if (normalizedRole === 'OWNER' || normalizedRole === 'MANAGER' || normalizedRole === 'SUPER_ADMIN') {
+    return true;
+  }
   return ctx.hasIssueStockPermission === true;
 }
 
 /**
  * RBAC check for changing the Issue Date on an existing Department Issued record.
- * Restricted strictly to OWNER and authorized MANAGER roles.
+ * Restricted strictly to OWNER, MANAGER, and SUPER_ADMIN roles.
  */
 export function canUserEditDepartmentIssueDate(ctx: IssueEditPermissionContext): boolean {
   if (!ctx.role) return false;
-  if (ctx.role === 'OWNER') return true;
-  return ctx.role === 'MANAGER' && ctx.hasIssueStockPermission === true;
+  const normalizedRole = String(ctx.role).trim().toUpperCase();
+  return normalizedRole === 'OWNER' || normalizedRole === 'MANAGER' || normalizedRole === 'SUPER_ADMIN';
 }
 
 /**
@@ -156,7 +159,9 @@ export function canUserEditDepartmentIssueDate(ctx: IssueEditPermissionContext):
 export function canUserReviewHistoricalIssueEdit(
   role: UserRole | null | undefined
 ): boolean {
-  return role === 'OWNER' || role === 'MANAGER';
+  if (!role) return false;
+  const normalizedRole = String(role).trim().toUpperCase();
+  return normalizedRole === 'OWNER' || normalizedRole === 'MANAGER' || normalizedRole === 'SUPER_ADMIN';
 }
 
 /**

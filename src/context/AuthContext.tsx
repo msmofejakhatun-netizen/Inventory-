@@ -800,7 +800,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try {
           const authSnap = await getDocs(qRef);
           if (!authSnap.empty) {
-            const authData = authSnap.docs[0].data() as StaffAuthorization;
+            const authDoc = authSnap.docs[0];
+            const authData = authDoc.data() as StaffAuthorization;
             if (authData.status === 'SUSPENDED' || authData.accountStatus === 'SUSPENDED') {
               return {
                 allowed: false,
@@ -814,6 +815,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             const perms = resolveEffectivePermissions(role, authData.permissions);
             const deptId = authData.departmentId || null;
             const deptName = authData.departmentName || null;
+
+            // Self-heal missing membership doc strictly matching the active authorization record
+            // so Firestore security rules recognize this authorized member on transactional writes.
+            try {
+              const linkPayload: Record<string, unknown> = {
+                uid,
+                restaurantId: restaurant.id,
+                authorizationId: authDoc.id,
+                role: String(authData.role || role).trim().toUpperCase(),
+                status: 'ACTIVE',
+                accountStatus: 'ACTIVE',
+                name: authData.fullName || currentUser?.displayName || currentUser?.email || 'Team Member',
+                lastLoginAt: new Date().toISOString(),
+                createdAt: authData.authorizedAt || new Date().toISOString(),
+              };
+              if (authData.email) linkPayload.email = authData.email;
+              if (authData.phone) linkPayload.phone = authData.phone;
+              if (authData.permissions && typeof authData.permissions === 'object') {
+                linkPayload.permissions = authData.permissions;
+              }
+              if (authData.departmentId) {
+                linkPayload.departmentId = authData.departmentId;
+              }
+              if (authData.departmentName) {
+                linkPayload.departmentName = authData.departmentName;
+              }
+              await setDoc(userMemberRef, linkPayload);
+            } catch {
+              // Non-fatal: role still resolved from authorization fallback; rules enforce real ownership
+            }
 
             setActiveRole(role);
             setActiveDepartmentId(deptId);
