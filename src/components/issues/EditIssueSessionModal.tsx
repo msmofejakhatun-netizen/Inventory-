@@ -442,7 +442,7 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
                     setDepartmentId(e.target.value);
                     setErrorMsg(null);
                   }}
-                  className="w-full px-3 py-2 rounded-lg border border-stone-200 bg-white text-stone-900 font-semibold focus:outline-none focus:border-[#0D2149]"
+                  className="w-full min-h-[42px] px-3 py-2 rounded-lg border border-stone-200 bg-white text-stone-900 font-semibold text-sm sm:text-xs focus:outline-none focus:border-[#0D2149]"
                 >
                   {departments.map((dept) => (
                     <option key={dept.id} value={dept.id}>
@@ -753,7 +753,7 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
                 type="button"
                 onClick={onClose}
                 disabled={validatingServer}
-                className="px-4 py-2 rounded-lg border border-stone-200 text-stone-700 hover:bg-stone-50 font-bold"
+                className="min-h-[42px] px-4 py-2 rounded-lg border border-stone-200 text-stone-700 hover:bg-stone-50 font-bold"
               >
                 Cancel
               </button>
@@ -763,7 +763,7 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
                 type="button"
                 onClick={handleProceedToConfirm}
                 disabled={!livePlan.valid || validatingServer}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#FF5A1F] hover:bg-[#e24c16] disabled:bg-stone-300 disabled:cursor-not-allowed text-white font-bold transition-colors"
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#FF5A1F] hover:bg-[#e24c16] disabled:bg-stone-300 disabled:cursor-not-allowed text-white font-bold transition-colors"
               >
                 {validatingServer ? (
                   <>
@@ -903,7 +903,7 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
                   setErrorMsg(null);
                 }}
                 disabled={saving}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-stone-200 text-stone-700 hover:bg-stone-50 font-bold"
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg border border-stone-200 text-stone-700 hover:bg-stone-50 font-bold"
               >
                 <ArrowLeft className="w-4 h-4" />
                 <span>Back to Edit</span>
@@ -914,7 +914,7 @@ export const EditIssueSessionModal: React.FC<EditIssueSessionModalProps> = ({
                 type="button"
                 onClick={handleApplyCorrection}
                 disabled={!confirmChecked || saving}
-                className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-[#0D2149] hover:bg-[#153168] disabled:bg-stone-300 disabled:cursor-not-allowed text-white font-bold transition-colors"
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-lg bg-[#0D2149] hover:bg-[#153168] disabled:bg-stone-300 disabled:cursor-not-allowed text-white font-bold transition-colors"
               >
                 {saving ? (
                   <>

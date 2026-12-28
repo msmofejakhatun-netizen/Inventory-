@@ -107,6 +107,7 @@ import {
   normalizeMembershipStatus,
   VALID_USER_ROLES,
 } from '../utils/rbac';
+import { evaluateSubscriptionEntitlement } from '../utils/subscriptionEntitlement';
 import {
   buildBarcodeRegistryKey,
   computeConvertedStockQuantity,
@@ -2289,28 +2290,45 @@ export async function editDepartmentIssueTransaction(
       // Read-only diagnostics to give the authorized user an exact reason without weakening rules
       let diagnosticReason = '';
       try {
-        const [restSnap, memberSnap] = await Promise.all([
+        const [restSnap, memberSnap, subSnap] = await Promise.all([
           getDoc(doc(db, 'restaurants', restaurantId)).catch(() => null),
           getDoc(doc(db, 'restaurants', restaurantId, 'users', activeAuthUid)).catch(() => null),
+          getDoc(doc(db, 'restaurants', restaurantId, 'subscriptions', 'current')).catch(() => null),
         ]);
         const restData = restSnap?.exists() ? restSnap.data() : null;
         const memberData = memberSnap?.exists() ? memberSnap.data() : null;
+        const subData = subSnap?.exists() ? subSnap.data() : null;
         const isOwnerUid = restData?.ownerUid === activeAuthUid;
+        const memberRole = String(memberData?.role || '').trim().toUpperCase();
+        const entitlement = restData
+          ? evaluateSubscriptionEntitlement(restData as any, subData as any, Date.now())
+          : null;
         if (!restSnap?.exists()) {
           diagnosticReason = 'The selected restaurant record was not found.';
-        } else if (restData?.isDeleted === true || restData?.accountStatus === 'DELETED') {
+        } else if (
+          restData?.isDeleted === true ||
+          String(restData?.accountStatus || '').trim().toUpperCase() === 'DELETED'
+        ) {
           diagnosticReason = 'This restaurant account is currently deactivated.';
         } else if (!isOwnerUid && !memberSnap?.exists()) {
           diagnosticReason =
             'Your staff membership record for this restaurant is missing. Please sign out and sign back in or ask the Owner to re-sync your access.';
         } else if (
           memberData &&
-          (memberData.isActive === false ||
-            ['SUSPENDED', 'DELETED', 'REVOKED'].includes(
-              String(memberData.accountStatus || memberData.status || '').toUpperCase()
-            ))
+          (memberData.isActive === false || !isMembershipActiveForAccess(memberData))
         ) {
           diagnosticReason = 'Your user account is currently suspended or inactive for this restaurant.';
+        } else if (entitlement && !entitlement.isEntitled) {
+          diagnosticReason =
+            'Your restaurant subscription or free trial has expired. Please renew your plan to save issue corrections.';
+        } else if (
+          !isOwnerUid &&
+          memberRole !== 'OWNER' &&
+          memberRole !== 'MANAGER' &&
+          (diagIssueDateChanged || diagIsSigned)
+        ) {
+          diagnosticReason =
+            'Only an authorized Restaurant Owner or Manager can change the issue date or edit a signed issue record.';
         }
       } catch {
         // Keep default message if diagnostic read fails

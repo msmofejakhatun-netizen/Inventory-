@@ -40,7 +40,7 @@ import {
   computeIssueEditPlan,
   type IssueEditLineInput,
 } from '../src/utils/issueCorrection.js';
-import { hasEffectivePermission } from '../src/utils/rbac.js';
+import { hasEffectivePermission, isMembershipActiveForAccess } from '../src/utils/rbac.js';
 import {
   expandCompactInvoicePayload,
   findDuplicatePurchaseBill,
@@ -389,13 +389,13 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
     const member = await db.getDocument(`restaurants/${restaurantId}/users/${user.uid}`);
     const isActiveMember =
       Boolean(member) &&
-      String(member?.status || 'ACTIVE').toUpperCase() === 'ACTIVE' &&
+      isMembershipActiveForAccess(member as any) &&
       member?.isActive !== false &&
       (!member?.restaurantId || member.restaurantId === restaurantId);
 
     const isRootOwner = restaurant.ownerUid === user.uid;
     const rawRole = isActiveMember
-      ? String(member?.role || '').toUpperCase()
+      ? String(member?.role || '').trim().toUpperCase()
       : isRootOwner
       ? 'OWNER'
       : null;
