@@ -391,6 +391,12 @@ export function hasEffectivePermission(
   return resolved[permission] === true;
 }
 
+export function normalizeUserRole(rawRole?: string | null): UserRole | null {
+  if (typeof rawRole !== 'string') return null;
+  const normalized = rawRole.trim().toUpperCase() as UserRole;
+  return VALID_USER_ROLES.has(normalized) ? normalized : null;
+}
+
 export type CanonicalMembershipStatus = 'ACTIVE' | 'INVITED' | 'SUSPENDED';
 
 export function normalizeMembershipStatus(
@@ -398,11 +404,11 @@ export function normalizeMembershipStatus(
   accountStatus?: string | null
 ): CanonicalMembershipStatus {
   const acct = String(accountStatus || '').trim().toUpperCase();
-  if (acct === 'SUSPENDED' || acct === 'INACTIVE' || acct === 'REVOKED') {
+  if (acct === 'SUSPENDED' || acct === 'INACTIVE' || acct === 'DELETED' || acct === 'REVOKED') {
     return 'SUSPENDED';
   }
   const s = String(status || '').trim().toUpperCase();
-  if (s === 'INACTIVE' || s === 'SUSPENDED' || s === 'REVOKED') {
+  if (s === 'INACTIVE' || s === 'SUSPENDED' || s === 'DELETED' || s === 'REVOKED') {
     return 'SUSPENDED';
   }
   if (s === 'INVITED' || s === 'PENDING' || s === 'PENDING_ACTIVATION') {
@@ -414,8 +420,10 @@ export function normalizeMembershipStatus(
 export function isMembershipActiveForAccess(record?: {
   status?: string | null;
   accountStatus?: string | null;
+  isActive?: boolean | null;
 } | null): boolean {
   if (!record) return false;
+  if (record.isActive === false) return false;
   return normalizeMembershipStatus(record.status, record.accountStatus) === 'ACTIVE';
 }
 

@@ -387,11 +387,12 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
       String(restaurant.accountStatus || '').toUpperCase() === 'DELETED';
 
     const member = await db.getDocument(`restaurants/${restaurantId}/users/${user.uid}`);
+    const memberRestId = String(member?.restaurantId || '').trim();
     const isActiveMember =
       Boolean(member) &&
       isMembershipActiveForAccess(member as any) &&
       member?.isActive !== false &&
-      (!member?.restaurantId || member.restaurantId === restaurantId);
+      (!memberRestId || memberRestId === restaurantId);
 
     const isRootOwner = restaurant.ownerUid === user.uid;
     const rawRole = isActiveMember
@@ -2384,33 +2385,52 @@ export function createProcurementCore(deps: ProcurementCoreDependencies = {}) {
         }
       }
 
-      // Check for subsequent stock transactions created after the original issue timestamp
+      // Only scan subsequent stock transactions when item IDs or quantities are actually changing
+      // (date-only / department-only / notes-only corrections never modify live stock balances).
+      const origItemsForDiff = Array.isArray(liveSession.items) ? liveSession.items : [];
+      const hasLineQtyOrItemChange =
+        parsedEditedLines.length !== origItemsForDiff.length ||
+        parsedEditedLines.some((line, idx) => {
+          const orig = origItemsForDiff[idx];
+          if (!orig) return true;
+          return (
+            String(line.itemId || '').trim() !== String(orig.itemId || '').trim() ||
+            Math.abs((Number(line.quantity) || 0) - (Number(orig.quantity) || 0)) > 0.0001
+          );
+        });
+
       const subsequentTxnsByItemId = new Map<string, { count: number; lastAt?: string }>();
-      try {
-        const allTxns = await auth.db.listCollection(`restaurants/${restaurantId}/stockTransactions`);
-        const origCreatedAt = String(liveSession.createdAt || '');
-        for (const entry of allTxns) {
-          const txn = entry.data as StockTransaction;
-          if (!txn?.itemId || !allItemIds.has(txn.itemId)) continue;
-          if (txn.referenceId && txn.referenceId === liveSession.id) continue;
-          const txnCreatedAt = String(txn.createdAt || '');
-          if (origCreatedAt && txnCreatedAt > origCreatedAt) {
-            const existing = subsequentTxnsByItemId.get(txn.itemId);
-            if (existing) {
-              existing.count += 1;
-              if (!existing.lastAt || txnCreatedAt > existing.lastAt) {
-                existing.lastAt = txnCreatedAt;
+      if (hasLineQtyOrItemChange) {
+        try {
+          const allTxns = await auth.db.listCollection(`restaurants/${restaurantId}/stockTransactions`);
+          const origCreatedAt = String(liveSession.createdAt || '');
+          for (const entry of allTxns) {
+            const txn = entry.data as StockTransaction;
+            if (!txn?.itemId || !allItemIds.has(txn.itemId)) continue;
+            if (txn.referenceId && txn.referenceId === liveSession.id) continue;
+            const txnCreatedAt = String(txn.createdAt || '');
+            if (origCreatedAt && txnCreatedAt > origCreatedAt) {
+              const existing = subsequentTxnsByItemId.get(txn.itemId);
+              if (existing) {
+                existing.count += 1;
+                if (!existing.lastAt || txnCreatedAt > existing.lastAt) {
+                  existing.lastAt = txnCreatedAt;
+                }
+              } else {
+                subsequentTxnsByItemId.set(txn.itemId, {
+                  count: 1,
+                  lastAt: txnCreatedAt,
+                });
               }
-            } else {
-              subsequentTxnsByItemId.set(txn.itemId, {
-                count: 1,
-                lastAt: txnCreatedAt,
-              });
             }
           }
+        } catch (txnListErr) {
+          const rawErr = txnListErr instanceof Error ? txnListErr.message : String(txnListErr);
+          const compactErr = rawErr.replace(/\s+/g, ' ').slice(0, 320);
+          console.warn(
+            `[validate-issue-edit] stockTransactions check skipped for ${restaurantId}: ${compactErr}`
+          );
         }
-      } catch (txnListErr) {
-        console.warn('Could not inspect subsequent stockTransactions:', txnListErr);
       }
 
       // Determine server authoritative local today date key in restaurant timezone

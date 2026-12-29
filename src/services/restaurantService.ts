@@ -105,6 +105,7 @@ import {
   canReplaceExistingBarcode,
   isMembershipActiveForAccess,
   normalizeMembershipStatus,
+  normalizeUserRole,
   VALID_USER_ROLES,
 } from '../utils/rbac';
 import { evaluateSubscriptionEntitlement } from '../utils/subscriptionEntitlement';
@@ -1172,16 +1173,28 @@ export async function executeMultiItemIssueSessionTransaction(
   if (!restaurantId || !restaurantId.trim()) {
     throw new Error('Active restaurant context is required.');
   }
-  if (!input.issuedByUid || !input.issuedByUid.trim()) {
+  const activeAuthUser = auth.currentUser;
+  const requestedActorUid = String(input.issuedByUid || '').trim();
+  if (!requestedActorUid) {
     throw new Error('Authenticated user identity is required to issue stock.');
   }
-  if (!input.departmentId || !input.departmentName?.trim()) {
+  if (activeAuthUser && activeAuthUser.uid && activeAuthUser.uid !== requestedActorUid) {
+    throw new Error('Your signed-in account does not match the active session. Please refresh the page and retry.');
+  }
+  const safeActorUid = activeAuthUser?.uid || requestedActorUid;
+  const safeDeptName = String(input.departmentName ?? '').trim().slice(0, 120);
+  if (!input.departmentId || !safeDeptName) {
     throw new Error('Please select a kitchen department.');
   }
-  const receivedByName = String(input.receivedByName ?? '').trim();
-  if (!receivedByName || receivedByName.length > 100) {
+  const receivedByName = String(input.receivedByName ?? '').trim().slice(0, 100);
+  if (!receivedByName) {
     throw new Error('Please enter the Chef / Staff name receiving the stock.');
   }
+  const safeIssuedByName =
+    String(input.issuedByName ?? '').trim().slice(0, 100) ||
+    activeAuthUser?.displayName?.trim().slice(0, 100) ||
+    'Authorized User';
+  const normalizedIssuedByRole = normalizeUserRole(input.issuedByRole);
   if (!Array.isArray(input.items) || input.items.length === 0) {
     throw new Error('Please add at least one item to this issue session.');
   }
@@ -1210,7 +1223,7 @@ export async function executeMultiItemIssueSessionTransaction(
   let initialManagerSignature: import('../types').IssueSignature = { status: 'PENDING' };
   const rawMgrSig = (input.managerSignatureDataUrl || '').trim();
   if (rawMgrSig) {
-    if (input.issuedByRole !== 'OWNER' && input.issuedByRole !== 'MANAGER') {
+    if (normalizedIssuedByRole !== 'OWNER' && normalizedIssuedByRole !== 'MANAGER') {
       throw new Error('Only an authorized Owner or Manager can attach a Manager Signature.');
     }
     if (!rawMgrSig.startsWith('data:image/png;base64,') || rawMgrSig.length > 130_000) {
@@ -1218,9 +1231,9 @@ export async function executeMultiItemIssueSessionTransaction(
     }
     initialManagerSignature = {
       status: 'SIGNED',
-      signerUid: input.issuedByUid,
-      signerName: input.issuedByName,
-      signerRole: input.issuedByRole,
+      signerUid: safeActorUid,
+      signerName: safeIssuedByName,
+      signerRole: normalizedIssuedByRole,
       signedAt: new Date().toISOString(),
       signatureDataUrl: rawMgrSig,
     };
@@ -1266,13 +1279,33 @@ export async function executeMultiItemIssueSessionTransaction(
   let finalTotalValue = 0;
   let finalTotalItems = input.items.length;
   let finalCreatedAt = now;
+  let lastStep = 'init';
+  let preparedWritePhase = 'none';
+  let usedScanLines = false;
+  let lastPreparedNextSeq: number | null = null;
+  let lastPreparedFirstLine: Record<string, unknown> | null = null;
 
-  try {
+  const ensureAuthToken = async (forceRefresh: boolean) => {
+    try {
+      if (auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
+        await auth.currentUser.getIdToken(forceRefresh);
+      }
+    } catch {
+      // Proceed with existing token if refresh fails transiently (e.g. offline)
+    }
+  };
+
+  const executeIssueTxn = async () => {
+    lastStep = 'init';
+    preparedWritePhase = 'none';
+    usedScanLines = false;
+
     await runTransaction(db, async (transaction) => {
       // Phase 1: All Firestore reads BEFORE any write
       // Idempotency guard: if this exact draftSessionId was already confirmed in a prior attempt,
       // return the already-confirmed session cleanly WITHOUT deducting stock a second time.
       if (safeDraftSessionId) {
+        lastStep = `read:issueSessions/${safeDraftSessionId}`;
         const existingSessionSnap = await transaction.get(sessionRef);
         if (existingSessionSnap.exists()) {
           const existing = existingSessionSnap.data() as import('../types').IssueSession;
@@ -1286,14 +1319,18 @@ export async function executeMultiItemIssueSessionTransaction(
         }
       }
 
+      lastStep = 'read:issueCounters/default';
       const counterSnap = await transaction.get(counterRef);
+      lastStep = `read:items(${input.items.length})`;
       const itemRefs = input.items.map((line) => getTenantDoc(restaurantId, 'items', line.itemId));
       const itemSnaps = await Promise.all(itemRefs.map((ref) => transaction.get(ref)));
 
       // Phase 2: Validate every item against live inventory
-      const nextSequence = counterSnap.exists()
-        ? Math.max(1, Math.floor(Number(counterSnap.data()?.lastNumber || 0)) + 1)
-        : 1;
+      const rawLastNumber = counterSnap.exists() ? Number(counterSnap.data()?.lastNumber ?? 0) : 0;
+      const safeLastNumber =
+        Number.isFinite(rawLastNumber) && rawLastNumber >= 0 ? Math.floor(rawLastNumber) : 0;
+      const nextSequence = Math.max(1, safeLastNumber + 1);
+      lastPreparedNextSeq = nextSequence;
       const issueNumber = `ISS-${String(nextSequence).padStart(3, '0')}`;
       finalIssueNumber = issueNumber;
 
@@ -1347,10 +1384,22 @@ export async function executeMultiItemIssueSessionTransaction(
 
         // Value every issued line using the item's live Current Rate from Current Stock
         // without modifying averageStockRate, lastPurchaseRate, or currentItemRate
-        const rate = getCurrentItemValuationRate(liveItem);
+        const rawRate = getCurrentItemValuationRate(liveItem);
+        const rate = Number.isFinite(rawRate) && rawRate >= 0 ? rawRate : 0;
         const value = Number((qty * rate).toFixed(2));
-        const newStock = Number((previousStock - qty).toFixed(2));
-        sessionTotalValue = Number((sessionTotalValue + value).toFixed(2));
+        const rawNewStock = Number((previousStock - qty).toFixed(2));
+        const newStock = Number.isFinite(rawNewStock) ? Math.max(0, rawNewStock === 0 ? 0 : rawNewStock) : 0;
+        sessionTotalValue = Number((sessionTotalValue + (Number.isFinite(value) && value >= 0 ? value : 0)).toFixed(2));
+        if (!lastPreparedFirstLine) {
+          lastPreparedFirstLine = {
+            itemId: liveItem.id,
+            prevStk: previousStock,
+            qtyVal: qty,
+            newStk: newStock,
+            rateVal: rate,
+            val: value,
+          };
+        }
 
         const resolvedConv =
           Number(line.conversionFactor) > 0 ? Number(line.conversionFactor) : 1;
@@ -1386,6 +1435,7 @@ export async function executeMultiItemIssueSessionTransaction(
       finalTotalValue = sessionTotalValue;
 
       // Phase 3: Atomic writes (if any fail, Firestore rolls back everything)
+      preparedWritePhase = 'issueCounters/default';
       transaction.set(
         counterRef,
         {
@@ -1400,12 +1450,14 @@ export async function executeMultiItemIssueSessionTransaction(
 
       for (const entry of preparedLines) {
         // Deduct stock ONLY (never touch WAC, lastPurchaseRate, currentItemRate, or UOM)
+        preparedWritePhase = `items/${entry.liveItem.id}`;
         transaction.update(entry.itemRef, {
           currentStock: entry.newStock,
           updatedAt: now,
         });
 
         // Write linked item-level Issue record so existing dashboard/consumption/reports remain 100% intact
+        preparedWritePhase = `issues/${entry.issueRef.id}`;
         const issueDoc: Issue = {
           id: entry.issueRef.id,
           sessionId,
@@ -1413,17 +1465,17 @@ export async function executeMultiItemIssueSessionTransaction(
           issueDate,
           isBackdated,
           departmentId: input.departmentId,
-          departmentName: input.departmentName,
+          departmentName: safeDeptName,
           itemId: entry.liveItem.id,
           itemName: entry.liveItem.name,
           unit: entry.liveItem.unit,
           quantity: entry.qty,
           rate: entry.rate,
           value: entry.value,
-          staffUid: input.receivedByUid || input.issuedByUid,
+          staffUid: input.receivedByUid || safeActorUid,
           staffName: receivedByName,
-          issuedByUid: input.issuedByUid,
-          issuedByName: input.issuedByName,
+          issuedByUid: safeActorUid,
+          issuedByName: safeIssuedByName,
           shift: input.shift,
           restaurantId,
           createdAt: now,
@@ -1432,6 +1484,7 @@ export async function executeMultiItemIssueSessionTransaction(
 
         // Write immutable StockTransaction ledger entry (keeps actual deduction timestamp `now`)
         const txnRef = doc(getTenantCol(restaurantId, 'stockTransactions'));
+        preparedWritePhase = `stockTransactions/${txnRef.id}`;
         const txn: StockTransaction = {
           id: txnRef.id,
           itemId: entry.liveItem.id,
@@ -1444,15 +1497,15 @@ export async function executeMultiItemIssueSessionTransaction(
           rate: entry.rate,
           value: entry.value,
           departmentId: input.departmentId,
-          departmentName: input.departmentName,
-          staffUid: input.receivedByUid || input.issuedByUid,
+          departmentName: safeDeptName,
+          staffUid: input.receivedByUid || safeActorUid,
           staffName: receivedByName,
-          actorUid: input.issuedByUid,
-          actorName: input.issuedByName,
+          actorUid: safeActorUid,
+          actorName: safeIssuedByName,
           referenceId: sessionId,
           reason: `Issue ${issueNumber} (Issue Date: ${formatDateKeyReadable(issueDate)}${
             isBackdated ? ' — Backdated' : ''
-          }) to ${input.departmentName} (${input.shift} shift) — Received by ${receivedByName}`,
+          }) to ${safeDeptName} (${input.shift} shift) — Received by ${receivedByName}`,
           restaurantId,
           createdAt: now,
         };
@@ -1478,7 +1531,9 @@ export async function executeMultiItemIssueSessionTransaction(
         });
 
         if (entry.scanMeta) {
+          usedScanLines = true;
           const scanRef = doc(getTenantCol(restaurantId, 'scanHistory'));
+          preparedWritePhase = `scanHistory/${scanRef.id}`;
           const scanRecord: ScanHistoryRecord = {
             id: scanRef.id,
             restaurantId,
@@ -1494,19 +1549,20 @@ export async function executeMultiItemIssueSessionTransaction(
             transactionType: 'DEPT_ISSUE',
             transactionStatus: 'SUCCESS',
             departmentId: input.departmentId,
-            departmentName: input.departmentName,
+            departmentName: safeDeptName,
             referenceId: sessionId,
             referenceNumber: issueNumber,
-            scannedByUid: input.issuedByUid,
-            scannedByName: input.issuedByName,
-            ...(input.issuedByRole ? { scannedByRole: input.issuedByRole } : {}),
-            notes: `Department Issue ${issueNumber} to ${input.departmentName} (Received by ${receivedByName})`,
+            scannedByUid: safeActorUid,
+            scannedByName: safeIssuedByName,
+            ...(normalizedIssuedByRole ? { scannedByRole: normalizedIssuedByRole } : {}),
+            notes: `Department Issue ${issueNumber} to ${safeDeptName} (Received by ${receivedByName})`,
             createdAt: now,
           };
           transaction.set(scanRef, scanRecord);
         }
       }
 
+      preparedWritePhase = `issueSessions/${sessionId}`;
       const sessionDoc: import('../types').IssueSession = {
         id: sessionId,
         issueNumber,
@@ -1516,11 +1572,11 @@ export async function executeMultiItemIssueSessionTransaction(
         isBackdated,
         restaurantId,
         departmentId: input.departmentId,
-        departmentName: input.departmentName,
+        departmentName: safeDeptName,
         shift: input.shift,
-        issuedByUid: input.issuedByUid,
-        issuedByName: input.issuedByName,
-        ...(input.issuedByRole ? { issuedByRole: input.issuedByRole } : {}),
+        issuedByUid: safeActorUid,
+        issuedByName: safeIssuedByName,
+        ...(normalizedIssuedByRole ? { issuedByRole: normalizedIssuedByRole } : {}),
         receivedByUid: input.receivedByUid || null,
         receivedByName,
         items: sessionItems,
@@ -1535,20 +1591,41 @@ export async function executeMultiItemIssueSessionTransaction(
       transaction.set(sessionRef, sessionDoc);
 
       const auditRef = doc(getTenantCol(restaurantId, 'auditLogs'));
+      preparedWritePhase = `auditLogs/${auditRef.id}`;
       const audit: AuditLog = {
         id: auditRef.id,
-        actorUid: input.issuedByUid,
-        actorName: input.issuedByName,
-        ...(input.issuedByRole ? { actorRole: input.issuedByRole } : {}),
+        actorUid: safeActorUid,
+        actorName: safeIssuedByName,
+        ...(normalizedIssuedByRole ? { actorRole: normalizedIssuedByRole } : {}),
         action: isBackdated ? 'STOCK_ISSUE_SESSION_CREATED_BACKDATED' : 'STOCK_ISSUE_SESSION_CREATED',
         entity: 'IssueSession',
         entityId: sessionId,
-        details: `${isBackdated ? '[BACKDATED ENTRY] ' : ''}Created Issue ${issueNumber} | Issue Date: ${issueDate} | Entry Recorded At: ${now} | ${sessionItems.length} items, value ${sessionTotalValue.toFixed(2)} for ${input.departmentName} (${input.shift} shift), received by ${receivedByName}`,
+        details: `${isBackdated ? '[BACKDATED ENTRY] ' : ''}Created Issue ${issueNumber} | Issue Date: ${issueDate} | Entry Recorded At: ${now} | ${sessionItems.length} items, value ${sessionTotalValue.toFixed(2)} for ${safeDeptName} (${input.shift} shift), received by ${receivedByName}`,
         restaurantId,
         createdAt: now,
       };
       transaction.set(auditRef, audit);
+      preparedWritePhase = 'commit:transaction';
     });
+  };
+
+  try {
+    await ensureAuthToken(false);
+    try {
+      await executeIssueTxn();
+    } catch (firstErr) {
+      const firstCode = String((firstErr as any)?.code || '').toLowerCase();
+      const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      const isPermErr =
+        firstCode === 'permission-denied' ||
+        /missing or insufficient permissions|permission_denied/i.test(firstMsg);
+      if (isPermErr && auth.currentUser) {
+        await ensureAuthToken(true);
+        await executeIssueTxn();
+      } else {
+        throw firstErr;
+      }
+    }
 
     return {
       sessionId,
@@ -1562,6 +1639,172 @@ export async function executeMultiItemIssueSessionTransaction(
   } catch (err) {
     if (err instanceof IssueSessionValidationError) {
       throw err;
+    }
+    const errCode = String((err as any)?.code || '').toLowerCase();
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const isPermissionDenied =
+      errCode === 'permission-denied' ||
+      /missing or insufficient permissions|permission_denied/i.test(rawMsg);
+
+    if (isPermissionDenied) {
+      let diagnosticReason = '';
+      const diag: Record<string, unknown> = {
+        step: lastStep,
+        phase: preparedWritePhase,
+        errCode: errCode || null,
+        errMsg: rawMsg.slice(0, 180),
+        nowIso: new Date().toISOString(),
+        restaurantId,
+        sessionId,
+        actorUid: safeActorUid,
+        actorRole: normalizedIssuedByRole || null,
+        itemCount: input.items.length,
+        issueDate,
+        isBackdated,
+        shift: input.shift ?? null,
+        deptId: input.departmentId ?? null,
+        deptLen: safeDeptName.length,
+        rcvLen: receivedByName.length,
+        issByLen: safeIssuedByName.length,
+        createdLen: now.length,
+        issNum: finalIssueNumber || null,
+        nextSeq: lastPreparedNextSeq,
+        totVal: Number.isFinite(finalTotalValue) ? finalTotalValue : 'NaN',
+        firstLine: lastPreparedFirstLine,
+        hasMgrSig: Boolean(rawMgrSig),
+        hasScanLines: usedScanLines,
+      };
+      try {
+        const authUser = auth.currentUser;
+        const authProviders = Array.isArray(authUser?.providerData)
+          ? authUser.providerData.map((p) => p.providerId).filter(Boolean)
+          : [];
+        const authPhone = authUser?.phoneNumber
+          ? normalizePhoneE164Loose(authUser.phoneNumber).e164
+          : '';
+        diag.authProviders = authProviders;
+        diag.hasPhone = Boolean(authPhone);
+
+        const [restSnap, memberSnap, subSnap, counterDiagSnap] = await Promise.all([
+          getDoc(doc(db, 'restaurants', restaurantId)).catch(() => null),
+          getDoc(doc(db, 'restaurants', restaurantId, 'users', safeActorUid)).catch(() => null),
+          getDoc(doc(db, 'restaurants', restaurantId, 'subscriptions', 'current')).catch(() => null),
+          getDoc(counterRef).catch(() => null),
+        ]);
+        const restData = restSnap?.exists() ? (restSnap.data() as Record<string, any>) : null;
+        const memberData = memberSnap?.exists() ? (memberSnap.data() as Record<string, any>) : null;
+        const subData = subSnap?.exists() ? (subSnap.data() as Record<string, any>) : null;
+        const legacySub =
+          restData?.subscription && typeof restData.subscription === 'object'
+            ? (restData.subscription as Record<string, any>)
+            : null;
+        const counterDiagData = counterDiagSnap?.exists()
+          ? (counterDiagSnap.data() as Record<string, any>)
+          : null;
+        const isOwnerUid = Boolean(restData && restData.ownerUid === safeActorUid);
+        const memberRole = normalizeUserRole(memberData?.role);
+        const memberRestId = String(memberData?.restaurantId || '').trim();
+        const explicitIssuePerm =
+          memberData?.permissions && typeof memberData.permissions === 'object'
+            ? (memberData.permissions as Record<string, any>).issue_stock
+            : undefined;
+        const entitlement = restData
+          ? evaluateSubscriptionEntitlement(restData as any, subData as any, Date.now())
+          : null;
+
+        let hasPendingAuthLink = false;
+        if (!isOwnerUid && !memberSnap?.exists()) {
+          const authCol = collection(db, 'restaurants', restaurantId, 'authorizations');
+          const checks: Promise<any>[] = [
+            getDocs(query(authCol, where('attachedUid', '==', safeActorUid), limit(1))).catch(() => null),
+            getDocs(query(authCol, where('targetUid', '==', safeActorUid), limit(1))).catch(() => null),
+          ];
+          if (authPhone) {
+            checks.push(getDocs(query(authCol, where('phone', '==', authPhone), limit(1))).catch(() => null));
+          }
+          const snaps = await Promise.all(checks);
+          hasPendingAuthLink = snaps.some((s) => s && !s.empty);
+        }
+
+        const describeValType = (v: unknown): string => {
+          if (v === null) return 'null';
+          if (v === undefined) return 'undef';
+          if (typeof v === 'object' && v !== null && 'seconds' in (v as Record<string, unknown>)) {
+            return 'timestamp';
+          }
+          return typeof v;
+        };
+
+        diag.owner = isOwnerUid;
+        diag.restAcct = restData?.accountStatus ?? null;
+        diag.restDel = restData?.isDeleted ?? null;
+        diag.restCreatedAt = restData?.createdAt ?? null;
+        diag.mExists = Boolean(memberSnap?.exists());
+        diag.mRole = memberRole;
+        diag.mStat = memberData?.status ?? null;
+        diag.mAcct = memberData?.accountStatus ?? null;
+        diag.mActive = memberData?.isActive ?? null;
+        diag.mRest = memberRestId || null;
+        diag.mIssuePerm = explicitIssuePerm ?? null;
+        diag.subKeys = subData ? Object.keys(subData).sort() : null;
+        diag.subStat = subData?.status ?? null;
+        diag.subEnd = subData?.currentPeriodEnd ?? null;
+        diag.subEndT = describeValType(subData?.currentPeriodEnd);
+        diag.legStat = legacySub?.status ?? null;
+        diag.legEnd = legacySub?.currentPeriodEnd ?? null;
+        diag.legEndT = describeValType(legacySub?.currentPeriodEnd);
+        diag.cntrExists = Boolean(counterDiagSnap?.exists());
+        diag.cntrLast = counterDiagData?.lastNumber ?? null;
+        diag.cntrLastT = describeValType(counterDiagData?.lastNumber);
+        diag.cntrRest = counterDiagData?.restaurantId ?? null;
+        diag.entOk = entitlement?.isEntitled ?? null;
+        diag.entStat = entitlement?.status ?? null;
+        diag.authPend = hasPendingAuthLink;
+
+        if (!restSnap?.exists()) {
+          diagnosticReason = 'The selected restaurant record could not be found.';
+        } else if (
+          restData?.isDeleted === true ||
+          String(restData?.accountStatus || '').trim().toUpperCase() === 'DELETED'
+        ) {
+          diagnosticReason = 'This restaurant account is currently deactivated.';
+        } else if (!isOwnerUid && !memberSnap?.exists()) {
+          diagnosticReason = hasPendingAuthLink
+            ? 'Your staff authorization is active, but your restaurant membership link has not finished syncing. Please sign out, sign back in, and retry (your unfinished draft is preserved).'
+            : 'Your staff membership record for this restaurant is missing. Please ask the Restaurant Owner to re-sync your access (your unfinished draft is preserved).';
+        } else if (!isOwnerUid && memberRestId && memberRestId !== restaurantId) {
+          diagnosticReason = 'Your account is linked to a different restaurant workspace. Please switch to the correct restaurant and retry.';
+        } else if (
+          !isOwnerUid &&
+          memberData &&
+          !isMembershipActiveForAccess(memberData)
+        ) {
+          diagnosticReason = 'Your user account is currently suspended or inactive for this restaurant.';
+        } else if (entitlement && !entitlement.isEntitled) {
+          diagnosticReason = 'Your restaurant subscription or free trial has expired. Please renew your plan to confirm stock issues (your unfinished draft is preserved).';
+        } else if (
+          !isOwnerUid &&
+          memberRole !== 'OWNER' &&
+          explicitIssuePerm === false
+        ) {
+          diagnosticReason = 'Issue Stock permission is currently turned off for your account. Please ask the Restaurant Owner to enable "Issue Stock & Pre-Shift" in Team & Permissions.';
+        } else if (
+          !isOwnerUid &&
+          memberRole === 'DEPARTMENT_STAFF' &&
+          explicitIssuePerm !== true
+        ) {
+          diagnosticReason = 'Department Staff accounts require explicit "Issue Stock & Pre-Shift" permission from the Owner or Manager to confirm stock issues.';
+        }
+      } catch {
+        // Keep default plain-language message if diagnostic reads fail
+      }
+
+      console.error('[IssueCreate DENIED]', JSON.stringify(diag));
+      throw new Error(
+        diagnosticReason
+          ? `Unable to confirm this issue session. ${diagnosticReason}`
+          : 'Unable to confirm this issue session due to an account access check. Your unfinished draft has been kept safe. Please refresh the page, verify you are signed in as an active Owner, Manager, or authorized Staff member, and retry.'
+      );
     }
     handleFirestoreError(err, OperationType.WRITE, `restaurants/${restaurantId}/issueSessions`);
   }
@@ -2006,7 +2249,7 @@ export async function editDepartmentIssueTransaction(
       // Issues, Session, and Audit — all committed atomically in 1 transaction)
       // =====================================================================
       lastStep = 'commit:transaction';
-      const safeActorName = input.actorName.trim().slice(0, 100);
+      const safeActorName = (input.actorName || '').trim().slice(0, 100) || 'Authorized User';
       const rawRoleUpper = String(input.actorRole || '').trim().toUpperCase();
       const safeActorRole: UserRole =
         rawRoleUpper === 'OWNER' ||
@@ -2017,9 +2260,12 @@ export async function editDepartmentIssueTransaction(
           : 'MANAGER';
       const rawEditCount = liveSession.editCount;
       const nextEditCount =
-        typeof rawEditCount === 'number' && Number.isInteger(rawEditCount) && rawEditCount >= 0
-          ? rawEditCount + 1
+        typeof rawEditCount === 'number' && Number.isFinite(rawEditCount) && rawEditCount >= 0
+          ? Math.floor(rawEditCount) + 1
           : 1;
+      const safeUpdatedDeptName = String(plan.updatedDepartmentName || '').trim().slice(0, 120);
+      const safeUpdatedNotes = String(plan.updatedNotes || '').slice(0, 400);
+      const safeCorrectionReason = String(plan.correctionReason || '').trim().slice(0, 400);
       const safeOriginalIssueDate =
         typeof liveSession.issueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(liveSession.issueDate.trim())
           ? liveSession.issueDate.trim()
@@ -2110,14 +2356,14 @@ export async function editDepartmentIssueTransaction(
         isLegacyIssue: isLegacy,
         ...(resolvedLegacyId ? { legacyIssueId: resolvedLegacyId } : {}),
         correctionType: 'QUANTITY_OR_DETAILS',
-        originalDepartmentId: liveSession.departmentId || '',
-        originalDepartmentName: liveSession.departmentName || '',
-        updatedDepartmentId: plan.updatedDepartmentId,
-        updatedDepartmentName: plan.updatedDepartmentName,
+        originalDepartmentId: String(liveSession.departmentId || '').slice(0, 128),
+        originalDepartmentName: String(liveSession.departmentName || '').slice(0, 120),
+        updatedDepartmentId: String(plan.updatedDepartmentId || '').slice(0, 128),
+        updatedDepartmentName: safeUpdatedDeptName,
         originalIssueDate: safeOriginalIssueDate,
         updatedIssueDate: plan.updatedIssueDate,
-        originalNotes: liveSession.notes || '',
-        updatedNotes: plan.updatedNotes,
+        originalNotes: String(liveSession.notes || '').slice(0, 400),
+        updatedNotes: safeUpdatedNotes,
         originalItems: liveSession.items,
         updatedItems: plan.updatedItems,
         originalTotalValue: plan.originalTotalValue,
@@ -2128,11 +2374,11 @@ export async function editDepartmentIssueTransaction(
         stockTransactionIds,
         hadHistoricalOrSignedWarning: combinedWarnings.length > 0,
         warningReasons: combinedWarnings,
-        correctionReason: plan.correctionReason,
+        correctionReason: safeCorrectionReason,
         editedByUid: input.actorUid,
         editedByName: safeActorName,
         editedByRole: safeActorRole,
-        idempotencyKey: input.idempotencyKey.trim(),
+        idempotencyKey: input.idempotencyKey.trim().slice(0, 120),
         createdAt: nowIso,
       });
       preparedWritePhase = `issueCorrections/${correctionId}`;
@@ -2157,13 +2403,13 @@ export async function editDepartmentIssueTransaction(
         const updatedLine = plan.updatedItems[0];
         const legacyUpdatePayload: Record<string, unknown> = {
           departmentId: plan.updatedDepartmentId,
-          departmentName: plan.updatedDepartmentName,
-          notes: plan.updatedNotes,
+          departmentName: safeUpdatedDeptName,
+          notes: safeUpdatedNotes,
           editCount: nextEditCount,
           lastEditedAt: nowIso,
           lastEditedByUid: input.actorUid,
           lastEditedByName: safeActorName,
-          lastEditReason: plan.correctionReason,
+          lastEditReason: safeCorrectionReason,
           updatedAt: nowIso,
         };
         if (issueDateChanged) {
@@ -2180,7 +2426,8 @@ export async function editDepartmentIssueTransaction(
         }
         if (
           issueDateChanged &&
-          (!legacyIssueDoc?.originalIssueDate || !legacyIssueDoc.originalIssueDate.trim())
+          (typeof legacyIssueDoc?.originalIssueDate !== 'string' ||
+            !legacyIssueDoc.originalIssueDate.trim())
         ) {
           legacyUpdatePayload.originalIssueDate = safeOriginalIssueDate;
         }
@@ -2195,13 +2442,13 @@ export async function editDepartmentIssueTransaction(
             const linked = linkedIssueSnaps.get(updatedLine.issueRecordId)!;
             const linkedUpdatePayload: Record<string, unknown> = {
               departmentId: plan.updatedDepartmentId,
-              departmentName: plan.updatedDepartmentName,
-              notes: plan.updatedNotes,
+              departmentName: safeUpdatedDeptName,
+              notes: safeUpdatedNotes,
               editCount: nextEditCount,
               lastEditedAt: nowIso,
               lastEditedByUid: input.actorUid,
               lastEditedByName: safeActorName,
-              lastEditReason: plan.correctionReason,
+              lastEditReason: safeCorrectionReason,
               updatedAt: nowIso,
             };
             if (issueDateChanged) {
@@ -2221,7 +2468,8 @@ export async function editDepartmentIssueTransaction(
             }
             if (
               issueDateChanged &&
-              (!linked.data.originalIssueDate || !linked.data.originalIssueDate.trim())
+              (typeof linked.data.originalIssueDate !== 'string' ||
+                !linked.data.originalIssueDate.trim())
             ) {
               linkedUpdatePayload.originalIssueDate = safeOriginalIssueDate;
             }
@@ -2232,13 +2480,13 @@ export async function editDepartmentIssueTransaction(
         preparedWritePhase = `issueSessions/${input.sessionId}`;
         const sessionUpdatePayload: Record<string, unknown> = {
           departmentId: plan.updatedDepartmentId,
-          departmentName: plan.updatedDepartmentName,
-          notes: plan.updatedNotes,
+          departmentName: safeUpdatedDeptName,
+          notes: safeUpdatedNotes,
           editCount: nextEditCount,
           lastEditedAt: nowIso,
           lastEditedByUid: input.actorUid,
           lastEditedByName: safeActorName,
-          lastEditReason: plan.correctionReason,
+          lastEditReason: safeCorrectionReason,
           updatedAt: nowIso,
         };
         if (issueDateChanged) {
@@ -2257,7 +2505,7 @@ export async function editDepartmentIssueTransaction(
             issueDate: safeOriginalIssueDate,
             departmentId: liveSession.departmentId,
             departmentName: liveSession.departmentName,
-            notes: liveSession.notes || '',
+            notes: String(liveSession.notes || '').slice(0, 400),
             items: liveSession.items,
             totalValue: plan.originalTotalValue,
             capturedAt: nowIso,
@@ -2302,11 +2550,11 @@ export async function editDepartmentIssueTransaction(
     try {
       await executeTransaction();
     } catch (firstErr) {
-      const firstCode = (firstErr as { code?: string } | null)?.code;
+      const firstCode = String((firstErr as { code?: string } | null)?.code || '').toLowerCase();
       const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
       const isPermErr =
         firstCode === 'permission-denied' ||
-        firstMsg.includes('Missing or insufficient permissions');
+        /missing or insufficient permissions|permission_denied/i.test(firstMsg);
       if (isPermErr) {
         // Retry exactly once with a fresh ID token in case claims or membership were just updated
         await ensureAuthToken(true);
@@ -2329,28 +2577,42 @@ export async function editDepartmentIssueTransaction(
     if (err instanceof IssueEditValidationError) {
       throw err;
     }
-    const errCode = (err as { code?: string } | null)?.code;
+    const errCode = String((err as { code?: string } | null)?.code || '').toLowerCase();
     const rawMsg = err instanceof Error ? err.message : String(err);
     if (
       errCode === 'permission-denied' ||
-      rawMsg.includes('Missing or insufficient permissions')
+      /missing or insufficient permissions|permission_denied/i.test(rawMsg)
     ) {
       // Read-only diagnostics to give the authorized user an exact plain-language reason without weakening rules
       let diagnosticReason = '';
+      let diagDetails: Record<string, unknown> = {};
       try {
-        const [restSnap, memberSnap, subSnap] = await Promise.all([
+        const targetIssueRef =
+          isLegacy && resolvedLegacyId
+            ? getTenantDoc(restaurantId, 'issues', resolvedLegacyId)
+            : getTenantDoc(restaurantId, 'issueSessions', input.sessionId);
+        const [restSnap, memberSnap, subSnap, targetIssueSnap] = await Promise.all([
           getDoc(doc(db, 'restaurants', restaurantId)).catch(() => null),
           getDoc(doc(db, 'restaurants', restaurantId, 'users', activeAuthUid)).catch(() => null),
           getDoc(doc(db, 'restaurants', restaurantId, 'subscriptions', 'current')).catch(() => null),
+          getDoc(targetIssueRef).catch(() => null),
         ]);
         const restData = restSnap?.exists() ? restSnap.data() : null;
         const memberData = memberSnap?.exists() ? memberSnap.data() : null;
         const subData = subSnap?.exists() ? subSnap.data() : null;
+        const targetIssueData = targetIssueSnap?.exists() ? targetIssueSnap.data() : null;
         const isOwnerUid = restData?.ownerUid === activeAuthUid;
         const authEmail = (auth.currentUser?.email || '').trim().toLowerCase();
-        const isPlatformAdminEmail = authEmail === 'kjass7577@gmail.com';
+        const authPhone = auth.currentUser?.phoneNumber || '';
+        const authProviders = (auth.currentUser?.providerData || []).map((p) => p.providerId);
+        const isPlatformAdminEmail =
+          authEmail === 'kjass7577@gmail.com' && Boolean(auth.currentUser?.emailVerified);
         const memberRole = String(memberData?.role || '').trim().toUpperCase();
         const memberRestId = String(memberData?.restaurantId || '').trim();
+        const legacySub =
+          restData?.subscription && typeof restData.subscription === 'object'
+            ? restData.subscription
+            : null;
         const entitlement = restData
           ? evaluateSubscriptionEntitlement(restData as any, subData as any, Date.now())
           : null;
@@ -2364,7 +2626,6 @@ export async function editDepartmentIssueTransaction(
           if (authEmail) {
             authChecks.push(getDocs(query(authCol, where('email', '==', authEmail))).catch(() => null));
           }
-          const authPhone = auth.currentUser?.phoneNumber || '';
           if (authPhone) {
             authChecks.push(getDocs(query(authCol, where('phone', '==', authPhone))).catch(() => null));
           }
@@ -2376,6 +2637,105 @@ export async function editDepartmentIssueTransaction(
               s.docs.some((d: any) => isMembershipActiveForAccess(d.data()))
           );
         }
+
+        const linkedIssueProblems: Array<Record<string, unknown>> = [];
+        if (!isLegacy && Array.isArray(targetIssueData?.items)) {
+          for (const it of targetIssueData.items) {
+            if (it?.issueRecordId) {
+              const liSnap = await getDoc(
+                getTenantDoc(restaurantId, 'issues', it.issueRecordId)
+              ).catch(() => null);
+              if (!liSnap?.exists()) {
+                linkedIssueProblems.push({ id: it.issueRecordId, exists: false });
+              } else {
+                const li = liSnap.data();
+                const badRest =
+                  Boolean(li?.restaurantId) &&
+                  String(li.restaurantId).trim() !== '' &&
+                  String(li.restaurantId).trim() !== restaurantId;
+                const badOrigDate =
+                  typeof li?.originalIssueDate === 'string' &&
+                  li.originalIssueDate.trim() !== '' &&
+                  li.originalIssueDate !== li.issueDate;
+                if (badRest || badOrigDate) {
+                  linkedIssueProblems.push({
+                    id: it.issueRecordId,
+                    restaurantId: li?.restaurantId ?? null,
+                    issueDate: li?.issueDate ?? null,
+                    originalIssueDate: li?.originalIssueDate ?? null,
+                    deptId: li?.departmentId ?? null,
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        diagDetails = {
+          errCode: errCode || null,
+          errMsg: rawMsg.slice(0, 180),
+          nowIso: new Date().toISOString(),
+          authProviders,
+          hasVerifiedEmail: Boolean(auth.currentUser?.emailVerified),
+          hasPhoneNumber: Boolean(authPhone),
+          restExists: Boolean(restSnap?.exists()),
+          restAccountStatus: restData?.accountStatus ?? null,
+          restIsDeleted: restData?.isDeleted ?? null,
+          restOwnerUid: restData?.ownerUid ?? null,
+          isOwnerUid,
+          memberExists: Boolean(memberSnap?.exists()),
+          memberRole: memberRole || null,
+          memberStatus: memberData?.status ?? null,
+          memberAccountStatus: memberData?.accountStatus ?? null,
+          memberIsActive: memberData?.isActive ?? null,
+          memberRestId: memberRestId || null,
+          subExists: Boolean(subSnap?.exists()),
+          subKeys: subData ? Object.keys(subData).sort() : null,
+          subStatus: subData?.status ?? null,
+          subPeriodEnd: subData?.currentPeriodEnd ?? null,
+          subPeriodEndType: subData?.currentPeriodEnd ? typeof subData.currentPeriodEnd : null,
+          legacySubStatus: legacySub?.status ?? null,
+          legacySubPeriodEnd: legacySub?.currentPeriodEnd ?? null,
+          legacySubPeriodEndType: legacySub?.currentPeriodEnd ? typeof legacySub.currentPeriodEnd : null,
+          entitlementOk: entitlement?.isEntitled ?? null,
+          entitlementStatus: entitlement?.status ?? null,
+          entitlementRawStatus: entitlement?.rawStatus ?? null,
+          targetIssueExists: Boolean(targetIssueSnap?.exists()),
+          targetIssueRestId: targetIssueData?.restaurantId ?? null,
+          targetIssueNumber: targetIssueData?.issueNumber ?? null,
+          targetIssueDeptId: targetIssueData?.departmentId ?? null,
+          targetIssueDeptNameLen:
+            typeof targetIssueData?.departmentName === 'string'
+              ? targetIssueData.departmentName.length
+              : null,
+          targetIssueNotesLen:
+            typeof targetIssueData?.notes === 'string' ? targetIssueData.notes.length : null,
+          targetIssueOrigSnapType:
+            targetIssueData?.originalSnapshot !== undefined
+              ? targetIssueData.originalSnapshot === null
+                ? 'null'
+                : typeof targetIssueData.originalSnapshot
+              : null,
+          targetIssueMgrSig: targetIssueData?.managerSignature?.status ?? null,
+          targetIssueRcvSig: targetIssueData?.receiverSignature?.status ?? null,
+          targetIssueCreatedAtType:
+            targetIssueData?.createdAt !== undefined ? typeof targetIssueData.createdAt : null,
+          targetIssueEditCountType:
+            targetIssueData?.editCount !== undefined ? typeof targetIssueData.editCount : null,
+          targetIssueEditCount: targetIssueData?.editCount ?? null,
+          targetIssueDate: targetIssueData?.issueDate ?? null,
+          targetIssueOrigDate: targetIssueData?.originalIssueDate ?? null,
+          targetIssueItemsCount: Array.isArray(targetIssueData?.items)
+            ? targetIssueData.items.length
+            : null,
+          targetIssueHasValidCorrId: /^[a-zA-Z0-9_-]{1,128}$/.test(correctionId),
+          correctionReasonLen: String(input.correctionReason || '').trim().length,
+          actorNameLen: String(input.actorName || '').trim().length,
+          updatedDeptNameLen: String(input.updatedDepartmentName || '').trim().length,
+          updatedNotesLen: String(input.updatedNotes || '').length,
+          linkedIssueProblems,
+          hasPendingAuthLink,
+        };
 
         if (!restSnap?.exists()) {
           diagnosticReason = 'The selected restaurant record could not be found.';
@@ -2404,9 +2764,18 @@ export async function editDepartmentIssueTransaction(
         } else if (!isPlatformAdminEmail && entitlement && !entitlement.isEntitled) {
           diagnosticReason =
             'Your restaurant subscription or free trial has expired. Please renew your plan to save issue corrections.';
+        } else if (
+          targetIssueData?.restaurantId &&
+          String(targetIssueData.restaurantId).trim() &&
+          String(targetIssueData.restaurantId).trim() !== restaurantId
+        ) {
+          diagnosticReason =
+            'This issue record belongs to a different restaurant ID than the currently active workspace.';
         } else if (diagItemCount > 50) {
           diagnosticReason =
             'This issue record contains more than 50 line items and cannot be updated in a single correction.';
+        } else if (!/^[a-zA-Z0-9_-]{1,128}$/.test(correctionId)) {
+          diagnosticReason = 'The generated correction reference ID has an invalid format.';
         } else if (
           !isPlatformAdminEmail &&
           !isOwnerUid &&
@@ -2433,32 +2802,53 @@ export async function editDepartmentIssueTransaction(
         ) {
           diagnosticReason =
             'Department staff cannot move issued items to another department. Please ask a Restaurant Owner or Manager to make this change.';
+        } else if (
+          !isPlatformAdminEmail &&
+          entitlement?.isEntitled &&
+          subData?.status &&
+          String(subData.status).toUpperCase() === 'TRIALING' &&
+          legacySub?.status &&
+          String(legacySub.status).toUpperCase() === 'ACTIVE'
+        ) {
+          diagnosticReason =
+            'Your subscription document is out of sync with the restaurant record. Please refresh the page and retry.';
         }
       } catch {
         // Keep default message if diagnostic read fails
       }
 
-      console.error('editDepartmentIssueTransaction permission denied:', {
-        step: lastStep,
-        preparedWritePhase,
-        restaurantId,
-        sessionId: input.sessionId,
-        correctionId,
-        isLegacy,
-        actorUid: input.actorUid,
-        authUid: auth.currentUser?.uid || null,
-        actorRole: input.actorRole,
-        hasIssueStockPermission: input.hasIssueStockPermission,
-        updatedDepartmentId: input.updatedDepartmentId,
-        updatedIssueDate: input.updatedIssueDate,
-        departmentChanged: diagDepartmentChanged,
-        issueDateChanged: diagIssueDateChanged,
-        hasStockAdjustment: diagHasStockAdjustment,
-        isSigned: diagIsSigned,
-        itemCount: diagItemCount,
-        diagnosticReason: diagnosticReason || null,
-        error: rawMsg,
-      });
+      const compactDiag = {
+        phase: preparedWritePhase,
+        isLeg: isLegacy,
+        dateChg: diagIssueDateChanged,
+        deptChg: diagDepartmentChanged,
+        stkAdj: diagHasStockAdjustment,
+        signed: diagIsSigned,
+        cnt: diagItemCount,
+        reason: diagnosticReason || null,
+        owner: diagDetails.isOwnerUid ?? null,
+        mRole: diagDetails.memberRole ?? null,
+        mStat: diagDetails.memberStatus ?? null,
+        mAcct: diagDetails.memberAccountStatus ?? null,
+        subEnd: diagDetails.subPeriodEnd ?? null,
+        origSnap: diagDetails.targetIssueOrigSnapType ?? null,
+        editCnt: diagDetails.targetIssueEditCount ?? null,
+        editCntT: diagDetails.targetIssueEditCountType ?? null,
+        notesL: diagDetails.targetIssueNotesLen ?? null,
+        deptNL: diagDetails.targetIssueDeptNameLen ?? null,
+        mgrSig: diagDetails.targetIssueMgrSig ?? null,
+        rcvSig: diagDetails.targetIssueRcvSig ?? null,
+        crT: diagDetails.targetIssueCreatedAtType ?? null,
+        oDate: diagDetails.targetIssueOrigDate ?? null,
+        rLen: diagDetails.correctionReasonLen ?? null,
+        aLen: diagDetails.actorNameLen ?? null,
+        uDeptL: diagDetails.updatedDeptNameLen ?? null,
+        uNotesL: diagDetails.updatedNotesLen ?? null,
+        liBad: Array.isArray(diagDetails.linkedIssueProblems)
+          ? diagDetails.linkedIssueProblems
+          : [],
+      };
+      console.error('[IssueEdit DENIED]', JSON.stringify(compactDiag));
       throw new Error(
         diagnosticReason
           ? `Unable to save this issue correction. ${diagnosticReason}`
@@ -2747,8 +3137,8 @@ export async function editDepartmentIssuePriceTransaction(
           updatedAt: nowIso,
         };
 
-        // Preserve immutable original baseline snapshot on the very first edit
-        if (!liveSession.originalSnapshot) {
+        // Preserve immutable original baseline snapshot on the very first edit (or if non-object)
+        if (!liveSession.originalSnapshot || typeof liveSession.originalSnapshot !== 'object') {
           sessionUpdatePayload.originalSnapshot = {
             issueDate: liveSession.issueDate,
             departmentId: liveSession.departmentId,
@@ -6192,20 +6582,32 @@ export async function syncUserAuthorizations(user: {
 
         const batch = writeBatch(db);
 
+        const hasVerifiedEmail = Boolean(
+          auth.currentUser?.emailVerified &&
+            normalizedEmail &&
+            (auth.currentUser?.email || '').trim().toLowerCase() === normalizedEmail
+        );
+        const safeFreshestName =
+          freshest.name && validateDisplayName(freshest.name).valid ? freshest.name : '';
+
         if (existingMemberData) {
           const memberUpdates: Partial<RestaurantUser> = {
             lastLoginAt: now,
           };
-          if (freshest.name && freshest.name !== existingMemberData.name) {
-            memberUpdates.name = freshest.name;
+          if (safeFreshestName && safeFreshestName !== existingMemberData.name) {
+            memberUpdates.name = safeFreshestName;
           }
-          if (freshest.nameUpdatedAt && freshest.nameUpdatedAt !== existingMemberData.nameUpdatedAt) {
+          if (
+            safeFreshestName &&
+            freshest.nameUpdatedAt &&
+            freshest.nameUpdatedAt !== existingMemberData.nameUpdatedAt
+          ) {
             memberUpdates.nameUpdatedAt = freshest.nameUpdatedAt;
           }
           if (existingMemberData.authorizationId !== authEntry.id) {
             memberUpdates.authorizationId = authEntry.id;
           }
-          if (normalizedEmail && !existingMemberData.email) {
+          if (hasVerifiedEmail && !existingMemberData.email) {
             memberUpdates.email = normalizedEmail;
           }
           if (normalizedPhone && !existingMemberData.phone) {
@@ -6218,7 +6620,7 @@ export async function syncUserAuthorizations(user: {
         } else {
           const newMember: RestaurantUser = {
             uid: user.uid,
-            name: freshest.name || authData.fullName || user.displayName || 'Staff Member',
+            name: safeFreshestName || authData.fullName || user.displayName || 'Staff Member',
             ...(freshest.nameUpdatedAt ? { nameUpdatedAt: freshest.nameUpdatedAt } : {}),
             ...(normalizedEmail || authData.email ? { email: normalizedEmail || authData.email } : {}),
             ...(normalizedPhone || authData.phone ? { phone: normalizedPhone || authData.phone } : {}),
@@ -6253,19 +6655,20 @@ export async function syncUserAuthorizations(user: {
           authUpdates.attachedUid = user.uid;
         }
         if (
-          freshest.name &&
-          freshest.name !== authData.fullName &&
-          freshest.nameUpdatedAt &&
-          validateDisplayName(freshest.name).valid
+          safeFreshestName &&
+          safeFreshestName !== authData.fullName &&
+          freshest.nameUpdatedAt
         ) {
-          authUpdates.fullName = freshest.name;
+          authUpdates.fullName = safeFreshestName;
           authUpdates.nameUpdatedAt = freshest.nameUpdatedAt;
         }
         batch.update(authEntry.ref, authUpdates);
 
+        // Always include uid so merge-create succeeds even when /users/{uid} does not exist yet
         batch.set(
           rootUserRef,
           {
+            uid: user.uid,
             restaurantIds: arrayUnion(rId),
           },
           { merge: true }
@@ -6274,12 +6677,13 @@ export async function syncUserAuthorizations(user: {
         try {
           await batch.commit();
         } catch (combinedErr) {
-          // Do not let an authorization metadata update failure roll back the staff membership link
+          // Sync membership, root user profile, and authorization metadata independently so one
+          // optional metadata failure never blocks or rolls back the staff membership link.
           console.warn(
-            `[Staff Sync] Combined batch failed for ${authEntry.id} in ${rId}; syncing membership independently:`,
+            `[Staff Sync] Combined batch failed for ${authEntry.id} in ${rId}; syncing independently:`,
             combinedErr
           );
-          const memberBatch = writeBatch(db);
+
           if (existingMemberData) {
             const fallbackUpdates: Partial<RestaurantUser> = {
               lastLoginAt: now,
@@ -6287,7 +6691,7 @@ export async function syncUserAuthorizations(user: {
             if (existingMemberData.authorizationId !== authEntry.id) {
               fallbackUpdates.authorizationId = authEntry.id;
             }
-            if (normalizedEmail && !existingMemberData.email) {
+            if (hasVerifiedEmail && !existingMemberData.email) {
               fallbackUpdates.email = normalizedEmail;
             }
             if (normalizedPhone && !existingMemberData.phone) {
@@ -6296,11 +6700,11 @@ export async function syncUserAuthorizations(user: {
             if (String(existingMemberData.status || '').trim().toUpperCase() !== 'ACTIVE') {
               fallbackUpdates.status = 'ACTIVE';
             }
-            memberBatch.update(userMemberRef, fallbackUpdates);
+            await updateDoc(userMemberRef, fallbackUpdates);
           } else {
             const fallbackMember: RestaurantUser = {
               uid: user.uid,
-              name: freshest.name || authData.fullName || user.displayName || 'Staff Member',
+              name: safeFreshestName || authData.fullName || user.displayName || 'Staff Member',
               ...(freshest.nameUpdatedAt ? { nameUpdatedAt: freshest.nameUpdatedAt } : {}),
               ...(normalizedEmail || authData.email ? { email: normalizedEmail || authData.email } : {}),
               ...(normalizedPhone || authData.phone ? { phone: normalizedPhone || authData.phone } : {}),
@@ -6322,18 +6726,25 @@ export async function syncUserAuthorizations(user: {
               lastLoginAt: now,
               createdAt: now,
             };
-            memberBatch.set(userMemberRef, fallbackMember);
+            await setDoc(userMemberRef, fallbackMember);
           }
-          memberBatch.set(
-            rootUserRef,
-            {
-              restaurantIds: arrayUnion(rId),
-            },
-            { merge: true }
-          );
-          await memberBatch.commit();
 
-          // Best-effort update on authorization metadata (without optional fullName if that caused failure)
+          try {
+            await setDoc(
+              rootUserRef,
+              {
+                uid: user.uid,
+                restaurantIds: arrayUnion(rId),
+              },
+              { merge: true }
+            );
+          } catch (rootUserErr) {
+            console.warn(
+              `[Staff Sync] Could not update root user profile for ${user.uid} in ${rId}:`,
+              rootUserErr
+            );
+          }
+
           try {
             const safeAuthUpdates: Partial<StaffAuthorization> = { lastLoginAt: now };
             if (String(authData.status || '').trim().toUpperCase() !== 'ACTIVE') {
@@ -6352,7 +6763,11 @@ export async function syncUserAuthorizations(user: {
         }
         activatedRestaurantIds.push(rId);
       } catch (authLinkErr) {
-        console.error(`[Staff Sync] Error linking authorization ${authEntry.id} in ${rId}:`, authLinkErr);
+        const errCode = (authLinkErr as { code?: string } | null)?.code || null;
+        console.warn(`[Staff Sync] Skipping authorization link ${authEntry.id} in ${rId}:`, {
+          code: errCode,
+          error: authLinkErr instanceof Error ? authLinkErr.message : String(authLinkErr),
+        });
       }
     }
 

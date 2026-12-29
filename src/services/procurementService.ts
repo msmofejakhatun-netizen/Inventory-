@@ -460,6 +460,10 @@ export async function validateDepartmentIssueEditApi(
 
   // Only falls back when network/API route is unreachable; Firestore transaction still enforces
   // identical in-transaction live stock & security rules validation atomically.
+  console.warn('validateDepartmentIssueEditApi falling back to in-transaction validation.', {
+    restaurantId: payload.restaurantId,
+    sessionId: payload.sessionId,
+  });
   return {
     ok: true,
     validatedBy: 'CLIENT_FALLBACK',

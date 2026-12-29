@@ -87,6 +87,7 @@ export const IssuesView: React.FC = () => {
     activeRole,
     activeDepartmentId,
     activeDepartmentName,
+    roleLoading,
     hasPermission,
   } = useAuth();
 
@@ -172,8 +173,12 @@ export const IssuesView: React.FC = () => {
 
   // Load any saved unfinished Issue Stock draft for this (restaurant, user) & auto-reopen after refresh
   useEffect(() => {
-    if (!activeRestaurantId || !user?.uid || !canCreateIssueSession) {
+    if (!activeRestaurantId || !user?.uid) {
       setSavedDraft(null);
+      return;
+    }
+    // Wait for role resolution before deciding whether the user has an unfinished draft
+    if (roleLoading || !canCreateIssueSession) {
       return;
     }
 
@@ -192,7 +197,7 @@ export const IssuesView: React.FC = () => {
           setSavedDraft(null);
         }
       } catch {
-        if (!cancelled) setSavedDraft(null);
+        // Keep existing draft state untouched on transient load errors
       }
     };
 
@@ -200,7 +205,7 @@ export const IssuesView: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [activeRestaurantId, user?.uid, canCreateIssueSession, restaurantTimeZone]);
+  }, [activeRestaurantId, user?.uid, roleLoading, canCreateIssueSession, restaurantTimeZone]);
 
   // Real-time Firestore listeners (tenant isolated)
   useEffect(() => {

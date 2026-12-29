@@ -102,7 +102,7 @@ function extractReadableError(err: unknown): string {
       if (parsed?.error) {
         const msg = String(parsed.error);
         if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
-          return 'You do not have permission to issue stock for this restaurant.';
+          return 'Unable to confirm this issue session due to an account access check. Please verify you are signed in as an active Owner, Manager, or authorized Staff member, refresh the page, and retry.';
         }
         return msg;
       }
@@ -365,8 +365,8 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
           applyFreshDefaults(false);
         }
       } catch (err) {
-        console.warn('[NewIssueSessionModal] Draft hydration failed, starting fresh:', err);
-        if (!cancelled) {
+        console.warn('[NewIssueSessionModal] Draft hydration failed (preserving any existing draft):', err);
+        if (!cancelled && !initialDraftRef.current) {
           applyFreshDefaults(false);
         }
       } finally {
@@ -483,9 +483,8 @@ export const NewIssueSessionModal: React.FC<NewIssueSessionModalProps> = ({
       selectedItemId,
       quantityInput,
       cartItems: liveCartItems,
-      includeManagerSignature: canPreSignAsManager ? includeManagerSignature : false,
-      managerSignatureDataUrl:
-        canPreSignAsManager && includeManagerSignature ? managerSignatureDataUrl : null,
+      includeManagerSignature: Boolean(includeManagerSignature),
+      managerSignatureDataUrl: includeManagerSignature ? managerSignatureDataUrl : null,
       updatedAt: Date.now(),
     });
   }, [

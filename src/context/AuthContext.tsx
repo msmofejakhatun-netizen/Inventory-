@@ -47,6 +47,7 @@ import {
   resolveEffectivePermissions,
   hasEffectivePermission,
   isMembershipActiveForAccess,
+  normalizeUserRole,
   VALID_USER_ROLES,
 } from '../utils/rbac';
 import {
@@ -734,7 +735,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const userMemberDoc = await getDoc(userMemberRef);
       if (userMemberDoc.exists()) {
         const uData = userMemberDoc.data() as RestaurantUser;
-        if (!isMembershipActiveForAccess(uData)) {
+        const memberRestId = String(uData.restaurantId || '').trim();
+        if (
+          !isMembershipActiveForAccess(uData) ||
+          (memberRestId && memberRestId !== restaurant.id)
+        ) {
           setActiveRole(null);
           setActiveDepartmentId(null);
           setActiveDepartmentName(null);
@@ -748,7 +753,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           };
         }
 
-        const role = VALID_USER_ROLES.has(uData.role) ? uData.role : 'DEPARTMENT_STAFF';
+        const role = normalizeUserRole(uData.role) || 'DEPARTMENT_STAFF';
         const perms = resolveEffectivePermissions(role, uData.permissions);
         const deptId = uData.departmentId || null;
         const deptName = uData.departmentName || null;
@@ -811,7 +816,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 permissions: EMPTY_PERMISSIONS,
               };
             }
-            const role = VALID_USER_ROLES.has(authData.role) ? authData.role : 'DEPARTMENT_STAFF';
+            const role = normalizeUserRole(authData.role) || 'DEPARTMENT_STAFF';
             const perms = resolveEffectivePermissions(role, authData.permissions);
             const deptId = authData.departmentId || null;
             const deptName = authData.departmentName || null;
@@ -1027,7 +1032,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             phoneAuthSnap.docs.forEach((d) => {
               const authData = d.data() as StaffAuthorization;
               if (authData.restaurantId) {
-                if (authData.status === 'SUSPENDED' || authData.accountStatus === 'SUSPENDED') {
+                if (!isMembershipActiveForAccess(authData)) {
                   suspendedSet.add(authData.restaurantId);
                 } else {
                   candidateIds.add(authData.restaurantId);
