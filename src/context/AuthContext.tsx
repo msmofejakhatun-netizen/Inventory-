@@ -392,6 +392,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const effectiveStatus =
           pending.status === 'TRIAL' && subscription?.status ? subscription.status : pending.status;
 
+        const existingHistory = Array.isArray(subscription?.paymentHistory)
+          ? subscription.paymentHistory
+          : [];
+        const entry = pending.paymentHistoryEntry;
+        const mergedHistory =
+          entry && entry.paymentId && !existingHistory.some((h: any) => h?.paymentId === entry.paymentId && h?.status === entry.status)
+            ? [entry, ...existingHistory].slice(0, 100)
+            : existingHistory;
+
         const payload: Record<string, any> = {
           id: 'current',
           restaurantId: activeRestaurantId,
@@ -402,6 +411,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           amountInPaise: pending.amountInPaise,
           currency: pending.currency,
           billingCycle: pending.billingCycle,
+          validityDays: pending.validityDays || 30,
+          ...(typeof pending.gracePeriodDays === 'number'
+            ? { gracePeriodDays: pending.gracePeriodDays }
+            : {}),
+          ...(pending.gracePeriodEndsAt !== undefined
+            ? { gracePeriodEndsAt: pending.gracePeriodEndsAt }
+            : {}),
+          ...(pending.renewalFailedAt !== undefined
+            ? { renewalFailedAt: pending.renewalFailedAt }
+            : {}),
+          ...(mergedHistory.length > 0 ? { paymentHistory: mergedHistory } : {}),
           updatedAt: pending.updatedAt,
           ...(pending.razorpayPlanId ? { razorpayPlanId: pending.razorpayPlanId } : {}),
           ...(pending.razorpayPaymentId

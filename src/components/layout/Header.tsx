@@ -13,6 +13,7 @@ import {
   Plus,
   Edit2,
   Clock,
+  AlertTriangle,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { NotificationDrawer } from './NotificationDrawer';
@@ -177,6 +178,26 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <Clock className="w-3.5 h-3.5 shrink-0" />
               <span>Trial: {entitlement.countdownLabel}</span>
+            </button>
+          )}
+
+          {/* Grace Period Warning Badge */}
+          {entitlement.isInGracePeriod && (
+            <button
+              id="header-grace-period-btn"
+              type="button"
+              onClick={() => {
+                if (activeRole === 'OWNER' && onOpenSubscription) {
+                  onOpenSubscription();
+                }
+              }}
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100 ${
+                activeRole === 'OWNER' ? 'cursor-pointer' : 'cursor-default'
+              }`}
+              title="Renewal payment pending or failed — grace period active"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+              <span>Grace: {entitlement.graceDaysRemaining}d left</span>
             </button>
           )}
 

@@ -20,6 +20,8 @@ import { StoqoLogo } from '../brand/StoqoLogo';
 import {
   STOQO_MONTHLY_PRICE_INR,
   STOQO_FREE_TRIAL_DAYS,
+  STOQO_SUBSCRIPTION_VALIDITY_DAYS,
+  formatDateInIST,
 } from '../../utils/subscriptionEntitlement';
 import {
   startStoqoSubscriptionCheckout,
@@ -90,10 +92,12 @@ export const ExpiredTrialScreen: React.FC<ExpiredTrialScreenProps> = ({ onOpenAd
       return 'Your subscription payment verification is pending.';
     }
     if (entitlement.status === 'PAYMENT_FAILED') {
-      return 'Your recent STOQO subscription payment could not be completed.';
+      return subscription?.gracePeriodEndsAt
+        ? `Your renewal grace period ended on ${formatDateInIST(subscription.gracePeriodEndsAt)}.`
+        : 'Your recent STOQO subscription payment could not be completed.';
     }
     if (isPreviouslyPaid) {
-      return 'Your STOQO Professional subscription has expired.';
+      return 'Your 30-day STOQO Professional subscription has expired.';
     }
     return `Your ${STOQO_FREE_TRIAL_DAYS}-day free trial has expired.`;
   };
@@ -285,10 +289,13 @@ export const ExpiredTrialScreen: React.FC<ExpiredTrialScreenProps> = ({ onOpenAd
                 </span>
                 <p className="text-lg font-black text-stone-900 mt-0.5 leading-tight">
                   ₹{STOQO_MONTHLY_PRICE_INR}
-                  <span className="text-xs font-semibold text-stone-600"> / month</span>
+                  <span className="text-xs font-semibold text-stone-600">
+                    {' '}
+                    / {STOQO_SUBSCRIPTION_VALIDITY_DAYS} days
+                  </span>
                 </p>
                 <p className="text-[11px] text-stone-600 mt-0.5">
-                  Automatic monthly renewal • Cancel anytime
+                  Auto-renews every {STOQO_SUBSCRIPTION_VALIDITY_DAYS} days • Cancel anytime
                 </p>
               </div>
             </div>
@@ -370,11 +377,14 @@ export const ExpiredTrialScreen: React.FC<ExpiredTrialScreenProps> = ({ onOpenAd
                 </div>
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <span>Automatic monthly billing via Razorpay (₹{STOQO_MONTHLY_PRICE_INR}/mo)</span>
+                  <span>
+                    Auto-renews every {STOQO_SUBSCRIPTION_VALIDITY_DAYS} days via Razorpay (₹
+                    {STOQO_MONTHLY_PRICE_INR} / {STOQO_SUBSCRIPTION_VALIDITY_DAYS}d)
+                  </span>
                 </div>
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <span>Multi-role staff access included • Cancel anytime</span>
+                  <span>Multi-role staff access included • Payment history preserved on cancel</span>
                 </div>
               </div>
 

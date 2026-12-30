@@ -15,10 +15,15 @@ import {
   CheckCircle2,
   RefreshCw,
   Plus,
+  CreditCard,
 } from 'lucide-react';
 import { collection, onSnapshot, query, orderBy, limit } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
+import {
+  formatDateInIST,
+  STOQO_SUBSCRIPTION_VALIDITY_DAYS,
+} from '../utils/subscriptionEntitlement';
 import {
   Item,
   Vendor,
@@ -57,6 +62,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
     activeDepartmentId,
     activeDepartmentName,
     hasPermission,
+    entitlement,
+    subscription,
   } = useAuth();
 
   const canSeeVendors = hasPermission('view_vendors') || hasPermission('view_vendor_payments');
@@ -410,6 +417,74 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
           )}
         </div>
       </div>
+
+      {/* Owner-only Subscription & Next Renewal Status Strip */}
+      {activeRole === 'OWNER' &&
+        (entitlement.isPaidActive || entitlement.isInGracePeriod || entitlement.isTrialActive) && (
+          <div
+            id="dashboard-subscription-renewal-strip"
+            className={`rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+              entitlement.isInGracePeriod
+                ? 'bg-amber-50 border-amber-300 text-amber-950'
+                : 'bg-white border-stone-200 text-stone-800 shadow-2xs'
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              {entitlement.isInGracePeriod ? (
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              ) : (
+                <CreditCard className="w-4 h-4 text-[#FF5A1F] shrink-0" />
+              )}
+              {entitlement.isInGracePeriod ? (
+                <span>
+                  <strong className="font-bold">Renewal payment pending/failed</strong> •{' '}
+                  {entitlement.graceDaysRemaining}{' '}
+                  {entitlement.graceDaysRemaining === 1 ? 'day' : 'days'} grace remaining (until{' '}
+                  <strong>
+                    {entitlement.gracePeriodEndsAt
+                      ? formatDateInIST(entitlement.gracePeriodEndsAt)
+                      : 'end of grace window'}
+                  </strong>
+                  )
+                </span>
+              ) : entitlement.isPaidActive ? (
+                <span>
+                  <strong className="font-bold">
+                    STOQO Pro ({subscription?.validityDays || STOQO_SUBSCRIPTION_VALIDITY_DAYS}-day
+                    plan)
+                  </strong>{' '}
+                  •{' '}
+                  {subscription?.cancelAtPeriodEnd ? 'Access ends on' : 'Next renewal date'}:{' '}
+                  <strong className="font-semibold text-stone-900">
+                    {entitlement.formattedExpiryIst}
+                  </strong>
+                </span>
+              ) : (
+                <span>
+                  <strong className="font-bold">Free Trial</strong> • Expires{' '}
+                  <strong className="font-semibold">{entitlement.formattedExpiryIst}</strong> (
+                  {entitlement.countdownLabel})
+                </span>
+              )}
+              {entitlement.isPaidActive && (
+                <Badge
+                  variant={subscription?.cancelAtPeriodEnd ? 'neutral' : 'success'}
+                  size="sm"
+                >
+                  {subscription?.cancelAtPeriodEnd ? 'Auto-Pay Off' : 'Auto-Pay On'}
+                </Badge>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('subscription')}
+              className="inline-flex items-center gap-1 font-semibold text-[#FF5A1F] hover:text-[#e04812] shrink-0 cursor-pointer"
+            >
+              <span>{entitlement.isInGracePeriod ? 'Resolve Payment' : 'Manage Billing'}</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
       {/* AI Daily Brief Card (Permission-gated) */}
       {canUseAi && (

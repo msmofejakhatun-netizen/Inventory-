@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Repeat,
   XCircle,
+  History,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { Modal } from '../components/common/Modal';
@@ -18,9 +19,10 @@ import { Badge } from '../components/common/Badge';
 import { StoqoLogo } from '../components/brand/StoqoLogo';
 import {
   STOQO_MONTHLY_PRICE_INR,
-  STOQO_MONTHLY_AMOUNT_PAISE,
-  STOQO_MONTHLY_CURRENCY,
   STOQO_FREE_TRIAL_DAYS,
+  STOQO_SUBSCRIPTION_VALIDITY_DAYS,
+  DEFAULT_SUBSCRIPTION_GRACE_PERIOD_DAYS,
+  STOQO_MONTHLY_CURRENCY,
   formatDateInIST,
   type LifecycleStatus,
 } from '../utils/subscriptionEntitlement';
@@ -48,6 +50,8 @@ export const SubscriptionView: React.FC = () => {
     webhookConfigured: boolean;
     razorpayPlanId: string | null;
     legacyPlan799Detected: boolean;
+    validityDays: number;
+    gracePeriodDays: number;
   } | null>(null);
 
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
@@ -84,6 +88,11 @@ export const SubscriptionView: React.FC = () => {
             webhookConfigured: Boolean(data.webhookConfigured),
             razorpayPlanId: data.razorpayPlanId || null,
             legacyPlan799Detected: Boolean(data.legacyPlan799Detected),
+            validityDays: Number(data.validityDays) || STOQO_SUBSCRIPTION_VALIDITY_DAYS,
+            gracePeriodDays:
+              typeof data.gracePeriodDays === 'number'
+                ? data.gracePeriodDays
+                : DEFAULT_SUBSCRIPTION_GRACE_PERIOD_DAYS,
           });
         }
       })
@@ -103,6 +112,16 @@ export const SubscriptionView: React.FC = () => {
   const canSubscribeNow = !isAlreadySubscribed && !isTrialAutoPayScheduled;
 
   const formattedRenewalDate = entitlement.formattedExpiryIst;
+  const validityDays = gatewayStatus?.validityDays ?? subscriptionDoc?.validityDays ?? STOQO_SUBSCRIPTION_VALIDITY_DAYS;
+  const configuredGraceDays =
+    gatewayStatus?.gracePeriodDays ??
+    entitlement.gracePeriodDays ??
+    DEFAULT_SUBSCRIPTION_GRACE_PERIOD_DAYS;
+  const paymentHistory = Array.isArray(subscriptionDoc?.paymentHistory)
+    ? [...subscriptionDoc.paymentHistory].sort(
+        (a, b) => new Date(b.recordedAt || 0).getTime() - new Date(a.recordedAt || 0).getTime()
+      )
+    : [];
 
   const statusBadgeVariant = (status: LifecycleStatus) => {
     switch (status) {
@@ -245,11 +264,22 @@ export const SubscriptionView: React.FC = () => {
           <p className="text-xs text-stone-500 mt-1">
             Plan:{' '}
             <strong className="text-stone-800 font-semibold">
-              STOQO PROFESSIONAL (₹{STOQO_MONTHLY_PRICE_INR} / month — Automatic Recurring)
+              STOQO PROFESSIONAL (₹{STOQO_MONTHLY_PRICE_INR} / {validityDays} days — Auto-Renewing)
             </strong>{' '}
-            • {entitlement.isPaidActive ? 'Next Renewal Date:' : '14-Day Trial Expires:'}{' '}
-            <strong className="text-stone-800 font-semibold">{formattedRenewalDate}</strong>
-            {entitlement.formattedExpiryDateTimeIst !== 'N/A' && (
+            •{' '}
+            {entitlement.isInGracePeriod
+              ? 'Grace Period Ends:'
+              : entitlement.isPaidActive
+              ? subscriptionDoc?.cancelAtPeriodEnd
+                ? 'Access Ends:'
+                : 'Next Renewal Date:'
+              : '14-Day Trial Expires:'}{' '}
+            <strong className="text-stone-800 font-semibold">
+              {entitlement.isInGracePeriod && entitlement.gracePeriodEndsAt
+                ? formatDateInIST(entitlement.gracePeriodEndsAt)
+                : formattedRenewalDate}
+            </strong>
+            {!entitlement.isInGracePeriod && entitlement.formattedExpiryDateTimeIst !== 'N/A' && (
               <span className="text-stone-400"> ({entitlement.formattedExpiryDateTimeIst})</span>
             )}
           </p>
@@ -339,27 +369,30 @@ export const SubscriptionView: React.FC = () => {
         </div>
       )}
 
-      {/* Halted / Failed / Pending / Paused Alert Banner */}
-      {(lifecycleStatus === 'PAYMENT_FAILED' ||
-        lifecycleStatus === 'HALTED' ||
-        lifecycleStatus === 'PAUSED' ||
-        lifecycleStatus === 'PENDING') && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-rose-950">
+      {/* Active Grace Period Banner (Renewal Payment Pending / Failed) */}
+      {entitlement.isInGracePeriod && (
+        <div
+          id="grace-period-banner"
+          className="rounded-xl border border-amber-300 bg-amber-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950"
+        >
           <div className="flex items-start gap-3">
-            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
             <div className="space-y-0.5">
               <p className="font-bold">
-                {lifecycleStatus === 'PENDING'
-                  ? 'Recurring Payment Verification Pending'
-                  : lifecycleStatus === 'HALTED'
-                  ? 'Recurring Subscription Halted'
-                  : lifecycleStatus === 'PAUSED'
-                  ? 'Recurring Subscription Paused'
-                  : 'Subscription Payment Failed'}
+                Renewal Payment {lifecycleStatus === 'PENDING' ? 'Pending' : 'Failed'} — Grace
+                Period Active ({entitlement.graceDaysRemaining}{' '}
+                {entitlement.graceDaysRemaining === 1 ? 'day' : 'days'} remaining)
               </p>
-              <p className="text-rose-800">
-                {subscriptionDoc?.lastError ||
-                  'Your store inventory and historical records are safely preserved. Authorize recurring billing at ₹699/month to restore uninterrupted access.'}
+              <p className="text-amber-900">
+                Your store remains unlocked until{' '}
+                <strong>
+                  {entitlement.gracePeriodEndsAt
+                    ? formatDateInIST(entitlement.gracePeriodEndsAt)
+                    : 'end of grace window'}
+                </strong>{' '}
+                ({entitlement.gracePeriodDays}-day grace period). Please complete or re-authorize
+                your ₹{STOQO_MONTHLY_PRICE_INR} / {validityDays}-day recurring payment to avoid
+                interruption.
               </p>
             </div>
           </div>
@@ -368,13 +401,51 @@ export const SubscriptionView: React.FC = () => {
               type="button"
               onClick={handleOpenCheckout}
               disabled={processing}
-              className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shrink-0 transition-colors disabled:opacity-50 cursor-pointer"
+              className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shrink-0 transition-colors disabled:opacity-50 cursor-pointer"
             >
-              Authorize ₹{STOQO_MONTHLY_PRICE_INR}/mo
+              Retry ₹{STOQO_MONTHLY_PRICE_INR} / {validityDays} Days
             </button>
           )}
         </div>
       )}
+
+      {/* Halted / Failed / Pending / Paused Alert Banner (when NOT already shown in Grace Banner) */}
+      {!entitlement.isInGracePeriod &&
+        (lifecycleStatus === 'PAYMENT_FAILED' ||
+          lifecycleStatus === 'HALTED' ||
+          lifecycleStatus === 'PAUSED' ||
+          lifecycleStatus === 'PENDING') && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-rose-950">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-bold">
+                  {lifecycleStatus === 'PENDING'
+                    ? 'Recurring Payment Verification Pending'
+                    : lifecycleStatus === 'HALTED'
+                    ? 'Recurring Subscription Halted'
+                    : lifecycleStatus === 'PAUSED'
+                    ? 'Recurring Subscription Paused'
+                    : 'Subscription Payment Failed'}
+                </p>
+                <p className="text-rose-800">
+                  {subscriptionDoc?.lastError ||
+                    `Your store inventory and historical records are safely preserved. Authorize recurring billing at ₹${STOQO_MONTHLY_PRICE_INR} every ${validityDays} days to restore uninterrupted access.`}
+                </p>
+              </div>
+            </div>
+            {isOwner && (
+              <button
+                type="button"
+                onClick={handleOpenCheckout}
+                disabled={processing}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shrink-0 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                Authorize ₹{STOQO_MONTHLY_PRICE_INR} / {validityDays}d
+              </button>
+            )}
+          </div>
+        )}
 
       {/* Existing Paid Customer Protection Notice */}
       {isLegacyCustomerPricing && (
@@ -396,7 +467,7 @@ export const SubscriptionView: React.FC = () => {
       <div className="max-w-3xl mx-auto pt-2">
         <div className="bg-stone-950 text-white rounded-2xl border border-stone-800 p-6 sm:p-8 shadow-xl relative overflow-hidden space-y-6">
           <div className="absolute top-0 right-0 bg-[#FF5A1F] text-white font-black text-[10px] uppercase tracking-wider px-3.5 py-1.5 rounded-bl-xl">
-            Auto-Renewing Monthly
+            Auto-Renews Every {validityDays} Days
           </div>
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-stone-800">
@@ -415,10 +486,11 @@ export const SubscriptionView: React.FC = () => {
                 <span className="text-3xl sm:text-4xl font-black text-white">
                   ₹{STOQO_MONTHLY_PRICE_INR}
                 </span>
-                <span className="text-xs text-stone-300 font-semibold">/ month</span>
+                <span className="text-xs text-stone-300 font-semibold">/ {validityDays} days</span>
               </div>
               <p className="text-[11px] text-stone-400 mt-1">
-                Automatic recurring monthly billing • Cancel anytime
+                Auto-renews every {validityDays} days • {configuredGraceDays}-day grace period •
+                Cancel anytime
               </p>
             </div>
           </div>
@@ -601,7 +673,7 @@ export const SubscriptionView: React.FC = () => {
               <p className="text-[11px] text-stone-500">
                 {isTrialAutoPayScheduled
                   ? 'Cancel scheduled auto-pay anytime before your 14-day trial ends to avoid being charged.'
-                  : `Need to stop automatic ₹${STOQO_MONTHLY_PRICE_INR}/month renewals? You keep full access until ${formattedRenewalDate}, and your inventory data is never deleted.`}
+                  : `Need to stop automatic ₹${STOQO_MONTHLY_PRICE_INR} / ${validityDays}-day renewals? You keep full access until ${formattedRenewalDate}, and your payment history & inventory data are preserved.`}
               </p>
 
               {!confirmCancelOpen ? (
@@ -646,9 +718,77 @@ export const SubscriptionView: React.FC = () => {
             <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
             <span>
               Server recurring plan <code className="font-mono">RAZORPAY_PLAN_ID_MONTHLY_699</code>{' '}
-              is required on the server to initiate automatic ₹{STOQO_MONTHLY_PRICE_INR}/month
-              Razorpay subscriptions.
+              is required on the server to initiate automatic ₹{STOQO_MONTHLY_PRICE_INR} /{' '}
+              {validityDays}-day Razorpay subscriptions.
             </span>
+          </div>
+        )}
+      </div>
+
+      {/* Preserved Payment & Renewal History */}
+      <div className="max-w-3xl mx-auto bg-white rounded-xl border border-stone-200 p-6 shadow-2xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-stone-100 pb-3">
+          <div className="flex items-center gap-2">
+            <History className="w-4 h-4 text-stone-700" />
+            <h3 className="text-xs font-bold uppercase tracking-wider text-stone-900">
+              Payment &amp; Renewal History
+            </h3>
+          </div>
+          <span className="text-[11px] text-stone-500">
+            History is always preserved, even after cancelling auto-renewal
+          </span>
+        </div>
+
+        {paymentHistory.length === 0 ? (
+          <p className="text-xs text-stone-500 py-4 text-center">
+            No subscription payment records yet. Verified payments and renewal attempts appear here
+            automatically.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-stone-200 text-[10px] uppercase tracking-wider text-stone-400">
+                  <th className="py-2 pr-3 font-semibold">Date (IST)</th>
+                  <th className="py-2 pr-3 font-semibold">Payment ID</th>
+                  <th className="py-2 pr-3 font-semibold">Amount</th>
+                  <th className="py-2 pr-3 font-semibold">Validity Period</th>
+                  <th className="py-2 font-semibold">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-stone-100">
+                {paymentHistory.map((entry, idx) => (
+                  <tr key={`${entry.paymentId}-${entry.status}-${idx}`}>
+                    <td className="py-2.5 pr-3 text-stone-700 whitespace-nowrap">
+                      {formatDateInIST(entry.recordedAt)}
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono text-[11px] text-stone-800 whitespace-nowrap">
+                      {entry.paymentId}
+                    </td>
+                    <td className="py-2.5 pr-3 font-semibold text-stone-900 whitespace-nowrap">
+                      ₹{entry.amount} {entry.currency || STOQO_MONTHLY_CURRENCY}
+                    </td>
+                    <td className="py-2.5 pr-3 text-stone-600 whitespace-nowrap">
+                      {entry.periodEnd ? `Until ${formatDateInIST(entry.periodEnd)}` : '—'}
+                    </td>
+                    <td className="py-2.5 whitespace-nowrap">
+                      <Badge
+                        variant={
+                          entry.status === 'CAPTURED' || entry.status === 'MANUAL'
+                            ? 'success'
+                            : entry.status === 'FAILED'
+                            ? 'danger'
+                            : 'warning'
+                        }
+                        size="sm"
+                      >
+                        {entry.status}
+                      </Badge>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </div>

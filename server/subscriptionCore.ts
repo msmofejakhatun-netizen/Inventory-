@@ -11,6 +11,10 @@ import {
   STOQO_MONTHLY_PLAN_ID,
   STOQO_MONTHLY_PLAN_NAME,
   STOQO_FREE_TRIAL_DAYS,
+  STOQO_SUBSCRIPTION_VALIDITY_DAYS,
+  STOQO_SUBSCRIPTION_VALIDITY_MS,
+  MS_PER_DAY,
+  resolveGracePeriodDays,
   evaluateSubscriptionEntitlement,
   type SubscriptionEntitlement,
 } from '../src/utils/subscriptionEntitlement.js';
@@ -22,22 +26,23 @@ import {
   type PermissionKey,
   type RolePermissionsMap,
 } from '../src/utils/rbac.js';
-import type { UserRole } from '../src/types/index.js';
+import type { SubscriptionPaymentHistoryEntry, UserRole } from '../src/types/index.js';
 
 // ============================================================================
-// STOQO PROFESSIONAL MONTHLY SUBSCRIPTION CONFIGURATION (SERVER-AUTHORITATIVE)
+// STOQO PROFESSIONAL 30-DAY SUBSCRIPTION CONFIGURATION (SERVER-AUTHORITATIVE)
 // ============================================================================
 export const STOQO_PRO_MONTHLY_PLAN = {
   product: 'STOQO',
   planId: STOQO_MONTHLY_PLAN_ID, // 'stoqo_professional_monthly_699'
   planName: STOQO_MONTHLY_PLAN_NAME, // 'STOQO PROFESSIONAL'
-  displayPlan: 'Professional Monthly',
+  displayPlan: 'Professional 30-Day Recurring',
   tagline: 'Smart Stock. Smarter Business.',
   priceInInr: STOQO_MONTHLY_PRICE_INR, // 699
   amountInPaise: STOQO_MONTHLY_AMOUNT_PAISE, // 69900
   currency: STOQO_MONTHLY_CURRENCY, // 'INR'
   billingCycle: 'monthly',
-  renewalInterval: 'Every month',
+  validityDays: STOQO_SUBSCRIPTION_VALIDITY_DAYS, // 30
+  renewalInterval: 'Every 30 days',
   freeTrialDays: STOQO_FREE_TRIAL_DAYS, // 14 (strictly 14 days)
 } as const;
 
@@ -196,6 +201,11 @@ export interface VerifiedWebhookSubscriptionUpdate {
   paidCount?: number;
   currentPeriodStart?: string;
   currentPeriodEnd?: string;
+  validityDays?: number;
+  gracePeriodDays?: number | null;
+  gracePeriodEndsAt?: string | null;
+  renewalFailedAt?: string | null;
+  paymentHistoryEntry?: SubscriptionPaymentHistoryEntry | null;
   cancelAtPeriodEnd?: boolean;
   lastVerifiedPaymentAt?: string;
   lastError?: string | null;
@@ -238,17 +248,41 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
     processedWebhookEvents.add(eventId);
   }
 
-  function resolveMonthlyPeriodEndIso(nowMs: number, unixSeconds?: unknown): string {
-    const maxPeriodEndMs = nowMs + 32 * 24 * 60 * 60 * 1000;
+  function getConfiguredGracePeriodDays(): number {
+    return resolveGracePeriodDays(process.env.SUBSCRIPTION_GRACE_PERIOD_DAYS);
+  }
+
+  function resolveMonthlyPeriodEndIso(
+    nowMs: number,
+    unixSeconds?: unknown,
+    existingPeriodEndIso?: string | null
+  ): string {
+    const existingEndMs = existingPeriodEndIso ? Date.parse(existingPeriodEndIso) : NaN;
+    const baseMs = Number.isFinite(existingEndMs) && existingEndMs > nowMs ? existingEndMs : nowMs;
+    const maxPeriodEndMs = baseMs + 35 * MS_PER_DAY;
     if (typeof unixSeconds === 'number' && Number.isFinite(unixSeconds) && unixSeconds > 0) {
       const candidateMs = unixSeconds * 1000;
       if (candidateMs > nowMs && candidateMs <= maxPeriodEndMs) {
         return new Date(candidateMs).toISOString();
       }
     }
-    const nextMonth = new Date(nowMs);
-    nextMonth.setMonth(nextMonth.getMonth() + 1);
-    return nextMonth.toISOString();
+    return new Date(baseMs + STOQO_SUBSCRIPTION_VALIDITY_MS).toISOString();
+  }
+
+  function mergePaymentHistory(
+    existing: unknown,
+    entry?: SubscriptionPaymentHistoryEntry | null
+  ): SubscriptionPaymentHistoryEntry[] {
+    const list: SubscriptionPaymentHistoryEntry[] = Array.isArray(existing)
+      ? existing.filter(
+          (item): item is SubscriptionPaymentHistoryEntry =>
+            Boolean(item && typeof item === 'object' && typeof (item as any).paymentId === 'string')
+        )
+      : [];
+    if (!entry || !entry.paymentId) return list;
+    const existsIdx = list.findIndex((i) => i.paymentId === entry.paymentId && i.status === entry.status);
+    if (existsIdx >= 0) return list;
+    return [entry, ...list].slice(0, 100);
   }
 
   function getRazorpayAuthHeader(keyId: string, keySecret: string): string {
@@ -547,16 +581,43 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       return { tenant, pendingWebhookSync: null };
     }
 
-    // Never downgrade an already-entitled active trial or active paid cycle on an unrelated payment.failed event
-    if (webhookUpdate.status === 'PAYMENT_FAILED' && tenant.entitlement.isEntitled) {
+    // Never downgrade an active 14-day trial on an unrelated payment.failed event.
+    // For previously paid recurring subscriptions experiencing a renewal failure, apply configurable grace period.
+    const existingHasPaidCycle = Boolean(
+      existingSub?.razorpayPaymentId ||
+        existingSub?.lastVerifiedPaymentAt ||
+        (typeof existingSub?.paidCount === 'number' && existingSub.paidCount >= 1)
+    );
+    if (webhookUpdate.status === 'PAYMENT_FAILED' && tenant.entitlement.isTrialActive && !existingHasPaidCycle) {
       return { tenant, pendingWebhookSync: null };
     }
+
+    const graceDays = getConfiguredGracePeriodDays();
+    const existingPaidEndMs = existingSub?.currentPeriodEnd
+      ? Date.parse(String(existingSub.currentPeriodEnd))
+      : NaN;
+    const isRenewalFailureEvent =
+      (webhookUpdate.status === 'PAYMENT_FAILED' || webhookUpdate.status === 'PENDING') &&
+      existingHasPaidCycle &&
+      Number.isFinite(existingPaidEndMs);
+    const computedGraceEndIso = isRenewalFailureEvent
+      ? (() => {
+          const baseEndMs = Math.max(getNowMs(), existingPaidEndMs);
+          if (graceDays <= 0) return null;
+          return webhookUpdate.gracePeriodEndsAt || new Date(baseEndMs + graceDays * MS_PER_DAY).toISOString();
+        })()
+      : webhookUpdate.gracePeriodEndsAt;
 
     // Preserve active 14-day trial status when recurring autopay is authenticated for future start_at
     const effectiveStatus =
       webhookUpdate.status === 'TRIAL' && tenant.entitlement.isTrialActive
         ? existingSub?.status || 'trialing'
         : webhookUpdate.status;
+
+    const mergedHistory = mergePaymentHistory(
+      existingSub?.paymentHistory,
+      webhookUpdate.paymentHistoryEntry
+    );
 
     const mergedSubscription: Record<string, any> = {
       ...(existingSub || {
@@ -570,6 +631,8 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       amountInPaise: webhookUpdate.amountInPaise,
       currency: webhookUpdate.currency,
       billingCycle: webhookUpdate.billingCycle,
+      validityDays: STOQO_SUBSCRIPTION_VALIDITY_DAYS,
+      gracePeriodDays: graceDays,
       updatedAt: webhookUpdate.updatedAt,
       ...(webhookUpdate.razorpayPlanId ? { razorpayPlanId: webhookUpdate.razorpayPlanId } : {}),
       ...(webhookUpdate.razorpayPaymentId
@@ -580,6 +643,7 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
             ),
           }
         : {}),
+      ...(mergedHistory.length > 0 ? { paymentHistory: mergedHistory } : {}),
       ...(webhookUpdate.razorpayOrderId ? { razorpayOrderId: webhookUpdate.razorpayOrderId } : {}),
       ...(webhookUpdate.razorpaySubscriptionId
         ? { razorpaySubscriptionId: webhookUpdate.razorpaySubscriptionId }
@@ -602,6 +666,14 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
       ...(webhookUpdate.currentPeriodEnd
         ? { currentPeriodEnd: webhookUpdate.currentPeriodEnd }
         : {}),
+      ...(computedGraceEndIso !== undefined
+        ? { gracePeriodEndsAt: computedGraceEndIso }
+        : webhookUpdate.status === 'ACTIVE'
+        ? { gracePeriodEndsAt: null, renewalFailedAt: null }
+        : {}),
+      ...(webhookUpdate.renewalFailedAt !== undefined
+        ? { renewalFailedAt: webhookUpdate.renewalFailedAt }
+        : {}),
       ...(typeof webhookUpdate.cancelAtPeriodEnd === 'boolean'
         ? { cancelAtPeriodEnd: webhookUpdate.cancelAtPeriodEnd }
         : {}),
@@ -609,6 +681,13 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
         ? { lastVerifiedPaymentAt: webhookUpdate.lastVerifiedPaymentAt }
         : {}),
       ...(webhookUpdate.lastError !== undefined ? { lastError: webhookUpdate.lastError } : {}),
+    };
+
+    const resolvedPendingSync: VerifiedWebhookSubscriptionUpdate = {
+      ...webhookUpdate,
+      validityDays: STOQO_SUBSCRIPTION_VALIDITY_DAYS,
+      gracePeriodDays: graceDays,
+      ...(computedGraceEndIso !== undefined ? { gracePeriodEndsAt: computedGraceEndIso } : {}),
     };
 
     const mergedEntitlement = evaluateSubscriptionEntitlement(
@@ -623,7 +702,7 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
         subscription: mergedSubscription,
         entitlement: mergedEntitlement,
       },
-      pendingWebhookSync: webhookUpdate,
+      pendingWebhookSync: resolvedPendingSync,
     };
   }
 
@@ -892,6 +971,7 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
 
     res.json({
       ...STOQO_PRO_MONTHLY_PLAN,
+      gracePeriodDays: getConfiguredGracePeriodDays(),
       gatewayConfigured: isConfigured,
       recurringPlanConfigured: Boolean(razorpayPlanId699),
       webhookConfigured: Boolean(process.env.RAZORPAY_WEBHOOK_SECRET),
@@ -1573,7 +1653,24 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
         typeof subDetails?.current_start === 'number' && subDetails.current_start > 0
           ? new Date(subDetails.current_start * 1000).toISOString()
           : nowIso;
-      const periodEndIso = resolveMonthlyPeriodEndIso(nowMs, subDetails?.current_end);
+      const periodEndIso = resolveMonthlyPeriodEndIso(
+        nowMs,
+        subDetails?.current_end,
+        persistedSub?.currentPeriodEnd
+      );
+      const paymentHistoryEntry: SubscriptionPaymentHistoryEntry = {
+        paymentId: razorpay_payment_id,
+        subscriptionId: razorpay_subscription_id || null,
+        orderId: razorpay_order_id || paymentDetails.order_id || null,
+        amount: STOQO_PRO_MONTHLY_PLAN.priceInInr,
+        amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
+        currency: STOQO_PRO_MONTHLY_PLAN.currency,
+        status: paymentDetails.status === 'authorized' ? 'AUTHORIZED' : 'CAPTURED',
+        eventType: 'checkout.verified',
+        periodStart: periodStartIso,
+        periodEnd: periodEndIso,
+        recordedAt: nowIso,
+      };
 
       const activationRecord: ProcessedPaymentRecord = {
         restaurantId,
@@ -1607,10 +1704,13 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
         amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
         currency: STOQO_PRO_MONTHLY_PLAN.currency,
         billingCycle: 'MONTHLY',
+        validityDays: STOQO_SUBSCRIPTION_VALIDITY_DAYS,
+        gracePeriodDays: getConfiguredGracePeriodDays(),
         paidCount: Number(subDetails?.paid_count || 1),
         nextChargeAt: periodEndIso,
         currentPeriodStart: activationRecord.currentPeriodStart,
         currentPeriodEnd: activationRecord.currentPeriodEnd,
+        paymentHistoryEntry,
         verifiedAt: activationRecord.verifiedAt,
       });
     } catch (err: any) {
@@ -1993,11 +2093,31 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
         });
       }
 
+      const priorUpdate = restaurantId ? verifiedWebhookUpdates.get(restaurantId) : null;
       const periodStartIso =
         typeof subscriptionEntity?.current_start === 'number' && subscriptionEntity.current_start > 0
           ? new Date(subscriptionEntity.current_start * 1000).toISOString()
           : nowIso;
-      const periodEndIso = resolveMonthlyPeriodEndIso(nowMs, subscriptionEntity?.current_end);
+      const periodEndIso = resolveMonthlyPeriodEndIso(
+        nowMs,
+        subscriptionEntity?.current_end,
+        priorUpdate?.currentPeriodEnd
+      );
+      const paymentHistoryEntry: SubscriptionPaymentHistoryEntry | null = paymentId
+        ? {
+            paymentId,
+            subscriptionId,
+            orderId,
+            amount: STOQO_PRO_MONTHLY_PLAN.priceInInr,
+            amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
+            currency: STOQO_PRO_MONTHLY_PLAN.currency,
+            status: paymentEntity?.status === 'authorized' ? 'AUTHORIZED' : 'CAPTURED',
+            eventType,
+            periodStart: periodStartIso,
+            periodEnd: periodEndIso,
+            recordedAt: nowIso,
+          }
+        : null;
 
       let subscriptionUpdated = false;
       if (restaurantId) {
@@ -2052,6 +2172,11 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
             amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
             currency: STOQO_PRO_MONTHLY_PLAN.currency,
             billingCycle: 'MONTHLY',
+            validityDays: STOQO_SUBSCRIPTION_VALIDITY_DAYS,
+            gracePeriodDays: getConfiguredGracePeriodDays(),
+            gracePeriodEndsAt: null,
+            renewalFailedAt: null,
+            paymentHistoryEntry,
             razorpayPlanId: subscriptionEntity?.plan_id || configuredPlanId,
             razorpayPaymentId: paymentId,
             razorpayOrderId: orderId,
@@ -2083,6 +2208,8 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
         restaurantId,
         paymentId,
         subscriptionId,
+        validityDays: STOQO_SUBSCRIPTION_VALIDITY_DAYS,
+        currentPeriodEnd: subscriptionUpdated ? periodEndIso : null,
         verifiedAmountInPaise: paymentEntity?.amount ?? STOQO_PRO_MONTHLY_PLAN.amountInPaise,
         subscriptionStatus: subscriptionUpdated ? 'ACTIVE' : null,
         subscriptionUpdated,
@@ -2116,6 +2243,49 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
           ? 'Recurring charge is pending bank retry.'
           : `Razorpay event: ${eventType}`);
 
+      const graceDays = getConfiguredGracePeriodDays();
+      const priorOverlay = restaurantId ? verifiedWebhookUpdates.get(restaurantId) : undefined;
+      const priorOverlayPaidEndMs = priorOverlay?.currentPeriodEnd
+        ? Date.parse(priorOverlay.currentPeriodEnd)
+        : 0;
+      const priorOverlayHasPaidCycle = Boolean(
+        priorOverlay?.razorpayPaymentId ||
+          priorOverlay?.lastVerifiedPaymentAt ||
+          (typeof priorOverlay?.paidCount === 'number' && priorOverlay.paidCount >= 1) ||
+          (Number.isFinite(priorOverlayPaidEndMs) && priorOverlayPaidEndMs > 0)
+      );
+      const subEntityEndMs =
+        subscriptionEntity && typeof subscriptionEntity.current_end === 'number' && subscriptionEntity.current_end > 0
+          ? subscriptionEntity.current_end * 1000
+          : 0;
+      const hasPriorPaidCycle = Boolean(
+        (subscriptionEntity && Number(subscriptionEntity.paid_count || 0) >= 1) ||
+          subEntityEndMs > 0 ||
+          priorOverlayHasPaidCycle
+      );
+      const graceBaseMs = Math.max(nowMs, subEntityEndMs, Number.isFinite(priorOverlayPaidEndMs) ? priorOverlayPaidEndMs : 0);
+      const gracePeriodEndsAt =
+        hasPriorPaidCycle &&
+        graceDays > 0 &&
+        (nextStatus === 'PAYMENT_FAILED' || nextStatus === 'PENDING')
+          ? new Date(graceBaseMs + graceDays * MS_PER_DAY).toISOString()
+          : null;
+      const failedHistoryEntry: SubscriptionPaymentHistoryEntry | null =
+        paymentId && nextStatus === 'PAYMENT_FAILED'
+          ? {
+              paymentId,
+              subscriptionId,
+              orderId,
+              amount: STOQO_PRO_MONTHLY_PLAN.priceInInr,
+              amountInPaise: Number(paymentEntity?.amount) || STOQO_PRO_MONTHLY_PLAN.amountInPaise,
+              currency: String(paymentEntity?.currency || STOQO_PRO_MONTHLY_PLAN.currency),
+              status: 'FAILED',
+              eventType,
+              recordedAt: nowIso,
+              failureReason: String(failureReason).slice(0, 240),
+            }
+          : null;
+
       let subscriptionUpdated = false;
       if (restaurantId) {
         if (subscriptionId) {
@@ -2132,6 +2302,11 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
           amountInPaise: STOQO_PRO_MONTHLY_PLAN.amountInPaise,
           currency: STOQO_PRO_MONTHLY_PLAN.currency,
           billingCycle: 'MONTHLY',
+          validityDays: STOQO_SUBSCRIPTION_VALIDITY_DAYS,
+          gracePeriodDays: graceDays,
+          gracePeriodEndsAt,
+          renewalFailedAt: nowIso,
+          paymentHistoryEntry: failedHistoryEntry,
           razorpayPlanId: subscriptionEntity?.plan_id || configuredPlanId,
           razorpaySubscriptionId: subscriptionId,
           razorpaySubscriptionStatus:
@@ -2158,6 +2333,8 @@ export function createSubscriptionCore(deps: ApiRouterDependencies = {}) {
         eventId: eventId || null,
         restaurantId,
         subscriptionId,
+        gracePeriodDays: graceDays,
+        gracePeriodEndsAt,
         subscriptionStatus: subscriptionUpdated ? nextStatus : null,
         subscriptionUpdated,
       });

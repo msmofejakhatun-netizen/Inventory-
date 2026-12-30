@@ -10,9 +10,19 @@ export const STOQO_MONTHLY_CURRENCY = 'INR';
 export const STOQO_MONTHLY_PLAN_ID = 'stoqo_professional_monthly_699';
 export const STOQO_MONTHLY_PLAN_NAME = 'STOQO PROFESSIONAL';
 export const STOQO_FREE_TRIAL_DAYS = 14;
+export const STOQO_SUBSCRIPTION_VALIDITY_DAYS = 30;
+export const DEFAULT_SUBSCRIPTION_GRACE_PERIOD_DAYS = 3;
+export const MAX_SUBSCRIPTION_GRACE_PERIOD_DAYS = 14;
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
 export const STOQO_FREE_TRIAL_MS = STOQO_FREE_TRIAL_DAYS * MS_PER_DAY;
+export const STOQO_SUBSCRIPTION_VALIDITY_MS = STOQO_SUBSCRIPTION_VALIDITY_DAYS * MS_PER_DAY;
 export const STOQO_DISPLAY_TIMEZONE = 'Asia/Kolkata';
+
+export function resolveGracePeriodDays(raw?: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return DEFAULT_SUBSCRIPTION_GRACE_PERIOD_DAYS;
+  return Math.max(0, Math.min(MAX_SUBSCRIPTION_GRACE_PERIOD_DAYS, Math.floor(num)));
+}
 
 export type LifecycleStatus =
   | 'TRIAL'
@@ -44,6 +54,10 @@ export interface SubscriptionEntitlement {
   isPaidActive: boolean;
   isTrialActive: boolean;
   isTrialExpired: boolean;
+  isInGracePeriod: boolean;
+  gracePeriodDays: number;
+  gracePeriodEndsAt: string | null;
+  graceDaysRemaining: number;
   trialStartDate: string | null;
   trialEndDate: string | null;
   activePeriodEndDate: string | null;
@@ -377,6 +391,8 @@ export function evaluateSubscriptionEntitlement(
       Boolean(sub?.cancelAtPeriodEnd) &&
       hasPaidActivationEvidence);
 
+  const configuredGraceDays = resolveGracePeriodDays(sub?.gracePeriodDays);
+
   if (isPaidStatus && paidPeriodEndMs !== null && paidPeriodEndMs > authoritativeNowMs) {
     const remainingMs = Math.max(0, paidPeriodEndMs - authoritativeNowMs);
     const remainingDays = Math.max(1, Math.ceil(remainingMs / MS_PER_DAY));
@@ -389,6 +405,10 @@ export function evaluateSubscriptionEntitlement(
       isPaidActive: true,
       isTrialActive: false,
       isTrialExpired: false,
+      isInGracePeriod: false,
+      gracePeriodDays: configuredGraceDays,
+      gracePeriodEndsAt: null,
+      graceDaysRemaining: 0,
       trialStartDate: trialWindow.trialStartIso,
       trialEndDate: trialWindow.effectiveTrialEndIso,
       activePeriodEndDate: activePeriodEndIso,
@@ -418,6 +438,70 @@ export function evaluateSubscriptionEntitlement(
     };
   }
 
+  // 1b. Bounded grace period ONLY for previously verified paid subscriptions experiencing a renewal failure/pending retry.
+  // Never grants grace time to unpaid or expired 14-day free trials.
+  const isRenewalIssueStatus =
+    normalizedRaw === 'PAYMENT_FAILED' ||
+    normalizedRaw === 'PAST_DUE' ||
+    normalizedRaw === 'PENDING';
+  const hasPriorPaidProof = Boolean(
+    sub?.razorpayPaymentId ||
+      sub?.lastVerifiedPaymentAt ||
+      (typeof sub?.paidCount === 'number' && sub.paidCount >= 1) ||
+      isManualPayment
+  );
+  const rawGraceEndMs = parseValidTimestampMs(sub?.gracePeriodEndsAt);
+  const maxAllowedGraceEndMs =
+    paidPeriodEndMs !== null
+      ? paidPeriodEndMs + MAX_SUBSCRIPTION_GRACE_PERIOD_DAYS * MS_PER_DAY
+      : null;
+  const effectiveGraceEndMs =
+    isRenewalIssueStatus && hasPriorPaidProof && paidPeriodEndMs !== null && rawGraceEndMs !== null && maxAllowedGraceEndMs !== null
+      ? Math.min(rawGraceEndMs, maxAllowedGraceEndMs)
+      : null;
+
+  if (effectiveGraceEndMs !== null && effectiveGraceEndMs > authoritativeNowMs) {
+    const graceRemainingMs = Math.max(0, effectiveGraceEndMs - authoritativeNowMs);
+    const graceDaysRemaining = Math.max(1, Math.ceil(graceRemainingMs / MS_PER_DAY));
+    const graceEndIso = new Date(effectiveGraceEndMs).toISOString();
+    const graceStatus: LifecycleStatus = normalizedRaw === 'PENDING' ? 'PENDING' : 'PAYMENT_FAILED';
+    return {
+      status: graceStatus,
+      rawStatus,
+      isEntitled: true,
+      isPaidActive: false,
+      isTrialActive: false,
+      isTrialExpired: false,
+      isInGracePeriod: true,
+      gracePeriodDays: configuredGraceDays,
+      gracePeriodEndsAt: graceEndIso,
+      graceDaysRemaining,
+      trialStartDate: trialWindow.trialStartIso,
+      trialEndDate: trialWindow.effectiveTrialEndIso,
+      activePeriodEndDate: paidPeriodEndMs !== null ? new Date(paidPeriodEndMs).toISOString() : null,
+      effectiveExpiryDate: graceEndIso,
+      remainingDays: graceDaysRemaining,
+      remainingMs: graceRemainingMs,
+      countdownLabel:
+        graceStatus === 'PENDING'
+          ? `Renewal pending • ${graceDaysRemaining}d grace left`
+          : `Payment failed • ${graceDaysRemaining}d grace left`,
+      shortBadgeLabel: `Grace ${graceDaysRemaining}d`,
+      formattedExpiryIst: formatDateInIST(graceEndIso),
+      formattedExpiryDateTimeIst: formatDateTimeInIST(graceEndIso),
+      formattedTrialStartIst: formatDateInIST(trialWindow.trialStartIso),
+      needsAuditCorrection: false,
+      needsManualReview: false,
+      auditFlagReason: null,
+      autoPayAuthorized,
+      razorpaySubscriptionStatus,
+      nextChargeAt,
+      paymentSource: resolvedPaymentSource || 'RAZORPAY',
+      activationSource: resolvedActivationSource,
+      authoritativeNowIso: nowIso,
+    };
+  }
+
   // If paid subscription exists and has already expired
   if (normalizedRaw === 'ACTIVE' && paidPeriodEndMs !== null && paidPeriodEndMs <= authoritativeNowMs) {
     const expiredIso = new Date(paidPeriodEndMs).toISOString();
@@ -428,6 +512,10 @@ export function evaluateSubscriptionEntitlement(
       isPaidActive: false,
       isTrialActive: false,
       isTrialExpired: true,
+      isInGracePeriod: false,
+      gracePeriodDays: configuredGraceDays,
+      gracePeriodEndsAt: null,
+      graceDaysRemaining: 0,
       trialStartDate: trialWindow.trialStartIso,
       trialEndDate: trialWindow.effectiveTrialEndIso,
       activePeriodEndDate: expiredIso,
@@ -464,6 +552,10 @@ export function evaluateSubscriptionEntitlement(
       isPaidActive: false,
       isTrialActive: false,
       isTrialExpired: true,
+      isInGracePeriod: false,
+      gracePeriodDays: configuredGraceDays,
+      gracePeriodEndsAt: null,
+      graceDaysRemaining: 0,
       trialStartDate: trialWindow.trialStartIso,
       trialEndDate: trialWindow.effectiveTrialEndIso,
       activePeriodEndDate: paidPeriodEndMs !== null ? new Date(paidPeriodEndMs).toISOString() : null,
@@ -500,6 +592,10 @@ export function evaluateSubscriptionEntitlement(
       isPaidActive: false,
       isTrialActive: false,
       isTrialExpired: true,
+      isInGracePeriod: false,
+      gracePeriodDays: configuredGraceDays,
+      gracePeriodEndsAt: null,
+      graceDaysRemaining: 0,
       trialStartDate: trialWindow.trialStartIso,
       trialEndDate: null,
       activePeriodEndDate: null,
@@ -548,6 +644,10 @@ export function evaluateSubscriptionEntitlement(
       isPaidActive: false,
       isTrialActive: false,
       isTrialExpired: true,
+      isInGracePeriod: false,
+      gracePeriodDays: configuredGraceDays,
+      gracePeriodEndsAt: effectiveGraceEndMs !== null ? new Date(effectiveGraceEndMs).toISOString() : null,
+      graceDaysRemaining: 0,
       trialStartDate: trialWindow.trialStartIso,
       trialEndDate: effectiveTrialEndIso,
       activePeriodEndDate: null,
@@ -598,6 +698,10 @@ export function evaluateSubscriptionEntitlement(
     isPaidActive: false,
     isTrialActive: true,
     isTrialExpired: false,
+    isInGracePeriod: false,
+    gracePeriodDays: configuredGraceDays,
+    gracePeriodEndsAt: null,
+    graceDaysRemaining: 0,
     trialStartDate: trialWindow.trialStartIso,
     trialEndDate: effectiveTrialEndIso,
     activePeriodEndDate: null,

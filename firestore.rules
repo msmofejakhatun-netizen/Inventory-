@@ -493,11 +493,24 @@ service cloud.firestore {
              (endVal == '' || parseSubTimestamp(endVal) > request.time);
     }
 
+    function hasActiveGracePeriodDoc(s) {
+      let st = getNormalizedUpper(s.get('status', ''), '');
+      let periodEnd = s.get('currentPeriodEnd', '');
+      let graceEnd = s.get('gracePeriodEndsAt', '');
+      return st in ['PAYMENT_FAILED', 'PAST_DUE', 'PENDING'] &&
+             hasPaidProof(s) &&
+             isValidSubTimestamp(periodEnd) &&
+             isValidSubTimestamp(graceEnd) &&
+             parseSubTimestamp(graceEnd) > request.time &&
+             parseSubTimestamp(graceEnd) <= parseSubTimestamp(periodEnd) + duration.value(336, 'h');
+    }
+
     function hasActiveEntitlementFallback(restData, subData) {
       let rawLegacy = restData.get('subscription', null);
       let legacySub = (rawLegacy is map) ? rawLegacy : {};
       return hasActivePaidSubscriptionDoc(legacySub) ||
              hasActivePaidSubscriptionMerged(subData, legacySub) ||
+             hasActiveGracePeriodDoc(subData) ||
              hasActiveTrialSubscriptionMerged(subData, legacySub, restData);
     }
 
@@ -1952,6 +1965,22 @@ service cloud.firestore {
                               (
                                 isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
                                 parseIsoTimestamp(request.resource.data.currentPeriodEnd) <= parseIsoTimestamp(resource.data.currentPeriodEnd)
+                              )
+                            ) &&
+                            (
+                              !('gracePeriodEndsAt' in request.resource.data) ||
+                              request.resource.data.gracePeriodEndsAt == null ||
+                              (
+                                hasPaidProof(resource.data) &&
+                                isIsoTimestampString(request.resource.data.gracePeriodEndsAt) &&
+                                isIsoTimestampString(request.resource.data.get('currentPeriodEnd', '')) &&
+                                parseIsoTimestamp(request.resource.data.gracePeriodEndsAt) <= parseIsoTimestamp(request.resource.data.currentPeriodEnd) + duration.value(336, 'h') &&
+                                (
+                                  !('gracePeriodEndsAt' in resource.data) ||
+                                  resource.data.gracePeriodEndsAt == null ||
+                                  !isIsoTimestampString(resource.data.gracePeriodEndsAt) ||
+                                  parseIsoTimestamp(request.resource.data.gracePeriodEndsAt) <= parseIsoTimestamp(resource.data.gracePeriodEndsAt)
+                                )
                               )
                             )
                           )

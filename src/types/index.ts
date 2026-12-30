@@ -1137,6 +1137,21 @@ export type SubscriptionStatus =
   | 'CANCELLED'
   | 'EXPIRED';
 
+export interface SubscriptionPaymentHistoryEntry {
+  paymentId: string;
+  subscriptionId?: string | null;
+  orderId?: string | null;
+  amount: number;
+  amountInPaise: number;
+  currency: string;
+  status: 'CAPTURED' | 'AUTHORIZED' | 'FAILED' | 'MANUAL';
+  eventType: string;
+  periodStart?: string | null;
+  periodEnd?: string | null;
+  recordedAt: string;
+  failureReason?: string | null;
+}
+
 export interface Subscription {
   id: string;
   restaurantId: string;
@@ -1148,6 +1163,10 @@ export interface Subscription {
   trialEndDate: string;
   currentPeriodStart: string;
   currentPeriodEnd: string;
+  validityDays?: number;
+  gracePeriodDays?: number | null;
+  gracePeriodEndsAt?: string | null;
+  renewalFailedAt?: string | null;
   cancelAtPeriodEnd: boolean;
   amount: number;
   amountInPaise?: number;
@@ -1163,6 +1182,7 @@ export interface Subscription {
   nextChargeAt?: string | null;
   paidCount?: number;
   processedPaymentIds?: string[];
+  paymentHistory?: SubscriptionPaymentHistoryEntry[];
   lastVerifiedPaymentAt?: string;
   renewalNoticeAccepted?: boolean;
   recurringConsentAcceptedAt?: string | null;

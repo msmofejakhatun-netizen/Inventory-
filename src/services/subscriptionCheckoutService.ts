@@ -9,8 +9,26 @@ import {
   STOQO_MONTHLY_CURRENCY,
   STOQO_MONTHLY_PLAN_ID,
   STOQO_MONTHLY_PLAN_NAME,
+  STOQO_SUBSCRIPTION_VALIDITY_DAYS,
   formatDateInIST,
 } from '../utils/subscriptionEntitlement';
+import type { SubscriptionPaymentHistoryEntry } from '../types';
+
+export function mergeSubscriptionPaymentHistory(
+  existing: unknown,
+  entry?: SubscriptionPaymentHistoryEntry | null
+): SubscriptionPaymentHistoryEntry[] {
+  const list: SubscriptionPaymentHistoryEntry[] = Array.isArray(existing)
+    ? existing.filter(
+        (item): item is SubscriptionPaymentHistoryEntry =>
+          Boolean(item && typeof item === 'object' && typeof (item as any).paymentId === 'string')
+      )
+    : [];
+  if (!entry || !entry.paymentId) return list;
+  const dup = list.some((i) => i.paymentId === entry.paymentId && i.status === entry.status);
+  if (dup) return list;
+  return [entry, ...list].slice(0, 100);
+}
 
 export interface VerifiedPaymentResult {
   status: 'ACTIVE' | 'TRIAL' | 'PENDING';
@@ -402,6 +420,23 @@ export async function startStoqoSubscriptionCheckout({
             new Set([...existingProcessedIds, verifyData.paymentId].filter(Boolean))
           );
 
+          const updatedPaymentHistory = mergeSubscriptionPaymentHistory(
+            existingSubscription?.paymentHistory,
+            verifyData.paymentHistoryEntry || {
+              paymentId: verifyData.paymentId,
+              subscriptionId: verifyData.subscriptionId || subSession.subscriptionId,
+              orderId: verifyData.orderId || null,
+              amount: STOQO_MONTHLY_PRICE_INR,
+              amountInPaise: STOQO_MONTHLY_AMOUNT_PAISE,
+              currency: STOQO_MONTHLY_CURRENCY,
+              status: 'CAPTURED',
+              eventType: 'checkout.verified',
+              periodStart: periodStartIso,
+              periodEnd: periodEndIsoVerified,
+              recordedAt: verifiedAtIso,
+            }
+          );
+
           // Update subscription document ONLY after verified backend payment
           // Preserves original startDate, trialStartDate, trialEndDate, and createdAt
           const payload: Record<string, any> = {
@@ -412,6 +447,12 @@ export async function startStoqoSubscriptionCheckout({
             status: 'ACTIVE',
             currentPeriodStart: periodStartIso,
             currentPeriodEnd: periodEndIsoVerified,
+            validityDays: STOQO_SUBSCRIPTION_VALIDITY_DAYS,
+            ...(typeof verifyData.gracePeriodDays === 'number'
+              ? { gracePeriodDays: verifyData.gracePeriodDays }
+              : {}),
+            gracePeriodEndsAt: null,
+            renewalFailedAt: null,
             cancelAtPeriodEnd: false,
             amount: STOQO_MONTHLY_PRICE_INR,
             amountInPaise: STOQO_MONTHLY_AMOUNT_PAISE,
@@ -427,6 +468,7 @@ export async function startStoqoSubscriptionCheckout({
             nextChargeAt: verifyData.nextChargeAt || periodEndIsoVerified,
             paidCount: verifyData.paidCount || 1,
             processedPaymentIds: updatedProcessedIds,
+            paymentHistory: updatedPaymentHistory,
             lastVerifiedPaymentAt: verifiedAtIso,
             renewalNoticeAccepted: true,
             recurringConsentAcceptedAt: verifiedAtIso,
@@ -643,6 +685,11 @@ export async function syncStoqoSubscriptionEntitlement(params: {
           ? existingSubscription.status
           : pending.status;
 
+      const updatedHistory = mergeSubscriptionPaymentHistory(
+        existingSubscription?.paymentHistory,
+        pending.paymentHistoryEntry
+      );
+
       const payload: Record<string, any> = {
         id: 'current',
         restaurantId,
@@ -653,6 +700,17 @@ export async function syncStoqoSubscriptionEntitlement(params: {
         amountInPaise: pending.amountInPaise,
         currency: pending.currency,
         billingCycle: pending.billingCycle,
+        validityDays: pending.validityDays || STOQO_SUBSCRIPTION_VALIDITY_DAYS,
+        ...(typeof pending.gracePeriodDays === 'number'
+          ? { gracePeriodDays: pending.gracePeriodDays }
+          : {}),
+        ...(pending.gracePeriodEndsAt !== undefined
+          ? { gracePeriodEndsAt: pending.gracePeriodEndsAt }
+          : {}),
+        ...(pending.renewalFailedAt !== undefined
+          ? { renewalFailedAt: pending.renewalFailedAt }
+          : {}),
+        ...(updatedHistory.length > 0 ? { paymentHistory: updatedHistory } : {}),
         updatedAt: pending.updatedAt,
         ...(pending.razorpayPlanId ? { razorpayPlanId: pending.razorpayPlanId } : {}),
         ...(pending.razorpayPaymentId
